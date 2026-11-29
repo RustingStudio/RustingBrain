@@ -2921,7 +2921,7 @@ fn forward_block(
     sequences: usize,
     auxiliary_loss: &mut f32,
 ) -> Result<(CudaSlice<f32>, BlockCache), NetworkError> {
-    let attention = &block.attention;
+    let attention = block.attention();
     let d_model = attention.d_model();
     let heads = attention.num_heads();
     let kv_heads = attention.num_kv_heads();
@@ -3950,7 +3950,7 @@ impl DeviceKv {
         let narrow = context.mixed_precision
             && context.flash.is_some()
             && model.blocks.iter().all(|block| {
-                let attention = &block.attention;
+                let attention = block.attention();
                 crate::cuda_flash::eligible(true, attention.head_dim())
                     && attention.num_heads() / attention.num_kv_heads() <= DECODE_GROUP
             });
@@ -3958,7 +3958,7 @@ impl DeviceKv {
             .blocks
             .iter()
             .map(|block| {
-                let attention = &block.attention;
+                let attention = block.attention();
                 let kv_width = attention.num_kv_heads() * attention.head_dim();
                 if narrow {
                     kv_width
@@ -4222,7 +4222,7 @@ fn decode_block(
     padding: Option<&CudaSlice<i32>>,
     lead: &[usize],
 ) -> Result<CudaSlice<f32>, NetworkError> {
-    let attention = &block.attention;
+    let attention = block.attention();
     let d_model = attention.d_model();
     let heads = attention.num_heads();
     let kv_heads = attention.num_kv_heads();
@@ -4765,7 +4765,7 @@ fn backward_block(
     index: usize,
 ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
     let rows = batch.rows;
-    let d_model = block.attention.d_model();
+    let d_model = block.attention().d_model();
     let (attention_slot, feed_forward_slot) = norm_slot(index);
 
     // A branch reads the upstream gradient times its residual scale.
@@ -4870,7 +4870,7 @@ fn backward_attention(
     let rows = batch.rows;
     let seq_len = batch.seq_len;
     let sequences = batch.sequences;
-    let attention = &mut block.attention;
+    let attention = block.attention_mut();
     let d_model = attention.d_model();
     let heads = attention.num_heads();
     let kv_heads = attention.num_kv_heads();

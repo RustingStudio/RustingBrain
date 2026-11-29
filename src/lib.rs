@@ -42,7 +42,7 @@
 //!
 //! # Generating text
 //!
-//! [`TransformerLm::generate`] prefills a per-layer [`KvCache`] with the prompt
+//! [`TransformerLm::generate`] prefills a per-layer [`MixerState`] with the prompt
 //! and then decodes one token at a time, so the *n*-th token costs one row of
 //! attention instead of *n*. [`Sampler`] decides which token that is.
 //!
@@ -127,6 +127,7 @@ pub mod losses;
 pub mod masked_lm;
 pub mod matrix;
 pub mod mesh;
+pub mod mixer;
 pub mod mmdit;
 pub mod moe;
 pub mod network;
@@ -280,6 +281,7 @@ pub use mesh::{
 };
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal_training::{MetalTrainingSession, metal_doctor};
+pub use mixer::{Mixer, MixerKind, MixerState};
 pub use mmdit::{Conditioning, Dit, DitConfig};
 pub use moe::{Expert, MoeConfig, MoeLayer, Router};
 pub use network::{

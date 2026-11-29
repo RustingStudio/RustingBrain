@@ -37,7 +37,13 @@ pub(crate) fn named_params(
             )));
         };
         let base = format!("model.layers.{index}");
-        let attention = &mut block.attention;
+        // Irrefutable until 6.0 adds MLA and Gated DeltaNet.
+        #[allow(irrefutable_let_patterns)]
+        let crate::mixer::Mixer::Attention(attention) = &mut block.mixer else {
+            return Err(NetworkError::InvalidConfig(format!(
+                "layer {index} is not an attention layer, which the LLaMA layout requires"
+            )));
+        };
         params.extend([
             (
                 format!("{base}.input_layernorm.weight"),

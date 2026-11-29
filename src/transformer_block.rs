@@ -4,10 +4,11 @@
 //! `x + s * attn(norm(x))` followed by `y + s * ffn(norm(y))`, `s` being the
 //! block's residual scale: one outside Progressive Residual Warmup.
 
-use crate::attention::{AttentionCache, KvCache, MultiHeadAttention};
+use crate::attention::MultiHeadAttention;
 use crate::batch::Layout;
 use crate::ffn::{GeluMlp, GeluMlpCache, SwiGlu, SwiGluCache};
 use crate::matrix::Matrix;
+use crate::mixer::{Mixer, MixerCache, MixerState};
 use crate::moe::{MoeCache, MoeConfig, MoeLayer};
 use crate::network::NetworkError;
 use crate::param::{Linear, Param};
@@ -155,7 +156,7 @@ impl FeedForwardCache {
 #[derive(Clone, Debug)]
 pub struct TransformerBlockCache {
     input: Matrix,
-    attention: AttentionCache,
+    mixer: MixerCache,
     residual: Matrix,
     feed_forward: FeedForwardCache,
 }
@@ -177,7 +178,9 @@ impl TransformerBlockCache {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TransformerBlock {
     pub attention_norm: RmsNorm,
-    pub attention: MultiHeadAttention,
+    /// Serialized under its 5.1 name, so old JSON models load as they are.
+    #[serde(rename = "attention")]
+    pub mixer: Mixer,
     pub feed_forward_norm: RmsNorm,
     pub feed_forward: FeedForward,
     /// The factor on both residual branches, set through
@@ -205,14 +208,14 @@ impl TransformerBlock {
     ) -> Result<Self, NetworkError> {
         Ok(Self {
             attention_norm: RmsNorm::new(d_model, rmsnorm_eps),
-            attention: MultiHeadAttention::new(
+            mixer: Mixer::Attention(MultiHeadAttention::new(
                 d_model,
                 num_heads,
                 num_kv_heads,
                 head_dim,
                 rope,
                 rng,
-            )?,
+            )?),
             feed_forward_norm: RmsNorm::new(d_model, rmsnorm_eps),
             feed_forward,
             residual_scale: 1.0,
@@ -220,7 +223,25 @@ impl TransformerBlock {
     }
 
     pub fn d_model(&self) -> usize {
-        self.attention.d_model()
+        self.mixer.d_model()
+    }
+
+    /// The block's attention. Image and shape models only ever build
+    /// attention blocks, so another mixer here is a bug in the caller.
+    pub fn attention(&self) -> &MultiHeadAttention {
+        match &self.mixer {
+            Mixer::Attention(attention) => attention,
+            #[allow(unreachable_patterns)]
+            other => panic!("expected an attention block, found {:?}", other.kind()),
+        }
+    }
+
+    pub fn attention_mut(&mut self) -> &mut MultiHeadAttention {
+        match &mut self.mixer {
+            Mixer::Attention(attention) => attention,
+            #[allow(unreachable_patterns)]
+            other => panic!("expected an attention block, found {:?}", other.kind()),
+        }
     }
 
     pub fn forward_train(
@@ -229,7 +250,7 @@ impl TransformerBlock {
         layout: Layout<'_>,
     ) -> Result<(Matrix, TransformerBlockCache), NetworkError> {
         let attention_normed = self.attention_norm.forward(input);
-        let (attended, attention) = self.attention.forward_train(&attention_normed, layout)?;
+        let (attended, mixer) = self.mixer.forward_train(&attention_normed, layout)?;
 
         let mut residual = attended;
         join(&mut residual, input, self.residual_scale);
@@ -246,7 +267,7 @@ impl TransformerBlock {
             output,
             TransformerBlockCache {
                 input: input.clone(),
-                attention,
+                mixer,
                 residual,
                 feed_forward,
             },
@@ -257,10 +278,10 @@ impl TransformerBlock {
     pub fn forward_cached(
         &self,
         input: &Matrix,
-        cache: &mut KvCache,
+        state: &mut MixerState,
     ) -> Result<Matrix, NetworkError> {
         let attention_normed = self.attention_norm.forward(input);
-        let mut residual = self.attention.forward_cached(&attention_normed, cache)?;
+        let mut residual = self.mixer.forward_cached(&attention_normed, state)?;
         join(&mut residual, input, self.residual_scale);
 
         let feed_forward_normed = self.feed_forward_norm.forward(&residual);
@@ -291,8 +312,8 @@ impl TransformerBlock {
         join(&mut grad_residual, grad_output, 1.0);
 
         let grad_attended = self
-            .attention
-            .backward(&cache.attention, &scaled(&grad_residual, scale))?;
+            .mixer
+            .backward(&cache.mixer, &scaled(&grad_residual, scale))?;
         let mut grad_input = self.attention_norm.backward(&cache.input, &grad_attended);
         join(&mut grad_input, &grad_residual, 1.0);
 
@@ -302,20 +323,20 @@ impl TransformerBlock {
     /// Every projection in the block that takes a LoRA adapter: all four
     /// attention projections and the feed-forward's, the MoE router aside.
     pub(crate) fn lora_linears_mut(&mut self) -> Vec<&mut Linear> {
-        let mut linears = self.attention.linears_mut();
+        let mut linears = self.mixer.linears_mut();
         linears.extend(self.feed_forward.lora_linears_mut());
         linears
     }
 
     pub(crate) fn linears_mut(&mut self) -> Vec<&mut Linear> {
-        let mut linears = self.attention.linears_mut();
+        let mut linears = self.mixer.linears_mut();
         linears.extend(self.feed_forward.linears_mut());
         linears
     }
 
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
         let mut params = self.attention_norm.params_mut();
-        params.extend(self.attention.params_mut());
+        params.extend(self.mixer.params_mut());
         params.extend(self.feed_forward_norm.params_mut());
         params.extend(self.feed_forward.params_mut());
         params
@@ -323,10 +344,7 @@ impl TransformerBlock {
 
     pub fn num_parameters(&self) -> usize {
         self.attention_norm.weight.len()
-            + self.attention.query.weight.len()
-            + self.attention.key.weight.len()
-            + self.attention.value.weight.len()
-            + self.attention.output.weight.len()
+            + self.mixer.num_parameters()
             + self.feed_forward_norm.weight.len()
             + self.feed_forward.num_parameters()
     }
@@ -417,7 +435,7 @@ mod tests {
         let sequence = inputs(5);
         let (expected, _) = layer.forward_train(&sequence, Layout::default()).unwrap();
 
-        let mut cache = KvCache::new(1, 4);
+        let mut cache = MixerState::Attention(crate::attention::KvCache::new(1, 4));
         for token in 0..sequence.rows {
             let step = Matrix::from_vec(1, 8, sequence.row(token).to_vec());
             let output = layer.forward_cached(&step, &mut cache).unwrap();

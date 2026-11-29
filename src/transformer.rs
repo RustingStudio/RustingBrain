@@ -5,6 +5,7 @@ use crate::batch::TokenBatch;
 use crate::causal_lm_loss::{TotalLoss, add_z_loss, causal_lm_loss_batch};
 use crate::embedding::Embedding;
 use crate::matrix::Matrix;
+use crate::mixer::{MixerKind, MixerState};
 use crate::moe::{DEFAULT_AUX_LOSS_WEIGHT, DEFAULT_ROUTER_Z_LOSS_WEIGHT, MoeConfig};
 use crate::network::NetworkError;
 use crate::norm::RmsNorm;
@@ -37,6 +38,10 @@ pub struct TransformerConfig {
     /// Layer indices that use a MoE feed-forward. Everything else is dense,
     /// which is how real MoE models keep their first layers.
     pub moe_layers: Vec<usize>,
+    /// One entry per layer, the mixer it has. Empty means attention in every
+    /// layer, which is every model before 6.0.
+    #[serde(default)]
+    pub mixers: Vec<MixerKind>,
     pub shared_expert: bool,
     pub max_seq_len: usize,
     pub rope_base: f32,
@@ -117,6 +122,7 @@ impl Default for TransformerConfig {
             num_experts: 8,
             experts_per_token: 2,
             moe_layers: (2..8).collect(),
+            mixers: Vec::new(),
             shared_expert: true,
             max_seq_len: 2048,
             rope_base: 10_000.0,
@@ -170,6 +176,22 @@ impl TransformerConfig {
         }
         if !self.moe_layers.is_empty() {
             self.moe_config().validate()?;
+        }
+        if !self.mixers.is_empty() && self.mixers.len() != self.n_layers {
+            return Err(NetworkError::InvalidConfig(format!(
+                "mixers lists {} layers, but the model has {}",
+                self.mixers.len(),
+                self.n_layers
+            )));
+        }
+        if let Some(kind) = self
+            .mixers
+            .iter()
+            .find(|&&kind| kind != MixerKind::Attention)
+        {
+            return Err(NetworkError::InvalidConfig(format!(
+                "{kind:?} mixers are not built yet"
+            )));
         }
         if self.lora.is_some_and(|lora| lora.rank == 0) {
             return Err(NetworkError::InvalidConfig(
@@ -341,6 +363,13 @@ impl TransformerBuilder {
     /// Layer indices that use a MoE feed-forward.
     pub fn moe_layers(mut self, layers: impl IntoIterator<Item = usize>) -> Self {
         self.config.moe_layers = layers.into_iter().collect();
+        self
+    }
+
+    /// The mixer of every layer, one entry per layer. Unset, every layer has
+    /// attention.
+    pub fn mixers(mut self, kinds: impl IntoIterator<Item = MixerKind>) -> Self {
+        self.config.mixers = kinds.into_iter().collect();
         self
     }
 
@@ -706,7 +735,7 @@ impl TransformerLm {
                 blocks
                     .last_mut()
                     .expect("a block was just pushed")
-                    .attention
+                    .attention_mut()
                     .set_causal(false);
             }
         }
@@ -757,15 +786,16 @@ impl TransformerLm {
         }
     }
 
-    /// One empty key/value cache per layer, sized for `max_seq_len`.
-    pub fn new_kv_caches(&self) -> Vec<KvCache> {
+    /// One empty decoding state per layer: for attention, a key/value cache
+    /// sized for `max_seq_len`.
+    pub fn new_mixer_states(&self) -> Vec<MixerState> {
         (0..self.config.n_layers)
             .map(|_| {
-                KvCache::with_capacity(
+                MixerState::Attention(KvCache::with_capacity(
                     self.config.n_kv_heads,
                     self.config.head_dim,
                     self.config.max_seq_len,
-                )
+                ))
             })
             .collect()
     }
@@ -849,7 +879,7 @@ impl TransformerLm {
     pub fn forward_cached(
         &self,
         ids: &[u32],
-        caches: &mut [KvCache],
+        caches: &mut [MixerState],
     ) -> Result<Matrix, NetworkError> {
         if caches.len() != self.blocks.len() {
             return Err(NetworkError::InvalidConfig(format!(
@@ -858,7 +888,7 @@ impl TransformerLm {
                 caches.len()
             )));
         }
-        self.check_length(ids.len(), caches.first().map_or(0, KvCache::len))?;
+        self.check_length(ids.len(), caches.first().map_or(0, MixerState::len))?;
 
         let mut hidden = self.embedding.forward(ids)?;
         for (block, cache) in self.blocks.iter().zip(caches.iter_mut()) {
@@ -1163,7 +1193,7 @@ impl TransformerLm {
     /// ```
     pub fn decoder(&self) -> Decoder<'_> {
         Decoder {
-            caches: self.new_kv_caches(),
+            caches: self.new_mixer_states(),
             model: self,
             history: Vec::new(),
             logits: None,
@@ -1197,7 +1227,7 @@ impl TransformerLm {
         }
         Ok(BatchDecoder {
             model: self,
-            caches: (0..sequences).map(|_| self.new_kv_caches()).collect(),
+            caches: (0..sequences).map(|_| self.new_mixer_states()).collect(),
             histories: vec![Vec::new(); sequences],
             logits: None,
             pending: None,
@@ -1536,7 +1566,7 @@ impl TransformerLm {
         // every block's query projection is one.
         self.blocks
             .iter()
-            .any(|block| block.attention.query.weight.quantized.is_some())
+            .any(|block| block.attention().query.weight.quantized.is_some())
     }
 
     /// Whether [`add_lora`](TransformerLm::add_lora) is in effect.
@@ -2682,7 +2712,7 @@ fn weights_needed(config: &TransformerConfig) -> u128 {
 /// for whatever comes next. Built by [`TransformerLm::decoder`].
 pub struct Decoder<'a> {
     model: &'a TransformerLm,
-    caches: Vec<KvCache>,
+    caches: Vec<MixerState>,
     history: Vec<u32>,
     logits: Option<Matrix>,
     /// Sampled but not yet run through the model. The forward pass for a token
@@ -2825,7 +2855,7 @@ impl<'a> Decoder<'a> {
                 .as_ref()
                 .map_or(0, crate::gpu_model::DeviceKv::len);
         }
-        self.caches.first().map_or(0, KvCache::len)
+        self.caches.first().map_or(0, MixerState::len)
     }
 
     /// Keeps the first `keep` ids of the history, appends `ids` and leaves the
@@ -2887,7 +2917,7 @@ impl<'a> Decoder<'a> {
 pub struct BatchDecoder<'a> {
     model: &'a TransformerLm,
     /// One set of caches per sequence on the host; empty sets on a device.
-    caches: Vec<Vec<KvCache>>,
+    caches: Vec<Vec<MixerState>>,
     histories: Vec<Vec<u32>>,
     /// `[sequences, vocab_size]`: each sequence's next-token logits.
     logits: Option<Matrix>,
@@ -3210,11 +3240,11 @@ mod tests {
         model
             .accumulate_step(&TokenBatch::new(&[[1u32, 2, 3, 4]]).unwrap())
             .unwrap();
-        let before = model.blocks[0].attention.query.weight.value.clone();
-        model.blocks[0].attention.query.weight.grad.data[0] = f32::NAN;
+        let before = model.blocks[0].attention().query.weight.value.clone();
+        model.blocks[0].attention_mut().query.weight.grad.data[0] = f32::NAN;
 
         assert!(model.step_clipped(1.0, 1.0).unwrap().is_nan());
-        assert_eq!(model.blocks[0].attention.query.weight.value, before);
+        assert_eq!(model.blocks[0].attention().query.weight.value, before);
         assert_eq!(model.optimizer_step(), 0);
         assert_eq!(model.grad_norm().unwrap(), 0.0);
     }
@@ -3260,7 +3290,7 @@ mod tests {
         let batch = TokenBatch::new(&[[1u32, 2, 3, 4]]).unwrap();
         let stepped = |max_norm: Option<f32>| {
             let mut model = tiny().optimizer(Optimizer::sgd(0.1)).build().unwrap();
-            let before = model.blocks[0].attention.query.weight.value.clone();
+            let before = model.blocks[0].attention().query.weight.value.clone();
             model.zero_grad();
             model.accumulate_step(&batch).unwrap();
             let norm = match max_norm {
@@ -3271,7 +3301,7 @@ mod tests {
                     norm
                 }
             };
-            let after = &model.blocks[0].attention.query.weight.value;
+            let after = &model.blocks[0].attention().query.weight.value;
             let delta: Vec<f32> = after
                 .data
                 .iter()
@@ -3328,13 +3358,13 @@ mod tests {
         let mut model = tiny().optimizer(Optimizer::sgd(0.05)).build().unwrap();
         model.quantization_aware(true).unwrap();
 
-        let before = model.blocks[0].attention.query.weight.value.clone();
+        let before = model.blocks[0].attention().query.weight.value.clone();
         model.zero_grad();
         model.accumulate_step(&batch).unwrap();
         assert!(model.grad_norm().unwrap() > 0.0);
         model.step(1.0);
 
-        let after = &model.blocks[0].attention.query.weight.value;
+        let after = &model.blocks[0].attention().query.weight.value;
         assert_ne!(after.data, before.data);
         // A step smaller than the grid it is rounded onto still lands
         // somewhere new: the stored weight never touches the grid.
@@ -4027,7 +4057,7 @@ mod tests {
             model
                 .blocks
                 .iter()
-                .all(|block| !block.attention.is_causal())
+                .all(|block| !block.attention().is_causal())
         );
 
         let path = std::env::temp_dir().join("rb_bidirectional.rbw");
@@ -4040,7 +4070,7 @@ mod tests {
             loaded
                 .blocks
                 .iter()
-                .all(|block| !block.attention.is_causal())
+                .all(|block| !block.attention().is_causal())
         );
         // Generation needs a cache, and a cache needs causality.
         assert!(
@@ -4121,7 +4151,7 @@ mod tests {
         let ids = [5u32, 9, 2, 17, 3];
         let (expected, _) = model.forward_train(&[&ids[..]]).unwrap();
 
-        let mut caches = model.new_kv_caches();
+        let mut caches = model.new_mixer_states();
         for (position, &id) in ids.iter().enumerate() {
             let logits = model.forward_cached(&[id], &mut caches).unwrap();
             for (actual, expected) in logits.data.iter().zip(expected.row(position)) {
@@ -4139,7 +4169,7 @@ mod tests {
         let ids = [7u32, 1, 12, 4];
         let (expected, _) = model.forward_train(&[&ids[..]]).unwrap();
 
-        let mut caches = model.new_kv_caches();
+        let mut caches = model.new_mixer_states();
         model.forward_cached(&ids[..2], &mut caches).unwrap();
         let logits = model.forward_cached(&ids[2..3], &mut caches).unwrap();
 
@@ -4174,7 +4204,7 @@ mod tests {
             .generate(&prompt, 5, &mut crate::Sampler::greedy())
             .unwrap();
 
-        let mut caches = model.new_kv_caches();
+        let mut caches = model.new_mixer_states();
         let mut logits = model.forward_cached(&prompt, &mut caches).unwrap();
         let mut expected = Vec::new();
         for _ in 0..5 {
@@ -4347,7 +4377,7 @@ mod tests {
         let (actual, _) = model.forward_train(&[&ids[..]]).unwrap();
         assert_eq!(actual.data, expected.data);
 
-        let mut caches = model.new_kv_caches();
+        let mut caches = model.new_mixer_states();
         let decoded = model.forward_cached(&ids, &mut caches).unwrap();
         for (got, want) in decoded.data.iter().zip(&expected.data) {
             assert!((got - want).abs() < 1e-4, "{got} vs {want}");
@@ -4391,7 +4421,7 @@ mod tests {
             ("embedding", |m| &mut m.embedding.weight, 8 * d_model),
             (
                 "attention output",
-                |m| &mut m.blocks[2].attention.output.weight,
+                |m| &mut m.blocks[2].attention_mut().output.weight,
                 0,
             ),
             (
@@ -4469,6 +4499,26 @@ mod tests {
                 loss.auxiliary_loss
             );
         }
+    }
+
+    #[test]
+    fn mixers_must_name_every_layer_and_only_built_kinds() {
+        assert!(tiny().mixers([MixerKind::Attention; 3]).build().is_ok());
+        assert!(tiny().mixers([MixerKind::Attention; 2]).build().is_err());
+        for kind in [MixerKind::Mla, MixerKind::GatedDelta] {
+            let error = tiny()
+                .mixers([MixerKind::Attention, kind, MixerKind::Attention])
+                .build()
+                .unwrap_err();
+            assert!(error.to_string().contains("not built yet"), "{error}");
+        }
+    }
+
+    #[test]
+    fn listing_attention_everywhere_is_the_default_model() {
+        let plain = tiny().build().unwrap();
+        let listed = tiny().mixers([MixerKind::Attention; 3]).build().unwrap();
+        assert_eq!(plain.blocks, listed.blocks);
     }
 
     #[test]
@@ -4768,7 +4818,7 @@ mod tests {
     #[test]
     fn a_cached_decode_past_the_maximum_is_rejected() {
         let model = tiny().max_seq_len(3).build().unwrap();
-        let mut caches = model.new_kv_caches();
+        let mut caches = model.new_mixer_states();
         model.forward_cached(&[1, 2, 3], &mut caches).unwrap();
 
         assert!(matches!(

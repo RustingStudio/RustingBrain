@@ -2413,12 +2413,12 @@ mod tests {
         model
             .add_lora(crate::transformer::LoraConfig::new(4))
             .unwrap();
-        let weights = model.blocks[0].attention.query.weight.len();
+        let weights = model.blocks[0].attention().query.weight.len();
         assert!(model.quantize_lora_base().unwrap() > 0);
         assert!(model.has_quantized_base());
         model.to_cuda(0, 8192).unwrap();
         let device = model.blocks[0]
-            .attention
+            .attention()
             .query
             .weight
             .device
@@ -2460,7 +2460,7 @@ mod tests {
         assert!(model.has_quantized_base());
         model.to_cuda(0, 8192).unwrap();
         let device = model.blocks[0]
-            .attention
+            .attention()
             .query
             .weight
             .device
@@ -2489,7 +2489,7 @@ mod tests {
         gpu.set_mixed_precision(mixed);
         gpu.to_cuda(0, 8192).unwrap();
         let ids = [3u32, 8, 1, 5, 2, 7];
-        let before = cpu.blocks[0].attention.query.weight.value.clone();
+        let before = cpu.blocks[0].attention().query.weight.value.clone();
 
         // Two steps, not one. `up` starts at zero, so the first step is the
         // only thing that moves it off zero and the second is the first one
@@ -2509,12 +2509,12 @@ mod tests {
         // The frozen base is the same matrix it started as, on both paths.
         assert_close(
             "frozen base weight",
-            &gpu.blocks[0].attention.query.weight.value.data,
+            &gpu.blocks[0].attention().query.weight.value.data,
             &before.data,
             0.0,
         );
         let adapter = gpu.blocks[0]
-            .attention
+            .attention()
             .query
             .lora
             .as_ref()
@@ -3181,8 +3181,8 @@ mod tests {
         gpu.to_cuda(0, 8192).unwrap();
         let ids = [3u32, 8, 1, 5];
 
-        let mut host_caches = cpu.new_kv_caches();
-        let mut device_caches = gpu.new_kv_caches();
+        let mut host_caches = cpu.new_mixer_states();
+        let mut device_caches = gpu.new_mixer_states();
         let host = cpu.forward_cached(&ids, &mut host_caches).unwrap();
         let device = gpu.forward_cached(&ids, &mut device_caches).unwrap();
 

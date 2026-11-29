@@ -570,7 +570,7 @@ pub fn export_transformer(
 
     for block in &model.blocks {
         let normed = rms_norm(&mut graph, &block.attention_norm, &hidden);
-        let attended = attention(&mut graph, &block.attention, seq_len, &normed);
+        let attended = attention(&mut graph, block.attention(), seq_len, &normed);
         hidden = graph.op("Add", &[&hidden, &attended], "residual", &[]);
 
         let normed = rms_norm(&mut graph, &block.feed_forward_norm, &hidden);
