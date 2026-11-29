@@ -1,7 +1,8 @@
 //! One decoder block: pre-norm attention, then a pre-norm feed-forward.
 //!
 //! Both sub-layers are residual, so a block is
-//! `x + attn(norm(x))` followed by `y + ffn(norm(y))`.
+//! `x + s * attn(norm(x))` followed by `y + s * ffn(norm(y))`, `s` being the
+//! block's residual scale: one outside Progressive Residual Warmup.
 
 use crate::attention::{AttentionCache, KvCache, MultiHeadAttention};
 use crate::batch::Layout;
@@ -14,6 +15,7 @@ use crate::rope::Rope;
 use rand::rngs::StdRng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::norm::RmsNorm;
 
@@ -177,6 +179,15 @@ pub struct TransformerBlock {
     pub attention: MultiHeadAttention,
     pub feed_forward_norm: RmsNorm,
     pub feed_forward: FeedForward,
+    /// The factor on both residual branches, set through
+    /// [`TransformerLm::set_residual_scales`](crate::transformer::TransformerLm::set_residual_scales).
+    /// Run state, so never serialized: a restored block comes back at one.
+    #[serde(skip, default = "unit_scale")]
+    pub(crate) residual_scale: f32,
+}
+
+fn unit_scale() -> f32 {
+    1.0
 }
 
 impl TransformerBlock {
@@ -203,6 +214,7 @@ impl TransformerBlock {
             )?,
             feed_forward_norm: RmsNorm::new(d_model, rmsnorm_eps),
             feed_forward,
+            residual_scale: 1.0,
         })
     }
 
@@ -219,7 +231,7 @@ impl TransformerBlock {
         let (attended, attention) = self.attention.forward_train(&attention_normed, layout)?;
 
         let mut residual = attended;
-        add_in_place(&mut residual, input);
+        join(&mut residual, input, self.residual_scale);
 
         let feed_forward_normed = self.feed_forward_norm.forward(&residual);
         let (projected, feed_forward) = self
@@ -227,7 +239,7 @@ impl TransformerBlock {
             .forward_train(&feed_forward_normed, layout)?;
 
         let mut output = projected;
-        add_in_place(&mut output, &residual);
+        join(&mut output, &residual, self.residual_scale);
 
         Ok((
             output,
@@ -248,11 +260,11 @@ impl TransformerBlock {
     ) -> Result<Matrix, NetworkError> {
         let attention_normed = self.attention_norm.forward(input);
         let mut residual = self.attention.forward_cached(&attention_normed, cache)?;
-        add_in_place(&mut residual, input);
+        join(&mut residual, input, self.residual_scale);
 
         let feed_forward_normed = self.feed_forward_norm.forward(&residual);
         let mut output = self.feed_forward.forward(&feed_forward_normed)?;
-        add_in_place(&mut output, &residual);
+        join(&mut output, &residual, self.residual_scale);
 
         Ok(output)
     }
@@ -262,17 +274,26 @@ impl TransformerBlock {
         cache: &TransformerBlockCache,
         grad_output: &Matrix,
     ) -> Result<Matrix, NetworkError> {
-        let grad_projected = self.feed_forward.backward(&cache.feed_forward, grad_output);
+        // A branch sees the upstream gradient times its residual scale.
+        // Everything behind it is linear in that gradient, so its weights and
+        // its input pick the factor up from here, while a routed layer's
+        // auxiliary losses, which never crossed the scaled add, do not.
+        let scale = self.residual_scale;
+        let grad_projected = self
+            .feed_forward
+            .backward(&cache.feed_forward, &scaled(grad_output, scale));
         let mut grad_residual = self
             .feed_forward_norm
             .backward(&cache.residual, &grad_projected);
         // The residual connection passes the upstream gradient through
         // untouched alongside the branch gradient.
-        add_in_place(&mut grad_residual, grad_output);
+        join(&mut grad_residual, grad_output, 1.0);
 
-        let grad_attended = self.attention.backward(&cache.attention, &grad_residual)?;
+        let grad_attended = self
+            .attention
+            .backward(&cache.attention, &scaled(&grad_residual, scale))?;
         let mut grad_input = self.attention_norm.backward(&cache.input, &grad_attended);
-        add_in_place(&mut grad_input, &grad_residual);
+        join(&mut grad_input, &grad_residual, 1.0);
 
         Ok(grad_input)
     }
@@ -315,19 +336,30 @@ impl TransformerBlock {
     }
 }
 
-fn add_in_place(target: &mut Matrix, source: &Matrix) {
-    debug_assert_eq!(target.data.len(), source.data.len());
+/// `branch = scale * branch + stream`: a residual add, the branch scaled.
+fn join(branch: &mut Matrix, stream: &Matrix, scale: f32) {
+    debug_assert_eq!(branch.data.len(), stream.data.len());
     // Two residual adds per block per pass over `[rows, d_model]`. Pure
     // streaming work, so it is worth spreading over the cores' memory ports.
-    target
+    branch
         .data
         .par_chunks_mut(8192)
-        .zip(source.data.par_chunks(8192))
+        .zip(stream.data.par_chunks(8192))
         .for_each(|(destination, source)| {
             for (slot, value) in destination.iter_mut().zip(source) {
-                *slot += value;
+                *slot = *slot * scale + value;
             }
         });
+}
+
+/// `scale * grad`, without a copy at the scale every block has outside warmup.
+fn scaled(grad: &Matrix, scale: f32) -> Cow<'_, Matrix> {
+    if scale == 1.0 {
+        return Cow::Borrowed(grad);
+    }
+    let mut grad = grad.clone();
+    grad.data.iter_mut().for_each(|value| *value *= scale);
+    Cow::Owned(grad)
 }
 
 #[cfg(test)]

@@ -921,6 +921,12 @@ extern "C" __global__ void router_grad_logits(float*gl,const float*gp,const floa
 extern "C" __global__ void add_inplace(float*a,const float*b,int off,int n,int keep){int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(((n|off)&3)==0){int q=n>>2;if(i>=q)return;float4*d=(float4*)a;float4 y=((const float4*)(b+off))[i];if(keep){float4 x=d[i];y.x+=x.x;y.y+=x.y;y.z+=x.z;y.w+=x.w;}d[i]=y;return;}
  if(i<n)a[i]=keep?a[i]+b[off+i]:b[off+i];}
+// `dst = a*src + b*dst`, for a block whose residual scale is not one: `b = 1`
+// folds the scaled branch into the stream, `b = 0` writes the scaled upstream
+// gradient into a buffer nothing has set, so `dst` goes unread.
+extern "C" __global__ void axpby(float*dst,const float*src,int n,float a,float b){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dst[i]=b==0.f?a*src[i]:a*src[i]+b*dst[i];
+}
 
 // Cross-entropy over one chunk of logit rows, in place: the row comes in as
 // logits and leaves as dL/dlogits, so the largest tensor in a training step is

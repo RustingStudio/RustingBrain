@@ -3038,6 +3038,90 @@ mod tests {
         }
     }
 
+    /// ProRes factors on both blocks, the dense one and the routed one: the
+    /// forward pass, a training step with and without recomputed activations,
+    /// and a cached decode all have to agree with the host.
+    #[test]
+    fn residual_scales_on_the_device_match_the_host_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let scales = [0.5, 0.25];
+        let ids = [3u32, 8, 1, 5, 2, 7];
+        for checkpoint in [false, true] {
+            let mut cpu = tiny().build().unwrap();
+            cpu.set_residual_scales(&scales).unwrap();
+            let mut gpu = cpu.clone();
+            if checkpoint {
+                gpu.set_checkpoint([0, 1]);
+            }
+            gpu.to_cuda(0, 8192).unwrap();
+
+            let (host_logits, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+            let (device_logits, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+            assert_close("logits", &device_logits.data, &host_logits.data, 1e-3);
+
+            let mut host_decoder = cpu.decoder();
+            let mut device_decoder = gpu.decoder();
+            for turn in [&ids[..4], &ids[4..5]] {
+                host_decoder.feed(turn).unwrap();
+                device_decoder.feed(turn).unwrap();
+                assert_close(
+                    "decoded logits",
+                    device_decoder.logits().unwrap(),
+                    host_decoder.logits().unwrap(),
+                    1e-3,
+                );
+            }
+            drop(device_decoder);
+
+            let host = cpu.train_step(&[&ids[..]]).unwrap();
+            let device = gpu.train_step(&[&ids[..]]).unwrap();
+            gpu.sync_from_device().unwrap();
+            assert!((host.total() - device.total()).abs() < 1e-3);
+            for (index, (device_param, host_param)) in
+                gpu.params_mut().iter().zip(cpu.params_mut()).enumerate()
+            {
+                assert_close(
+                    &format!("checkpoint {checkpoint}, parameter {index}"),
+                    &device_param.value.data,
+                    &host_param.value.data,
+                    1e-3,
+                );
+            }
+        }
+
+        // BF16 activations: the scaled model still tracks the host, and the
+        // factors are not silently dropped (unit scales land far from it).
+        let mut cpu = tiny().mixed_precision(true).build().unwrap();
+        let mut gpu = cpu.clone();
+        cpu.set_residual_scales(&scales).unwrap();
+        gpu.to_cuda(0, 8192).unwrap();
+        let (host_logits, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+        let (unscaled, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+        gpu.set_residual_scales(&scales).unwrap();
+        let (device_logits, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+        assert_close("BF16 logits", &device_logits.data, &host_logits.data, 5e-3);
+        let gap = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(gap(&unscaled.data, &host_logits.data) > 2e-2);
+
+        let batch = crate::batch::TokenBatch::new(&[ids]).unwrap();
+        cpu.zero_grad();
+        gpu.zero_grad();
+        cpu.accumulate_step(&batch).unwrap();
+        gpu.accumulate_step(&batch).unwrap();
+        let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+        assert!(
+            (device - host).abs() <= 2e-2 * host,
+            "BF16 gradient norm: {device} on the device vs {host} on the host"
+        );
+    }
+
     /// Recomputing both blocks in the backward pass, the routed one included,
     /// must train exactly like keeping their activations.
     #[test]

@@ -1,5 +1,22 @@
 # Changelog
 
+## 5.1.0
+
+- `TransformerLm::set_residual_scales(&[f32])`: one factor per layer on both
+  of that layer's residual branches, which then compute
+  `x + scale * F(norm(x))`. An empty slice puts every layer back at one. It is
+  the hook for Progressive Residual Warmup (ProRes, arXiv 2603.05369). The
+  crate holds no schedule: the caller computes
+  `alpha(l, t) = min(t / (T * l), 1)` for layer `l` of `1..=L` and sets it
+  before each step. Host and device read the factor, in training (recomputed
+  blocks included) and in cached decoding, for dense and routed feed-forwards.
+  The backward pass scales the upstream gradient each branch reads, so a
+  routed layer's auxiliary losses keep their full gradient. On the device a
+  layer at one runs the same kernels as before; a layer below one costs two
+  small kernels a branch each way. The factors are run state, like
+  `set_checkpoint`: no checkpoint stores them, and a restored model has every
+  layer at one.
+
 ## 5.0.0
 
 A major version: the image pipeline's public types gained fields and variants.

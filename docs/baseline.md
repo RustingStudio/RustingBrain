@@ -42,6 +42,33 @@ Contended figures for the same configurations ran at 16989, 18651, 21295 and
 14453 tok/s: **the clean card is 2.14x faster**, and nothing else in this
 repository changed between the two sets.
 
+## Kaze-T v0.1 shape (253.3M dense)
+
+Measured 2026-11-29 at version 5.1.0 with
+`sweep_arch 49152 1024 18 <batch> <seq> 0 8 2 <checkpointed> <adam8>`: 18
+layers, `d_model` 1024, GQA 16/4 heads, SwiGLU 2,816, BF16 activations. Peak
+is the whole card, about 900 MiB of desktop included. One run each, on a card
+no other process was computing on.
+
+| Batch x sequence | Adam state | Checkpointed blocks | tok/s | MFU | Peak |
+|---|---|---|---|---|---|
+| 4 x 1024 | FP32 | 0 | 10694 | 74.7% | 9017 MiB |
+| 8 x 1024 | 8-bit | 0 | 10625 | 74.2% | 11129 MiB |
+| 2 x 2048 | FP32 | 0 | 9777 | 77.1% | 9017 MiB |
+| 2 x 2048 | 8-bit | 0 | 9856 | 77.8% | 7705 MiB |
+| 4 x 2048 | 8-bit | 0 | 10394 | 82.0% | 11129 MiB |
+| 4 x 2048 | 8-bit | 6 | 9560 | 75.4% | 9417 MiB |
+| 4 x 2048 | 8-bit | 12 | 8910 | 70.3% | 7751 MiB |
+| 4 x 2048 | 8-bit | 18 | 8039 | 63.4% | 5985 MiB |
+| 1 x 4096 | 8-bit | 0 | 8272 | 80.3% | 7705 MiB |
+| 2 x 4096 | 8-bit | 18 | 7006 | 68.0% | 5981 MiB |
+
+4 x 2048 and 8 x 1024 with FP32 Adam state and no checkpointing run out of
+memory. 8-bit state costs no throughput. Each checkpointed block costs about
+1.3% of throughput and frees about 290 MiB at 4 x 2048, so checkpointing is
+for a shape that fits no other way: 2 x 2048 with twice the accumulation
+gives the same gradient as 4 x 2048 at 94% of its speed and 3.4 GiB less.
+
 ## Peak VRAM
 
 | Configuration | Peak (including 1258 MiB desktop) |

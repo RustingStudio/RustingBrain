@@ -86,6 +86,7 @@ pub(crate) struct ModelKernels {
     aux_grad: CudaFunction,
     grad_logits: CudaFunction,
     add: CudaFunction,
+    axpby: CudaFunction,
     cross_entropy: CudaFunction,
     cross_entropy_bf16: CudaFunction,
     pub(crate) to_bf16: CudaFunction,
@@ -141,6 +142,7 @@ impl ModelKernels {
             aux_grad: get("moe_aux_grad")?,
             grad_logits: get("router_grad_logits")?,
             add: get("add_inplace")?,
+            axpby: get("axpby")?,
             cross_entropy: get("ce_loss_grad")?,
             cross_entropy_bf16: get("ce_loss_grad_bf16")?,
             to_bf16: get("to_bf16")?,
@@ -1171,6 +1173,79 @@ impl Gpu<'_> {
                 .map_err(cuda_err("addition kernel"))?;
         }
         Ok(())
+    }
+
+    /// `dst[..n] = a * src[..n] + b * dst[..n]`, `dst` going unread at `b = 0`.
+    fn axpby(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        n: usize,
+        a: f32,
+        b: f32,
+    ) -> Result<(), NetworkError> {
+        unsafe {
+            self.context
+                .stream
+                .launch_builder(&self.context.model.axpby)
+                .arg(dst)
+                .arg(src)
+                .arg(&(n as i32))
+                .arg(&a)
+                .arg(&b)
+                .launch(cfg(n))
+                .map_err(cuda_err("scaled addition kernel"))?;
+        }
+        Ok(())
+    }
+
+    /// Where a residual branch accumulates when its block's residual scale is
+    /// not one: a zeroed buffer of its own, which [`Gpu::join`] folds into the
+    /// stream scaled. At one there is none, and the branch adds straight into
+    /// the stream through its last GEMM's `beta` as it always has.
+    // ponytail: two extra kernels a branch while a layer warms up, none after.
+    // Thread the factor into that GEMM's alpha if a profile of the warmup
+    // steps ever shows these.
+    pub(crate) fn branch(
+        &self,
+        scale: f32,
+        len: usize,
+    ) -> Result<Option<CudaSlice<f32>>, NetworkError> {
+        if scale == 1.0 {
+            Ok(None)
+        } else {
+            self.zeros(len).map(Some)
+        }
+    }
+
+    /// `stream += scale * branch`, for a branch [`Gpu::branch`] set aside.
+    pub(crate) fn join(
+        &self,
+        stream: &mut CudaSlice<f32>,
+        branch: Option<CudaSlice<f32>>,
+        scale: f32,
+        len: usize,
+    ) -> Result<(), NetworkError> {
+        match branch {
+            Some(branch) => self.axpby(stream, &branch, len, scale, 1.0),
+            None => Ok(()),
+        }
+    }
+
+    /// `scale * grad`, the upstream gradient a scaled residual branch reads
+    /// in the backward pass; none at a scale of one, where it reads `grad`.
+    pub(crate) fn scaled(
+        &self,
+        grad: &CudaSlice<f32>,
+        len: usize,
+        scale: f32,
+    ) -> Result<Option<CudaSlice<f32>>, NetworkError> {
+        if scale == 1.0 {
+            return Ok(None);
+        }
+        let mut scaled = self.uninit(len)?;
+        self.axpby(&mut scaled, grad, len, scale, 0.0)?;
+        Ok(Some(scaled))
     }
 
     pub(crate) fn gather(
@@ -3017,17 +3092,20 @@ fn forward_block(
 
     // The residual add is the output projection's GEMM with beta = 1 over the
     // duplicate the norm above left behind, so it costs no extra kernel.
+    let residual_scale = block.residual_scale;
     let output_weight = gpu.pack(&[&attention.output], merged.is_narrow())?;
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
     gpu.linear_packed(
         &output_weight.all(),
         d_model,
         query_width,
         &merged.all(),
         merged.is_narrow(),
-        &mut residual,
+        branch.as_mut().unwrap_or(&mut residual),
         rows,
         1.0,
     )?;
+    gpu.join(&mut residual, branch, residual_scale, rows * d_model)?;
 
     let feed_forward_weight = gpu.upload(&block.feed_forward_norm.weight.value.data)?;
     let (feed_forward_normed, feed_forward_inverse_rms, output) = gpu.rmsnorm(
@@ -3040,12 +3118,14 @@ fn forward_block(
         true,
     )?;
     let mut output = output.expect("a norm asked for a duplicate returns one");
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
+    let target = branch.as_mut().unwrap_or(&mut output);
     let feed_forward = match &block.feed_forward {
         FeedForward::SwiGlu(ffn) => FfnCache::Dense(forward_swiglu(
             gpu,
             ffn,
             &feed_forward_normed,
-            &mut output,
+            target,
             rows,
         )?),
         FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
@@ -3054,7 +3134,7 @@ fn forward_block(
                 gpu,
                 moe,
                 &feed_forward_normed,
-                &mut output,
+                target,
                 valid,
                 valid_tokens,
                 rows,
@@ -3063,6 +3143,7 @@ fn forward_block(
             FfnCache::Moe(Box::new(cache))
         }
     };
+    gpu.join(&mut output, branch, residual_scale, rows * d_model)?;
 
     Ok((
         output,
@@ -4474,17 +4555,20 @@ fn decode_block(
             }
         }
     }
+    let residual_scale = block.residual_scale;
     let output_weight = gpu.decode_pack(&[&attention.output], merged.is_narrow())?;
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
     gpu.project(
         &output_weight,
         d_model,
         query_width,
         &merged.all(),
         merged.is_narrow(),
-        &mut residual.slice_mut(..),
+        &mut branch.as_mut().unwrap_or(&mut residual).slice_mut(..),
         rows,
         1.0,
     )?;
+    gpu.join(&mut residual, branch, residual_scale, rows * d_model)?;
 
     let feed_forward_weight = gpu.decode_norm(&block.feed_forward_norm.weight.value.data)?;
     let (normed, _, output) = gpu.rmsnorm(
@@ -4497,9 +4581,11 @@ fn decode_block(
         true,
     )?;
     let mut output = output.expect("a norm asked for a duplicate returns one");
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
+    let target = branch.as_mut().unwrap_or(&mut output);
     match &block.feed_forward {
         FeedForward::SwiGlu(ffn) => {
-            forward_swiglu(gpu, ffn, &normed, &mut output, rows)?;
+            forward_swiglu(gpu, ffn, &normed, target, rows)?;
         }
         FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
         FeedForward::Moe(moe)
@@ -4507,12 +4593,13 @@ fn decode_block(
                 && (!gpu.context.int8_decode.load(Ordering::Relaxed)
                     || (moe.d_model() % 16 == 0 && moe.config.d_ff % 16 == 0)) =>
         {
-            decode_moe(gpu, moe, &normed, &mut output, valid, rows)?;
+            decode_moe(gpu, moe, &normed, target, valid, rows)?;
         }
         FeedForward::Moe(moe) => {
-            forward_moe(gpu, moe, &normed, &mut output, valid, rows, rows)?;
+            forward_moe(gpu, moe, &normed, target, valid, rows, rows)?;
         }
     }
+    gpu.join(&mut output, branch, residual_scale, rows * d_model)?;
     Ok(output)
 }
 
@@ -4681,6 +4768,21 @@ fn backward_block(
     let d_model = block.attention.d_model();
     let (attention_slot, feed_forward_slot) = norm_slot(index);
 
+    // A branch reads the upstream gradient times its residual scale.
+    // Everything behind it is linear in that gradient, so its weights and its
+    // input pick the factor up from here, while a routed layer's auxiliary
+    // losses, which never crossed the scaled add, do not.
+    let residual_scale = block.residual_scale;
+    let scaled_output = gpu.scaled(grad_output, rows * d_model, residual_scale)?;
+    let scaled_act = match (&scaled_output, grad_output_act) {
+        (Some(scaled), Some(act)) => {
+            Some(gpu.narrowed(&scaled.slice(..), rows * d_model, act.is_narrow())?)
+        }
+        _ => None,
+    };
+    let branch_output = scaled_output.as_ref().unwrap_or(grad_output);
+    let branch_act = scaled_act.as_ref().or(grad_output_act);
+
     let mut grad_normed = match block.feed_forward {
         FeedForward::SwiGlu(_) => gpu.uninit(rows * d_model)?,
         _ => gpu.zeros(rows * d_model)?,
@@ -4691,7 +4793,7 @@ fn backward_block(
             ffn,
             ffn_cache,
             &cache.feed_forward_normed,
-            grad_output_act.expect("a dense feed forward was handed its operand"),
+            branch_act.expect("a dense feed forward was handed its operand"),
             &mut grad_normed,
             rows,
         )?,
@@ -4700,7 +4802,7 @@ fn backward_block(
             moe,
             moe_cache,
             &cache.feed_forward_normed,
-            grad_output,
+            branch_output,
             &mut grad_normed,
             batch.valid_tokens,
             rows,
@@ -4728,6 +4830,12 @@ fn backward_block(
         d_model,
     )?;
     let grad_residual_act = grad_residual_act.expect("a copy was asked for");
+    let grad_residual_act = match gpu.scaled(&grad_residual, rows * d_model, residual_scale)? {
+        Some(scaled) => {
+            gpu.narrowed(&scaled.slice(..), rows * d_model, cache.merged.is_narrow())?
+        }
+        None => grad_residual_act,
+    };
 
     let grad_attention_normed = backward_attention(gpu, block, cache, &grad_residual_act, batch)?;
 

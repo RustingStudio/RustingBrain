@@ -2249,6 +2249,35 @@ impl TransformerLm {
         Ok(())
     }
 
+    /// One factor per layer on both of that layer's residual branches, which
+    /// then compute `x + scale * F(norm(x))`. No factors puts every layer
+    /// back at one.
+    ///
+    /// The hook for Progressive Residual Warmup (ProRes, arXiv 2603.05369),
+    /// whose schedule `min(t / (T * l), 1)` for layer `l` of `1..=L` at step
+    /// `t` is the caller's to compute and set before each step. Host and
+    /// device both read it, training and decoding alike, and a layer at one
+    /// costs what it did without it. Run state, like
+    /// [`TransformerLm::set_checkpoint`]: a restored model comes back with
+    /// every layer at one.
+    pub fn set_residual_scales(&mut self, scales: &[f32]) -> Result<(), NetworkError> {
+        if !scales.is_empty() && scales.len() != self.blocks.len() {
+            return Err(NetworkError::InvalidInput {
+                expected: self.blocks.len(),
+                actual: scales.len(),
+            });
+        }
+        if let Some(scale) = scales.iter().find(|scale| !scale.is_finite()) {
+            return Err(NetworkError::InvalidSnapshot(format!(
+                "a residual scale has to be finite, got {scale}"
+            )));
+        }
+        for (index, block) in self.blocks.iter_mut().enumerate() {
+            block.residual_scale = scales.get(index).copied().unwrap_or(1.0);
+        }
+        Ok(())
+    }
+
     /// Overrides the checkpointed blocks chosen at build time. See
     /// [`TransformerBuilder::checkpoint`]; a restored model comes back with
     /// none.
@@ -4302,6 +4331,109 @@ mod tests {
                 "column {column}: {} vs {numeric}",
                 analytic[index]
             );
+        }
+    }
+
+    #[test]
+    fn a_zero_residual_scale_makes_a_layer_the_identity() {
+        let mut model = tiny().build().unwrap();
+        let ids = [3u32, 8, 1, 5];
+        let mut shorter = model.clone();
+        shorter.blocks.pop();
+        let (expected, _) = shorter.forward_train(&[&ids[..]]).unwrap();
+
+        model.set_residual_scales(&[1.0, 1.0, 0.0]).unwrap();
+        let (actual, _) = model.forward_train(&[&ids[..]]).unwrap();
+        assert_eq!(actual.data, expected.data);
+
+        let mut caches = model.new_kv_caches();
+        let decoded = model.forward_cached(&ids, &mut caches).unwrap();
+        for (got, want) in decoded.data.iter().zip(&expected.data) {
+            assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+        }
+
+        // One factor per layer, or none at all.
+        assert!(model.set_residual_scales(&[1.0]).is_err());
+        assert!(model.set_residual_scales(&[1.0, f32::NAN, 1.0]).is_err());
+        model.set_residual_scales(&[]).unwrap();
+        let (full, _) = model.forward_train(&[&ids[..]]).unwrap();
+        assert_ne!(full.data, expected.data);
+    }
+
+    #[test]
+    fn residual_scale_gradient_matches_finite_differences() {
+        let mut model = tiny()
+            .moe_layers([1])
+            .aux_loss_weight(0.0)
+            .router_z_loss_weight(0.0)
+            .build()
+            .unwrap();
+        model.set_residual_scales(&[1.0, 0.6, 0.3]).unwrap();
+        let ids = [3u32, 8, 1, 5];
+        let loss_of = |probe: &TransformerLm| {
+            causal_lm_loss(&probe.forward_train(&[&ids[..]]).unwrap().0, &ids)
+                .unwrap()
+                .loss
+        };
+
+        let (logits, cache) = model.forward_train(&[&ids[..]]).unwrap();
+        let loss = causal_lm_loss(&logits, &ids).unwrap();
+        model.zero_grad();
+        model.backward(&cache, &loss.grad_logits).unwrap();
+
+        // The embedding sees every block's input gradient; the two weights sit
+        // inside scaled branches, one per branch kind.
+        let epsilon = 1e-4;
+        let d_model = model.config.d_model;
+        type Probe = fn(&mut TransformerLm) -> &mut Param;
+        let probes: [(&str, Probe, usize); 3] = [
+            ("embedding", |m| &mut m.embedding.weight, 8 * d_model),
+            (
+                "attention output",
+                |m| &mut m.blocks[2].attention.output.weight,
+                0,
+            ),
+            (
+                "feed-forward down",
+                |m| match &mut m.blocks[2].feed_forward {
+                    FeedForward::SwiGlu(ffn) => &mut ffn.down.weight,
+                    _ => unreachable!("block 2 is dense here"),
+                },
+                0,
+            ),
+        ];
+        for (label, param, first) in probes {
+            let analytic = param(&mut model).grad.data.clone();
+            for (index, &analytic) in analytic.iter().enumerate().skip(first).take(8) {
+                let mut probe = model.clone();
+                param(&mut probe).value.data[index] += epsilon;
+                let high = loss_of(&probe);
+                param(&mut probe).value.data[index] -= 2.0 * epsilon;
+                let low = loss_of(&probe);
+                let numeric = (high - low) / (2.0 * epsilon);
+                assert!(
+                    (analytic - numeric).abs() < 1e-2,
+                    "{label} {index}: {analytic} vs {numeric}"
+                );
+            }
+            assert!(analytic[first..first + 8].iter().any(|&g| g.abs() > 1e-3));
+        }
+    }
+
+    #[test]
+    fn unit_scales_change_nothing() {
+        let mut plain = tiny().build().unwrap();
+        let mut scaled = plain.clone();
+        scaled.set_residual_scales(&[1.0; 3]).unwrap();
+        let ids = [3u32, 8, 1, 5];
+
+        for _ in 0..2 {
+            let a = plain.train_step(&[&ids[..]]).unwrap();
+            let b = scaled.train_step(&[&ids[..]]).unwrap();
+            assert_eq!(a.total(), b.total());
+        }
+        for (a, b) in plain.params_mut().iter().zip(scaled.params_mut()) {
+            assert_eq!(a.value.data, b.value.data);
         }
     }
 
