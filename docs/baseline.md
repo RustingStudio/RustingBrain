@@ -69,6 +69,40 @@ memory. 8-bit state costs no throughput. Each checkpointed block costs about
 for a shape that fits no other way: 2 x 2048 with twice the accumulation
 gives the same gradient as 4 x 2048 at 94% of its speed and 3.4 GiB less.
 
+## Kaze 6.0 baseline: routed v0.2 shape, attention everywhere
+
+`examples/bench_kaze.rs` on branch `kaze-6.0` (base e5c5a25, 6.0.0-dev),
+2026-11-29, RTX 3060 12 GB. The shape is v0.2 with GQA 16/4/64 attention in
+every layer, where v0.2 will have Gated DeltaNet and MLA: vocabulary 49,152,
+`d_model` 1024, 16 layers, dense SwiGLU 4096 on layers 0-2, MoE 16 experts
+top-4 at 640 on layers 3-15. That is 564.8M total and 258.1M active
+parameters. It uses 8-bit Adam state, mixed precision, random ids over the
+whole vocabulary, and 5 warm-up and 20 timed steps. MFU uses the formula
+above against 25 TFLOP/s. Peak is `nvidia-smi` for the whole card, and about
+1000 MiB of it is the desktop.
+
+| Batch x seq | Checkpointed blocks | Tokens/s | MFU | Peak |
+|---|---|---|---|---|
+| 1 x 512 | 0 | 3607 | 23.8% | 10699 MiB |
+| 1 x 1024 | 0 | 5179 | 36.2% | 11181 MiB |
+| 2 x 1024 | 16 | 5500 | 38.5% | 9997 MiB |
+| 4 x 1024 | 16 | 6645 | 46.5% | 10137 MiB |
+| 2 x 2048 | 16 | 6257 | 48.8% | 10137 MiB |
+| 4 x 2048 | 16 | 6915 | 54.0% | 10969 MiB |
+
+These shapes run out of memory in the first step: 4 x 1024 at 0, 4 and 8
+checkpointed blocks; 2 x 2048 at 0, 4 and 8; 4 x 2048 at 0, 4 and 8.
+
+**Gate G0 passes**, but only with every block checkpointed. 4 x 2048 peaks at
+about 9970 MiB for the process (9.7 GiB), under the 10.5 GiB budget. The
+fixed cost is the problem. Even 1 x 512 peaks at about 9.5 GiB. Section 2 of
+`rustingbrainupdate.md` estimates 5.3 GiB for weights, gradients and 8-bit
+state at this size. The other roughly 3.5 GiB is not yet accounted for, and
+the likely candidates are the memoized BF16 packs (about 1.1 GiB for 565M
+weights). Phase 8.2 (`vram_probe` accounting) and rung 2 of the 8.3 ladder
+are where it is found. MoE throughput rises with the batch: 4 x 2048 runs at
+54% MFU, against 82% for the dense v0.1 shape.
+
 ## Peak VRAM
 
 | Configuration | Peak (including 1258 MiB desktop) |

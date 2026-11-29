@@ -1,6 +1,6 @@
 [package]
 name = "rusting_brain"
-version = "5.1.0"
+version = "6.0.0-dev"
 edition = "2024"
 description = "A Rust deep-learning library for training and running transformer language models, dense and mixture-of-experts, on CPU or CUDA."
 readme = "README.md"

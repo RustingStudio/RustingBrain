@@ -1,5 +1,29 @@
 # Changelog
 
+## 6.0.0 (unreleased)
+
+Work toward Kaze-T-v0.2: Gated DeltaNet and MLA mixers, multi-token
+prediction and Muon. So far:
+
+- `TransformerConfig`, `FeedForward`, `MoeConfig`, `RopeScaling` and
+  `Optimizer` are `#[non_exhaustive]`. 6.x adds mixer, MTP and Muon fields and
+  variants to them, and with this attribute those additions are not breaking.
+  Code in other crates builds the types as before: it calls the builder or
+  constructors, or names the existing variants. A `match` on one of the enums
+  needs a `_` arm. A pattern on one of the structs needs `..`. The structs can
+  no longer be built with a struct literal, even with `..Default::default()`.
+  Start from `Default` or the builder and set the fields instead. Neither
+  RustingLLM nor the examples build one with a literal.
+- `tests/fixtures/tiny_5_1.rbw` and the test
+  `a_config_without_mixers_builds_the_5_0_model` pin the 5.1 model. That
+  model must be built with the same weights from the same seed. A file saved
+  by 5.1 must still load. Logits and loss must match 5.1.0 exactly. This
+  keeps the 6.0 block refactor honest.
+- `examples/bench_kaze.rs` times the training step on the v0.2 routed shape.
+  The shape uses 16 experts, top-4, 8-bit Adam state, and attention where
+  v0.2 will have its mixers. The 6.0 phases are measured against it. Results
+  are in `docs/baseline.md`.
+
 ## 5.1.0
 
 - `TransformerLm::set_residual_scales(&[f32])`: one factor per layer on both

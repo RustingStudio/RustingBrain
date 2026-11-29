@@ -19,6 +19,7 @@ use std::path::Path;
 
 /// Everything needed to lay out a decoder-only model.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct TransformerConfig {
     pub vocab_size: usize,
     pub d_model: usize,
@@ -4417,6 +4418,56 @@ mod tests {
                 );
             }
             assert!(analytic[first..first + 8].iter().any(|&g| g.abs() > 1e-3));
+        }
+    }
+
+    /// Pins the 5.1 model: a refactor of the block (the 6.0 mixers) must build
+    /// the same weights from the same seed, read 5.1 files, and compute the
+    /// same logits and loss. The fixture and constants came from 5.1.0.
+    #[test]
+    fn a_config_without_mixers_builds_the_5_0_model() {
+        const LOGITS: [f32; 24] = [
+            0.014020483,
+            0.0273013,
+            -0.056542404,
+            0.03289652,
+            0.066815525,
+            -0.032944154,
+            -0.058715127,
+            -0.035356313,
+            -0.055157978,
+            0.025623696,
+            -0.09250715,
+            -0.012717845,
+            0.0026453622,
+            -0.062076245,
+            -0.040570796,
+            -0.016433582,
+            0.04333025,
+            -0.020103905,
+            0.0032092477,
+            -0.056234356,
+            0.0153030325,
+            0.01688585,
+            -0.046302848,
+            0.049567167,
+        ];
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tiny_5_1.rbw");
+        for mut model in [
+            tiny().build().unwrap(),
+            TransformerLm::load_bin(fixture).unwrap(),
+        ] {
+            let (logits, _) = model.forward_train(&[&[3u32, 8, 1, 5, 2][..]]).unwrap();
+            for (got, want) in logits.data.iter().zip(LOGITS) {
+                assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+            }
+            let loss = model.train_step(&[&[3u32, 8, 1, 5, 2, 7, 4][..]]).unwrap();
+            assert!((loss.lm_loss - 3.1735203).abs() < 1e-5, "{}", loss.lm_loss);
+            assert!(
+                (loss.auxiliary_loss - 0.02625504).abs() < 1e-6,
+                "{}",
+                loss.auxiliary_loss
+            );
         }
     }
 

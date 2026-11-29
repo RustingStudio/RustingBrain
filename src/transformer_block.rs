@@ -27,6 +27,7 @@ use crate::norm::RmsNorm;
 // larger MoE layer is boxed.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub enum FeedForward {
     SwiGlu(SwiGlu),
     Gelu(GeluMlp),

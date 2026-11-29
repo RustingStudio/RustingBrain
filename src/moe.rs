@@ -23,6 +23,7 @@ pub const DEFAULT_AUX_LOSS_WEIGHT: f32 = 0.01;
 pub const DEFAULT_ROUTER_Z_LOSS_WEIGHT: f32 = 1e-3;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct MoeConfig {
     pub num_experts: usize,
     /// Top-k. `1` is switch-style routing.

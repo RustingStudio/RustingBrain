@@ -35,6 +35,7 @@ pub struct Rope {
 /// exhaustive, so a new kind waits for the next major version.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rope_type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RopeScaling {
     /// Every position divided by `factor`.
     Linear { factor: f32 },
