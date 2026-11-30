@@ -875,11 +875,14 @@ fn dynamic_image(image: &FeatureMap) -> Result<image::DynamicImage, NetworkError
         3 => image::RgbImage::from_raw(width, height, bytes)
             .map(image::DynamicImage::ImageRgb8)
             .ok_or_else(shape),
+        4 => image::RgbaImage::from_raw(width, height, bytes)
+            .map(image::DynamicImage::ImageRgba8)
+            .ok_or_else(shape),
         1 => image::GrayImage::from_raw(width, height, bytes)
             .map(image::DynamicImage::ImageLuma8)
             .ok_or_else(shape),
         channels => Err(NetworkError::InvalidConfig(format!(
-            "a {channels}-channel image is neither grey nor RGB"
+            "a {channels}-channel image is neither grey, RGB nor RGBA"
         ))),
     }
 }

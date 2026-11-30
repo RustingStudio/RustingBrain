@@ -49,11 +49,15 @@ pub struct WanVaeConfig {
     /// Per-channel statistics a latent is normalised with.
     pub latents_mean: Vec<f32>,
     pub latents_std: Vec<f32>,
+    /// Wan 2.2's up blocks add a repeat of their input to what they upsample;
+    /// Wan 2.1's (Qwen-Image's, Ming-Image's) do not.
+    pub residual: bool,
 }
 
 impl WanVaeConfig {
-    /// Reads `config.json`. Only the residual variant without attention at
-    /// any scale (Wan 2.2's) is supported.
+    /// Reads `config.json`: Wan 2.2's residual variant, or the plain Wan 2.1
+    /// one diffusers calls `AutoencoderKLQwenImage`. Neither may have
+    /// attention at any scale.
     pub fn from_file(path: impl AsRef<std::path::Path>) -> Result<Self, NetworkError> {
         let text = std::fs::read_to_string(path)?;
         let json: serde_json::Value = serde_json::from_str(&text)
@@ -77,20 +81,34 @@ impl WanVaeConfig {
                 .collect::<Option<Vec<f32>>>()
                 .ok_or_else(|| missing(name))
         };
-        if json.get("is_residual").and_then(|value| value.as_bool()) != Some(true) {
-            return Err(NetworkError::InvalidConfig(
-                "only the residual Wan autoencoder (Wan 2.2) is supported".into(),
-            ));
-        }
+        let residual = json.get("is_residual").and_then(|value| value.as_bool()) == Some(true);
+        // The plain variant writes one channel count for both ends and scales
+        // its latent by a single factor instead of per-channel statistics.
+        let channels = number("input_channels").unwrap_or(3);
+        let scale = json
+            .get("scaling_factor")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(1.0) as f32;
+        let z_dim = number("z_dim")?;
+        let statistics = |name: &str, plain: f32| match residual {
+            true => floats(name),
+            false => floats(name).or_else(|_| match json.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(vec![plain; z_dim]),
+                Some(_) => Err(missing(name)),
+            }),
+        };
         if list("attn_scales").is_ok_and(|scales| !scales.is_empty()) {
             return Err(NetworkError::InvalidConfig(
                 "a Wan autoencoder with attention at some scale is not supported".into(),
             ));
         }
         let config = Self {
-            z_dim: number("z_dim")?,
+            z_dim,
             base_dim: number("base_dim")?,
-            decoder_base_dim: number("decoder_base_dim")?,
+            decoder_base_dim: number("decoder_base_dim").or_else(|error| match residual {
+                true => Err(error),
+                false => number("base_dim"),
+            })?,
             dim_mult: list("dim_mult")?
                 .iter()
                 .map(|value| value.as_u64().map(|value| value as usize))
@@ -105,10 +123,20 @@ impl WanVaeConfig {
             // Qwen-Image 2.1's autoencoder is this one unpatched, and says so
             // with a null.
             patch_size: number("patch_size").unwrap_or(1),
-            in_channels: number("in_channels")?,
-            out_channels: number("out_channels")?,
-            latents_mean: floats("latents_mean")?,
-            latents_std: floats("latents_std")?,
+            in_channels: number("in_channels").or(if residual {
+                Err(missing("in_channels"))
+            } else {
+                Ok(channels)
+            })?,
+            out_channels: number("out_channels").or(if residual {
+                Err(missing("out_channels"))
+            } else {
+                Ok(channels)
+            })?,
+            latents_mean: statistics("latents_mean", 0.0)?,
+            // `latent / scaling_factor` is `latent * std + mean` with these.
+            latents_std: statistics("latents_std", 1.0 / scale)?,
+            residual,
         };
         if config.dim_mult.is_empty()
             || config.temperal_downsample.len() + 1 != config.dim_mult.len()
@@ -647,27 +675,34 @@ impl WanVaeDecoder {
                 .map(|block| read_resnet(&mut file, &format!("{prefix}.resnets.{block}")))
                 .collect::<Result<Vec<_>, _>>()?;
             let up = index + 1 < config.dim_mult.len();
+            // Wan 2.2 names its one upsampler; diffusers' Wan 2.1 lists it.
+            let upsampler = match config.residual {
+                true => format!("{prefix}.upsampler"),
+                false => format!("{prefix}.upsamplers.0"),
+            };
             let (upsample, shortcut) = if up {
                 let time = upsample_time[index];
                 let upsample = WanUpsample {
                     time: time
-                        .then(|| {
-                            read_conv3d(&mut file, &format!("{prefix}.upsampler.time_conv"), 1, 0)
-                        })
+                        .then(|| read_conv3d(&mut file, &format!("{upsampler}.time_conv"), 1, 0))
                         .transpose()?,
-                    conv: read_conv(&mut file, &format!("{prefix}.upsampler.resample.1"), 1, 1)?,
+                    conv: read_conv(&mut file, &format!("{upsampler}.resample.1"), 1, 1)?,
                 };
-                let shortcut = DupUp {
-                    out_channels: out_dim,
-                    time: if time { 2 } else { 1 },
-                    side: 2,
-                };
-                if !(out_dim * shortcut.time * 4).is_multiple_of(in_dim) {
-                    return Err(NetworkError::InvalidConfig(format!(
-                        "{prefix}: {in_dim} channels do not repeat into {out_dim}"
-                    )));
+                if !config.residual {
+                    (Some(upsample), None)
+                } else {
+                    let shortcut = DupUp {
+                        out_channels: out_dim,
+                        time: if time { 2 } else { 1 },
+                        side: 2,
+                    };
+                    if !(out_dim * shortcut.time * 4).is_multiple_of(in_dim) {
+                        return Err(NetworkError::InvalidConfig(format!(
+                            "{prefix}: {in_dim} channels do not repeat into {out_dim}"
+                        )));
+                    }
+                    (Some(upsample), Some(shortcut))
                 }
-                (Some(upsample), Some(shortcut))
             } else {
                 (None, None)
             };
@@ -775,6 +810,13 @@ impl WanVaeEncoder {
         path: impl AsRef<std::path::Path>,
         config: WanVaeConfig,
     ) -> Result<Self, NetworkError> {
+        // ponytail: only Wan 2.2's encoder; Wan 2.1's lacks the AvgDown
+        // shortcuts and names its downsamplers as a list. Add it for edits.
+        if !config.residual {
+            return Err(NetworkError::InvalidConfig(
+                "only the residual Wan autoencoder's encoder is supported".into(),
+            ));
+        }
         let mut file = ShardedSafeTensors::open(path)?;
         let base = config.base_dim;
         let mut dims = vec![base];

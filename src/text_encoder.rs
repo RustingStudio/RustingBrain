@@ -112,7 +112,8 @@ pub(crate) struct Layer {
 /// A decoder language model run as a prompt encoder.
 pub struct TextEncoder {
     config: TextEncoderConfig,
-    embeddings: Matrix,
+    /// Empty where only [`Self::forward_embeds`] is used.
+    pub(crate) embeddings: Matrix,
     pub(crate) layers: Vec<Layer>,
     final_norm: Vec<f32>,
     /// Where the padding rows of a prompt sit for RoPE, if not at their own
@@ -278,7 +279,22 @@ impl TextEncoder {
             let hidden = device.forward_layers(self, ids, ids.len(), &[self.layers.len()])?;
             return Ok(rms_norm(&hidden, &self.final_norm, self.config.eps));
         }
-        let hidden = self.run(ids, ids.len(), self.layers.len(), None, |_, _| {})?;
+        let hidden = self.run(self.embed(ids)?, ids.len(), self.layers.len(), None, |_, _| {})?;
+        Ok(rms_norm(&hidden, &self.final_norm, self.config.eps))
+    }
+
+    /// The same for rows given in place of the embeddings of tokens,
+    /// `[rows, d_model]`: Ming-Image's connector reads the MLLM's states.
+    /// Host only.
+    pub fn forward_embeds(&self, embeds: Matrix) -> Result<Matrix, NetworkError> {
+        if embeds.cols != self.config.d_model || embeds.rows == 0 {
+            return Err(NetworkError::InvalidConfig(format!(
+                "this encoder reads rows {} wide, not {}",
+                self.config.d_model, embeds.cols
+            )));
+        }
+        let rows = embeds.rows;
+        let hidden = self.run(embeds, rows, self.layers.len(), None, |_, _| {})?;
         Ok(rms_norm(&hidden, &self.final_norm, self.config.eps))
     }
 
@@ -311,7 +327,7 @@ impl TextEncoder {
         }
         let width = self.config.d_model;
         let mut output = Matrix::new(ids.len(), layers.len() * width);
-        self.run(ids, real, deepest, None, |done, hidden| {
+        self.run(self.embed(ids)?, real, deepest, None, |done, hidden| {
             for (slot, _) in layers
                 .iter()
                 .enumerate()
@@ -350,21 +366,21 @@ impl TextEncoder {
                 "the picture's rows do not fit the prompt they are spliced into".into(),
             ));
         }
-        self.run(ids, ids.len(), self.layers.len(), Some(visual), |_, _| {})
+        self.run(self.embed(ids)?, ids.len(), self.layers.len(), Some(visual), |_, _| {})
     }
 
-    /// The first `depth` layers over `ids`, of which the first `real` are
-    /// attended to. `after` sees the hidden states after every layer, counted
-    /// from one.
+    /// The first `depth` layers over the rows of `hidden`, of which the first
+    /// `real` are attended to. `after` sees the hidden states after every
+    /// layer, counted from one.
     fn run(
         &self,
-        ids: &[u32],
+        mut hidden: Matrix,
         real: usize,
         depth: usize,
         visual: Option<&Visual>,
         mut after: impl FnMut(usize, &Matrix),
     ) -> Result<Matrix, NetworkError> {
-        let mut hidden = self.embed(ids)?;
+        let tokens = hidden.rows;
         let scatter = |hidden: &mut Matrix, rows: &[usize], source: &Matrix, add: bool| {
             for (from, row) in rows.iter().enumerate() {
                 for (value, source) in hidden.row_mut(*row).iter_mut().zip(source.row(from)) {
@@ -378,8 +394,8 @@ impl TextEncoder {
 
         let (heads, kv_heads) = (self.config.num_heads, self.config.kv_heads);
         let rotary = match visual {
-            Some(visual) => visual.rotary(ids.len(), self.config.head_dim, self.config.rope_theta),
-            None => self.rotary(ids.len(), real),
+            Some(visual) => visual.rotary(tokens, self.config.head_dim, self.config.rope_theta),
+            None => self.rotary(tokens, real),
         };
 
         for (index, layer) in self.layers[..depth].iter().enumerate() {
@@ -617,7 +633,7 @@ pub(crate) fn rms_norm(tokens: &Matrix, weight: &[f32], eps: f32) -> Matrix {
 }
 
 /// The same, over each attention head rather than each token.
-fn normalize_heads(values: &mut Matrix, weight: &[f32], eps: f32) {
+pub(crate) fn normalize_heads(values: &mut Matrix, weight: &[f32], eps: f32) {
     let head_dim = weight.len();
     values.data.par_chunks_mut(values.cols).for_each(|row| {
         for head in row.chunks_mut(head_dim) {
@@ -630,7 +646,7 @@ fn normalize_heads(values: &mut Matrix, weight: &[f32], eps: f32) {
     });
 }
 
-fn dense(
+pub(crate) fn dense(
     file: &mut ShardedSafeTensors,
     name: &str,
     precision: Precision,

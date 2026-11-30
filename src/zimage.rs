@@ -40,6 +40,10 @@ pub struct ZImageConfig {
     pub rope_theta: f64,
     pub axes: Vec<usize>,
     pub t_scale: f32,
+    /// `alignment_padding_mode: "zero_masked"` (Ming-Image): the rows that
+    /// pad a sequence to [`SEQ_MULTIPLE`] are zeros no other row attends to,
+    /// so they are left out, and there are no learned pad tokens to read.
+    pub zero_masked: bool,
 }
 
 impl ZImageConfig {
@@ -73,6 +77,7 @@ impl ZImageConfig {
             rope_theta: number("rope_theta")?,
             axes,
             t_scale: number("t_scale")? as f32,
+            zero_masked: json["alignment_padding_mode"].as_str() == Some("zero_masked"),
         };
         if config.axes.iter().sum::<usize>() != config.dim / config.heads {
             return Err(NetworkError::InvalidConfig(format!(
@@ -113,8 +118,9 @@ pub struct ZImage {
     caption_norm: Vec<f32>,
     caption_in: Dense,
     image_in: Dense,
-    image_pad: Vec<f32>,
-    caption_pad: Vec<f32>,
+    /// The learned pad rows, `None` when the model masks its padding out.
+    image_pad: Option<Vec<f32>>,
+    caption_pad: Option<Vec<f32>>,
     final_modulation: Dense,
     final_out: Dense,
     /// The `adaLN_modulation` of every modulated block: the noise refiner's,
@@ -230,8 +236,12 @@ impl ZImage {
             caption_norm: vector(file, "cap_embedder.0.weight")?,
             caption_in: linear(file, "cap_embedder.1")?,
             image_in: linear(file, &format!("all_x_embedder.{key}"))?,
-            image_pad: vector(file, "x_pad_token")?,
-            caption_pad: vector(file, "cap_pad_token")?,
+            image_pad: (!config.zero_masked)
+                .then(|| vector(file, "x_pad_token"))
+                .transpose()?,
+            caption_pad: (!config.zero_masked)
+                .then(|| vector(file, "cap_pad_token"))
+                .transpose()?,
             final_modulation: linear(file, &format!("all_final_layer.{key}.adaLN_modulation.1"))?,
             final_out: linear(file, &format!("all_final_layer.{key}.linear"))?,
             modulations,
@@ -329,17 +339,47 @@ impl ZImage {
             }
         }
         let embedded = self.image_in.forward(&tokens)?;
-        Ok(pad_rows(embedded, padded, &self.image_pad))
+        Ok(pad_rows(embedded, padded, self.image_pad.as_deref()))
     }
 
-    /// The caption tokens embedded, `[padded, dim]`.
-    fn embed_caption(&self, text: &Matrix, padded: usize) -> Result<Matrix, NetworkError> {
+    /// The caption tokens embedded, then `projected` (rows already
+    /// `dim` wide, which skip the embedder), `[padded, dim]`.
+    fn embed_caption(
+        &self,
+        text: &Matrix,
+        projected: &[f32],
+        padded: usize,
+    ) -> Result<Matrix, NetworkError> {
         let normed = crate::text_encoder::rms_norm(text, &self.caption_norm, self.config.eps);
-        Ok(pad_rows(
-            self.caption_in.forward(&normed)?,
-            padded,
-            &self.caption_pad,
-        ))
+        let mut embedded = self.caption_in.forward(&normed)?;
+        embedded.data.extend_from_slice(projected);
+        embedded.rows += projected.len() / self.config.dim;
+        Ok(pad_rows(embedded, padded, self.caption_pad.as_deref()))
+    }
+
+    /// Caption rows as the model sees them, `(kept, counted)`: `counted`
+    /// is the padded length the image's positions start after, `kept` is
+    /// what is run, which leaves out padding the model masks.
+    fn caption_rows(&self, conditioning: &Conditioning) -> (usize, usize) {
+        let rows = conditioning.text.rows + conditioning.pooled.len() / self.config.dim;
+        let counted = rows.next_multiple_of(SEQ_MULTIPLE);
+        (
+            if self.config.zero_masked {
+                rows
+            } else {
+                counted
+            },
+            counted,
+        )
+    }
+
+    /// Image rows run for `rows` tokens, padded unless the model masks
+    /// padding out.
+    fn image_rows(&self, rows: usize) -> usize {
+        match self.config.zero_masked {
+            true => rows,
+            false => rows.next_multiple_of(SEQ_MULTIPLE),
+        }
     }
 
     /// The final layer over the image rows, back in the pipeline's packing,
@@ -379,15 +419,15 @@ impl ZImage {
     }
 
     /// The RoPE `cos` and `sin` tables, `[image_rows + caption_rows, head_dim
-    /// / 2]`, in the unified order: image tokens at `(caption_rows + 1, y,
-    /// x)`, image padding at `(0, 0, 0)`, caption token `i` at `(i + 1, 0,
-    /// 0)`.
+    /// / 2]`, in the unified order: image tokens at `(counted + 1, y, x)`,
+    /// image padding at `(0, 0, 0)`, caption token `i` at `(i + 1, 0, 0)`.
+    /// `counted` is the padded caption length.
     fn rope(
         &self,
         height: usize,
         width: usize,
         image_rows: usize,
-        caption_rows: usize,
+        (caption_rows, counted): (usize, usize),
     ) -> (Vec<f32>, Vec<f32>) {
         let half = self.config.dim / self.config.heads / 2;
         let frequencies: Vec<(usize, f64)> = self
@@ -402,7 +442,7 @@ impl ZImage {
         let (mut cos, mut sin) = (vec![0.0; rows * half], vec![0.0; rows * half]);
         for row in 0..rows {
             let position = match row {
-                r if r < height * width => [caption_rows + 1, r / width, r % width],
+                r if r < height * width => [counted + 1, r / width, r % width],
                 r if r < image_rows => [0, 0, 0],
                 r => [r - image_rows + 1, 0, 0],
             };
@@ -417,10 +457,11 @@ impl ZImage {
     }
 }
 
-/// `matrix` with rows of `pad` added up to `rows`.
-fn pad_rows(mut matrix: Matrix, rows: usize, pad: &[f32]) -> Matrix {
+/// `matrix` with rows of `pad` (zeros if `None`) added up to `rows`.
+fn pad_rows(mut matrix: Matrix, rows: usize, pad: Option<&[f32]>) -> Matrix {
+    let zeros = vec![0.0; matrix.cols];
     for _ in matrix.rows..rows {
-        matrix.data.extend_from_slice(pad);
+        matrix.data.extend_from_slice(pad.unwrap_or(&zeros));
     }
     matrix.rows = rows.max(matrix.rows);
     matrix
@@ -443,7 +484,7 @@ impl Denoiser for ZImage {
 
 #[cfg(feature = "cuda")]
 pub(crate) mod device {
-    use super::{Block, SEQ_MULTIPLE, ZImage, ZImageConfig};
+    use super::{Block, ZImage, ZImageConfig};
     use crate::conv::Dense;
     use crate::cuda_flash::compile_ptx;
     use crate::cuda_training::{cfg, cuda_err};
@@ -677,7 +718,7 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
                     actual: latents.rows,
                 });
             }
-            let image_rows = latents.rows.next_multiple_of(SEQ_MULTIPLE);
+            let image_rows = model.image_rows(latents.rows);
             if self
                 .prepared
                 .as_ref()
@@ -729,16 +770,15 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
             let gpu = Gpu {
                 context: &self.context,
             };
-            let caption_rows = conditioning.text.rows.next_multiple_of(SEQ_MULTIPLE);
-            let (cos, sin) = model.rope(
-                conditioning.height,
-                conditioning.width,
-                image_rows,
-                caption_rows,
-            );
+            let rows = model.caption_rows(conditioning);
+            let caption_rows = rows.0;
+            let (cos, sin) = model.rope(conditioning.height, conditioning.width, image_rows, rows);
             let (cos, sin) = (gpu.upload(&cos)?, gpu.upload(&sin)?);
-            let mut caption =
-                gpu.upload(&model.embed_caption(&conditioning.text, caption_rows)?.data)?;
+            let mut caption = gpu.upload(
+                &model
+                    .embed_caption(&conditioning.text, &conditioning.pooled, caption_rows)?
+                    .data,
+            )?;
             for block in &self.blocks[self.refiners..2 * self.refiners] {
                 self.block(
                     &gpu,

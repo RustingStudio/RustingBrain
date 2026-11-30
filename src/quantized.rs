@@ -208,20 +208,27 @@ impl Quantized {
         let cols = value.cols.max(1);
         let levels = codebook.levels();
         let row_bytes = cols.div_ceil(BLOCK) * BLOCK / 2;
+        let blocks = cols.div_ceil(BLOCK);
         let mut packed = vec![0u8; value.rows * row_bytes];
-        let mut scales = Vec::with_capacity(value.rows * cols.div_ceil(BLOCK));
-        for (row, target) in value.data.chunks(cols).zip(packed.chunks_mut(row_bytes)) {
-            for (block, values) in row.chunks(BLOCK).enumerate() {
-                let absmax = values.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
-                scales.push(absmax);
-                let inverse = if absmax > 0.0 { 1.0 / absmax } else { 0.0 };
-                for (offset, v) in values.iter().enumerate() {
-                    let k = block * BLOCK + offset;
-                    let index = Codebook::nearest(&levels, v * inverse);
-                    target[nibble_byte(k)] |= index << nibble_shift(k);
+        let mut scales = vec![0.0f32; value.rows * blocks];
+        // Rows are independent; a mixture of experts is billions of weights.
+        value
+            .data
+            .par_chunks(cols)
+            .zip(packed.par_chunks_mut(row_bytes))
+            .zip(scales.par_chunks_mut(blocks))
+            .for_each(|((row, target), scales)| {
+                for ((block, values), scale) in row.chunks(BLOCK).enumerate().zip(scales) {
+                    let absmax = values.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+                    *scale = absmax;
+                    let inverse = if absmax > 0.0 { 1.0 / absmax } else { 0.0 };
+                    for (offset, v) in values.iter().enumerate() {
+                        let k = block * BLOCK + offset;
+                        let index = Codebook::nearest(&levels, v * inverse);
+                        target[nibble_byte(k)] |= index << nibble_shift(k);
+                    }
                 }
-            }
-        }
+            });
         Self {
             rows: value.rows,
             cols: value.cols,

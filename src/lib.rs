@@ -126,6 +126,8 @@ pub mod interoceptive;
 pub mod losses;
 pub mod masked_lm;
 pub mod matrix;
+pub mod bailing_moe;
+pub mod ming;
 pub mod mesh;
 pub mod mmdit;
 pub mod moe;
