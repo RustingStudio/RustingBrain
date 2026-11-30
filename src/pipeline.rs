@@ -240,14 +240,15 @@ impl ImageDecoder {
                 let mut frames = vec![latent.clone()];
                 decoder.config.denormalize(&mut frames);
                 let mut image = decoder.decode(&frames)?.swap_remove(0);
-                // ponytail: Qwen-Image 2.1 decodes RGBA and the alpha plane is
-                // dropped, since nothing downstream writes one; carry it
-                // through `FeatureMap` and the PNG writer if transparent
-                // output is wanted.
-                image.channels = image.channels.min(3);
-                image
-                    .data
-                    .truncate(image.channels * image.height * image.width);
+                // Qwen-Image 2.1 decodes RGBA and drops the alpha plane, as
+                // its pipeline does; Ming-Image's pipeline (the Wan 2.1
+                // variant) writes RGBA, so its alpha stays.
+                if decoder.config.residual {
+                    image.channels = image.channels.min(3);
+                    image
+                        .data
+                        .truncate(image.channels * image.height * image.width);
+                }
                 Ok(image)
             }
         }
@@ -399,6 +400,10 @@ pub struct PooledEncoder {
 /// LLaMA-family decoder, FLUX.1 and Stable Diffusion 3 with T5.
 #[allow(clippy::large_enum_variant)]
 pub enum PromptEncoder {
+    /// Ming-Image's Bailing MoE language model, its connector and its two
+    /// projections, read on first use. Its rows go to the denoiser as the
+    /// caption and its pre-projected rows ride in the pooled slot.
+    Ming(crate::ming::LazyMingEncoder),
     /// A LLaMA-family decoder — Qwen2, Qwen3, LLaMA, Mistral — over byte-level
     /// byte-pair encoding.
     Sequence {
@@ -555,7 +560,7 @@ impl PromptEncoder {
     #[cfg(feature = "cuda")]
     pub(crate) fn towers(&mut self) -> Vec<&mut ClipTextEncoder> {
         match self {
-            Self::Sequence { .. } | Self::T5 { .. } => Vec::new(),
+            Self::Sequence { .. } | Self::T5 { .. } | Self::Ming(_) => Vec::new(),
             Self::Clip { encoder, .. } => vec![encoder],
             Self::ClipPair {
                 encoder, second, ..
@@ -591,6 +596,7 @@ impl PromptEncoder {
             // The CLIP states are padded out to T5's width and stacked on top
             // of the T5 ones, so the width is T5's alone.
             Self::ClipPairAndT5 { third, .. } => third.config().d_model,
+            Self::Ming(_) => crate::ming::CONNECTOR_WIDTH,
         }
     }
 
@@ -610,7 +616,7 @@ impl PromptEncoder {
             // FLUX.2 pools nothing: its denoiser takes no pooled vector.
             Self::Sequence { chat: Some(_), .. } => None,
             Self::Sequence { encoder, .. } => Some(encoder.config().d_model),
-            Self::T5 { .. } => None,
+            Self::T5 { .. } | Self::Ming(_) => None,
             Self::Clip { encoder, .. } => Some(projected(encoder)),
             Self::ClipPair { second, .. } => Some(projected(second)),
             Self::ClipPairAndT5 {
@@ -623,6 +629,10 @@ impl PromptEncoder {
     /// produces one.
     pub fn encode(&self, prompt: &str) -> Result<(Matrix, Option<Vec<f32>>), NetworkError> {
         match self {
+            Self::Ming(encoder) => {
+                let (rows, direct) = encoder.encode(prompt)?;
+                Ok((rows, Some(direct.data)))
+            }
             Self::Sequence {
                 tokenizer,
                 encoder,
@@ -899,13 +909,19 @@ impl ImagePipeline {
         let flux2 = pipeline_name
             .as_ref()
             .is_some_and(|name| name.starts_with("Flux2"));
-        let zimage = pipeline_name.as_deref() == Some("ZImagePipeline");
+        // Ming-Image publishes no pipeline index: its root configuration
+        // names the multimodal model whose language half reads the prompt.
+        // Its denoiser is Z-Image's and its autoencoder Qwen-Image's.
+        let ming = read_json(&part("config.json")).is_some_and(|json| {
+            json.get("model_type").and_then(|kind| kind.as_str()) == Some("bailingmm_moe_v2_lite")
+        });
+        let zimage = pipeline_name.as_deref() == Some("ZImagePipeline") || ming;
         let flux3 = pipeline_name
             .as_ref()
             .is_some_and(|name| name.starts_with("Flux3"));
         let qwen21 = pipeline_name.as_deref() == Some("QwenImage21Pipeline");
         // Qwen-Image 2.1 decodes through Wan 2.2's autoencoder, 16x a side.
-        let wan_config = qwen21
+        let wan_config = (qwen21 || ming)
             .then(|| crate::wan_vae::WanVaeConfig::from_file(part("vae/config.json")))
             .transpose()?;
         let decoder_config = match &wan_config {
@@ -1018,6 +1034,12 @@ impl ImagePipeline {
             steps: match (unet, flux2) {
                 // A checkpoint that names its levels runs that many steps.
                 _ if !sample_sigmas.is_empty() => sample_sigmas.len(),
+                // Ming-Image runs twelve at its file's shift of 6, but its
+                // pipeline zeroes the scheduler's last level, so the twelfth
+                // step goes from 0 to 0: eleven here are the same walk.
+                // (Its generator also asks for dynamic shifting, by writing
+                // into a frozen config that the scheduler never reads back.)
+                _ if ming => 11,
                 // Z-Image-Turbo is distilled to eight.
                 _ if zimage => 8,
                 // FLUX 3 Klein to sixteen.
@@ -1078,6 +1100,9 @@ impl ImagePipeline {
                 .map_or(DEFAULT_PROMPT_TOKENS, |length| length as usize)
         };
         let encoder = match (clip, two) {
+            // Read on the first prompt rather than here, once the denoiser
+            // has had the chance to move to the device and off the host.
+            _ if ming => PromptEncoder::Ming(crate::ming::LazyMingEncoder::new(directory, precision)),
             // Stable Diffusion 3: two CLIP towers padded out to T5's width and
             // stacked on top of the T5 states, all in one sequence.
             _ if three => {
@@ -1335,7 +1360,9 @@ impl ImagePipeline {
         token: &str,
     ) -> Result<(), NetworkError> {
         let mut towers = match &mut self.encoder {
-            PromptEncoder::Sequence { .. } | PromptEncoder::T5 { .. } => Vec::new(),
+            PromptEncoder::Sequence { .. } | PromptEncoder::T5 { .. } | PromptEncoder::Ming(_) => {
+                Vec::new()
+            }
             PromptEncoder::Clip {
                 tokenizer, encoder, ..
             } => vec![(tokenizer, encoder)],
