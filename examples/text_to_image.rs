@@ -18,6 +18,10 @@
 //! lets a run be lined up against another implementation's. `NEGATIVE` is the
 //! prompt a guided run pushes away from, empty by default.
 //!
+//! `DIT` names another transformer weights file to read instead of the
+//! directory's: a finetune's `.safetensors`, or a ComfyUI-GGUF `.gguf`.
+//! `LORAS` is a `:`-separated list of LoRA files merged in at full strength.
+//!
 //! Set `CUDA=0` (or any device index) to run the UNet, the VAE decoder and the
 //! CLIP towers on that device. A build without the `cuda` feature, or a
 //! machine with no device, ignores it and runs on the CPU.
@@ -67,7 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("loading {directory}");
     let run = std::time::Instant::now();
     let started = run;
-    let mut pipeline = ImagePipeline::load_at(&directory, precision)?;
+    let dit = std::env::var_os("DIT").map(std::path::PathBuf::from);
+    let loras: Vec<_> = std::env::var_os("LORAS")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|path| (path, 1.0))
+        .collect();
+    let mut pipeline = ImagePipeline::load_with_dit(&directory, precision, &loras, dit.as_deref())?;
     println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
 
     // Opt-in, and never fatal: a device that is not there leaves the run
