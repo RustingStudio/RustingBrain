@@ -878,6 +878,20 @@ impl ImagePipeline {
         precision: Precision,
         loras: &[(std::path::PathBuf, f32)],
     ) -> Result<Self, NetworkError> {
+        Self::load_with_dit(directory, precision, loras, None)
+    }
+
+    /// The same, with the transformer's weights read from `dit` instead of
+    /// `transformer/` when it is given: a `.safetensors` file, an index, or a
+    /// ComfyUI-GGUF `.gguf` finetune of the same model (Z-Image, Qwen-Image
+    /// 2.1). Its configuration, the encoder and the decoder still come from
+    /// `directory`.
+    pub fn load_with_dit(
+        directory: impl AsRef<std::path::Path>,
+        precision: Precision,
+        loras: &[(std::path::PathBuf, f32)],
+        dit: Option<&std::path::Path>,
+    ) -> Result<Self, NetworkError> {
         let directory = directory.as_ref();
         let part = |name: &str| directory.join(name);
         // FP8 is the transformer's alone; everything else takes Q8 for it.
@@ -1237,7 +1251,11 @@ impl ImagePipeline {
         };
 
         let denoiser_file = |name: &str| {
-            let mut file = crate::safetensors::ShardedSafeTensors::open(weights(&part(name))?)?;
+            let path = match dit {
+                Some(dit) if name == "transformer" => dit.to_path_buf(),
+                _ => weights(&part(name))?,
+            };
+            let mut file = crate::safetensors::ShardedSafeTensors::open(path)?;
             // kohya calls every denoiser, FLUX's DiT too, `lora_unet`.
             let prefixes = [name, &format!("lora_{name}"), "lora_unet", ""];
             for (path, scale) in loras {

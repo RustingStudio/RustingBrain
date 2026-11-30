@@ -24,6 +24,8 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
+mod gguf_dit;
+
 /// The element types a `.safetensors` header can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dtype {
@@ -561,6 +563,8 @@ pub struct ShardedSafeTensors {
     path: PathBuf,
     /// Set by [`ShardedSafeTensors::cache_q8`].
     q8: Option<Q8Cache>,
+    /// A ComfyUI GGUF transformer, read in place of the shards.
+    gguf: Option<gguf_dit::GgufDit>,
 }
 
 /// Int8 weights a load has already rounded, kept beside the checkpoint so
@@ -809,12 +813,36 @@ impl ShardedSafeTensors {
 
     /// Opens the index at `path`, or a single-file model if `path` is a
     /// `.safetensors` file, so a caller does not have to know which it has.
+    /// A `.gguf` file is a diffusion transformer as ComfyUI-GGUF writes it
+    /// (see `gguf_dit`), served under the diffusers names.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, NetworkError> {
         let path = path.as_ref();
         let directory = path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
+
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "gguf")
+        {
+            let gguf = gguf_dit::GgufDit::open(path)?;
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            return Ok(Self {
+                directory,
+                map: gguf
+                    .names()
+                    .map(|tensor| (tensor.to_string(), name.clone()))
+                    .collect(),
+                shards: BTreeMap::new(),
+                deltas: BTreeMap::new(),
+                path: path.to_path_buf(),
+                q8: None,
+                gguf: Some(gguf),
+            });
+        }
 
         if path
             .extension()
@@ -837,6 +865,7 @@ impl ShardedSafeTensors {
                 deltas: BTreeMap::new(),
                 path: path.to_path_buf(),
                 q8: None,
+                gguf: None,
             });
         }
 
@@ -872,6 +901,7 @@ impl ShardedSafeTensors {
             deltas: BTreeMap::new(),
             path: path.to_path_buf(),
             q8: None,
+            gguf: None,
         })
     }
 
@@ -1060,6 +1090,9 @@ impl ShardedSafeTensors {
 
     /// How many values a tensor holds, from its shard's header.
     fn size_of(&mut self, file: &str, name: &str) -> Option<usize> {
+        if let Some(gguf) = &self.gguf {
+            return gguf.len(name);
+        }
         if !self.shards.contains_key(file) {
             let shard = SafeTensors::open(self.directory.join(file)).ok()?;
             self.shards.insert(file.to_string(), shard);
@@ -1077,15 +1110,28 @@ impl ShardedSafeTensors {
                 NetworkError::InvalidDataset(format!("no tensor named {name} in the index"))
             })?
             .clone();
+        if let Some(gguf) = &mut self.gguf {
+            let read = gguf.tensor(name)?;
+            return Ok(self.add_deltas(name, read));
+        }
         if !self.shards.contains_key(&file) {
             let shard = SafeTensors::open(self.directory.join(&file))?;
             self.shards.insert(file.clone(), shard);
         }
-        let (mut values, shape) = self
+        let read = self
             .shards
             .get_mut(&file)
             .expect("the shard was just opened")
             .tensor(name)?;
+        Ok(self.add_deltas(name, read))
+    }
+
+    /// `values` with the LoRA deltas for `name` added.
+    fn add_deltas(
+        &self,
+        name: &str,
+        (mut values, shape): (Vec<f32>, Vec<usize>),
+    ) -> (Vec<f32>, Vec<usize>) {
         for delta in self.deltas.get(name).into_iter().flatten() {
             let (rank, inputs) = (delta.down.rows, delta.down.cols);
             let rows = values.len() / inputs;
@@ -1096,7 +1142,7 @@ impl ShardedSafeTensors {
                 *value += delta.factor * add;
             }
         }
-        Ok((values, shape))
+        (values, shape)
     }
 
     /// Reads one tensor as a [`Matrix`].
