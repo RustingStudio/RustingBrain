@@ -53,6 +53,25 @@ impl Entry {
             _ => self.len() * 2,
         }
     }
+
+    /// The byte count, or `None` when the shape is empty, holds a zero or
+    /// overflows. Once this passes, `len` and `bytes` cannot overflow.
+    fn checked_bytes(kind: u32, shape: &[usize]) -> Option<u64> {
+        if shape.is_empty() || shape.contains(&0) {
+            return None;
+        }
+        let len = shape
+            .iter()
+            .try_fold(1usize, |all, &size| all.checked_mul(size))?;
+        let bytes = match kind {
+            Q8_0 => (len / Q8_BLOCK).checked_mul(Q8_BYTES)?,
+            F32 => len.checked_mul(4)?,
+            _ => len.checked_mul(2)?,
+        };
+        // The values are widened to f32 in memory.
+        len.checked_mul(4)?;
+        u64::try_from(bytes).ok()
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +87,8 @@ fn bad(path: &Path, what: impl std::fmt::Display) -> NetworkError {
 
 struct Header<R> {
     reader: R,
+    /// The file's size, which caps any count read from it.
+    size: u64,
 }
 
 impl<R: Read> Header<R> {
@@ -104,6 +125,10 @@ impl<R: Read> Header<R> {
             8 => return self.string().map(Value::Str),
             9 => {
                 let (kind, count) = (self.u32()?, self.u64()?);
+                // Every item takes at least one byte; nested arrays are refused.
+                if kind == 9 || count > self.size {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
                 let mut items = Vec::new();
                 for _ in 0..count {
                     if let Value::Int(item) = self.value(kind)? {
@@ -163,6 +188,7 @@ impl GgufDit {
         let size = file.metadata()?.len();
         let mut header = Header {
             reader: BufReader::new(&mut file),
+            size,
         };
         let mut magic = [0; 4];
         header.reader.read_exact(&mut magic)?;
@@ -171,6 +197,9 @@ impl GgufDit {
             return Err(bad(path, "not a GGUF file of version 2 or 3"));
         }
         let (count, pairs) = (header.u64()?, header.u64()?);
+        if count > size || pairs > size {
+            return Err(bad(path, "counts more entries than the file has bytes"));
+        }
         let mut architecture = String::new();
         let mut alignment = 32;
         let mut original_shapes = BTreeMap::new();
@@ -179,7 +208,12 @@ impl GgufDit {
             let kind = header.u32()?;
             match (key.as_str(), header.value(kind)?) {
                 ("general.architecture", Value::Str(name)) => architecture = name,
-                ("general.alignment", Value::Int(align)) if align > 0 => alignment = align as u64,
+                ("general.alignment", Value::Int(align)) => {
+                    alignment = u64::try_from(align)
+                        .ok()
+                        .filter(|align| align.is_power_of_two() && *align <= 1 << 20)
+                        .ok_or_else(|| bad(path, format!("alignment {align}")))?;
+                }
                 (key, Value::Ints(shape)) if key.starts_with("comfy.gguf.orig_shape.") => {
                     let name = key.trim_start_matches("comfy.gguf.orig_shape.").to_string();
                     original_shapes.insert(name, shape);
@@ -196,7 +230,10 @@ impl GgufDit {
                 return Err(bad(path, format!("{name} has {dims} dimensions")));
             }
             let mut shape = (0..dims)
-                .map(|_| header.u64().map(|size| size as usize))
+                .map(|_| {
+                    let size = header.u64()?;
+                    usize::try_from(size).map_err(|_| std::io::ErrorKind::InvalidData.into())
+                })
                 .collect::<std::io::Result<Vec<_>>>()?;
             // GGUF lists the innermost dimension first.
             shape.reverse();
@@ -205,7 +242,10 @@ impl GgufDit {
             infos.push((name, shape, kind, offset));
         }
         let at = header.reader.stream_position()?;
-        let data = at.div_ceil(alignment) * alignment;
+        let data = at
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| bad(path, "data starts past u64"))?;
 
         let mut tensors = BTreeMap::new();
         for (name, mut shape, kind, offset) in infos {
@@ -215,7 +255,10 @@ impl GgufDit {
                     format!("{name} is GGUF type {kind}; only F32, F16, BF16 and Q8_0 are read"),
                 ));
             }
-            let inner = shape.last().copied().unwrap_or(1);
+            let Some(bytes) = Entry::checked_bytes(kind, &shape) else {
+                return Err(bad(path, format!("{name} has the shape {shape:?}")));
+            };
+            let inner = shape[shape.len() - 1];
             if kind == Q8_0 && inner % Q8_BLOCK != 0 {
                 return Err(bad(
                     path,
@@ -223,19 +266,29 @@ impl GgufDit {
                 ));
             }
             if let Some(original) = original_shapes.get(&name) {
-                let original: Vec<usize> = original.iter().map(|&size| size as usize).collect();
-                if original.iter().product::<usize>() == shape.iter().product::<usize>() {
-                    shape = original;
+                let original = original
+                    .iter()
+                    .map(|&size| usize::try_from(size).ok().filter(|&size| size > 0))
+                    .collect::<Option<Vec<usize>>>();
+                let product = |shape: &[usize]| {
+                    shape
+                        .iter()
+                        .try_fold(1usize, |all, &size| all.checked_mul(size))
+                };
+                match original {
+                    Some(original)
+                        if !original.is_empty() && product(&original) == product(&shape) =>
+                    {
+                        shape = original
+                    }
+                    _ => return Err(bad(path, format!("{name} has a bad original shape"))),
                 }
             }
-            let entry = Entry {
-                kind,
-                shape,
-                start: data + offset,
-            };
-            if entry.start + entry.bytes() as u64 > size {
+            let end = |start: &u64| start.checked_add(bytes).is_some_and(|end| end <= size);
+            let Some(start) = data.checked_add(offset).filter(end) else {
                 return Err(bad(path, format!("{name} runs past the end of the file")));
-            }
+            };
+            let entry = Entry { kind, shape, start };
             let name = name
                 .strip_prefix("model.diffusion_model.")
                 .unwrap_or(&name)
@@ -246,8 +299,8 @@ impl GgufDit {
             };
             // A fused tensor is served as equal row ranges, one per name.
             let parts = names.len();
-            let rows = entry.shape.first().copied().unwrap_or(1);
-            if rows % parts != 0 {
+            let rows = entry.shape[0];
+            if rows % parts != 0 || (parts > 1 && entry.shape.len() < 2) {
                 return Err(bad(path, format!("{} does not split in {parts}", names[0])));
             }
             let mut part = entry.clone();
@@ -424,6 +477,73 @@ mod tests {
         assert_eq!((matrix.rows, matrix.cols), (2, 2));
         assert_eq!(matrix.data, [1.0, 2.0, 3.0, 4.0]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opens `bytes` as a GGUF and hands back the error it must give.
+    fn refused(bytes: Vec<u8>, tag: &str) -> String {
+        let path = std::env::temp_dir().join(format!("rb-gguf-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let error = ShardedSafeTensors::open(&path).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        error
+    }
+
+    #[test]
+    fn a_malformed_gguf_is_an_error_not_a_panic() {
+        let name = b"x_embedder.weight";
+        // The tensor info's first dimension, past the name and the dimension count.
+        let dims_at = |bytes: &[u8]| {
+            bytes.windows(name.len()).rposition(|w| w == name).unwrap() + name.len() + 4
+        };
+        // A shape whose element count overflows usize.
+        let mut bytes = tiny();
+        let at = dims_at(&bytes);
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let error = refused(bytes, "ovf");
+        assert!(error.contains("has the shape"), "{error}");
+        // A zero dimension.
+        let mut bytes = tiny();
+        let at = dims_at(&bytes);
+        bytes[at..at + 8].copy_from_slice(&0u64.to_le_bytes());
+        let error = refused(bytes, "zero");
+        assert!(error.contains("has the shape"), "{error}");
+        // An offset that wraps past u64.
+        let mut bytes = tiny();
+        let at = dims_at(&bytes) + 16 + 4;
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let error = refused(bytes, "off");
+        assert!(error.contains("past the end"), "{error}");
+        // An original shape that does not hold the same count.
+        let key = b"orig_shape.x_embedder.weight";
+        let items_at = |bytes: &[u8]| {
+            bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 16
+        };
+        let mut bytes = tiny();
+        let at = items_at(&bytes);
+        bytes[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+        let error = refused(bytes, "orig");
+        assert!(error.contains("original shape"), "{error}");
+        // An array that claims more items than the file has bytes.
+        let mut bytes = tiny();
+        let at = items_at(&bytes) - 8;
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        refused(bytes, "arr");
+        // A nested array.
+        let mut bytes = tiny();
+        let at = items_at(&bytes) - 12;
+        bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+        refused(bytes, "nest");
+        // An alignment that is not a power of two.
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes()); // tensors
+        bytes.extend(1u64.to_le_bytes()); // metadata
+        string(&mut bytes, "general.alignment");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(48u32.to_le_bytes());
+        let error = refused(bytes, "align");
+        assert!(error.contains("alignment 48"), "{error}");
     }
 
     #[test]
