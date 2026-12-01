@@ -31,8 +31,10 @@ Single GPU, one architecture family. Other shapes are in
 - **Training**: mixed precision, gradient accumulation, clipping, schedules,
   LoRA, resumable checkpoints, corpora larger than memory.
 - **Inference**: KV-cached and streaming generation, samplers, int8 weights.
-- **Images and video**: FLUX, FLUX.2, Stable Diffusion 1.x to 3 and Wan 2.2,
-  loaded from the published safetensors directory.
+- **Images and video**: FLUX, FLUX.2, Stable Diffusion 1.x to 3, Z-Image,
+  Ming-Image-0.2-Design and Wan 2.2, loaded from the published safetensors
+  directory. Ming-Image at 1024², 11 steps: 31 s of denoising and 7.5 GB on
+  an RTX 3060 (measured, conditions in [CHANGELOG.md](CHANGELOG.md)).
 - **Dense networks**: regression and classification with CSV, `.npy`, IDX and
   image-folder loaders.
 - **Backends**: CPU, CUDA, and Metal for dense networks.

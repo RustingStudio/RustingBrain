@@ -1346,7 +1346,8 @@ impl ImagePipeline {
 
         let mut pipeline = Self::new(encoder, denoiser, decoder, config)?;
         pipeline.image_encoder = image_encoder;
-        if let Some(vae) = wan_config {
+        // Ming has no Qwen-VL encoder to edit with.
+        if let Some(vae) = wan_config.filter(|_| !ming) {
             pipeline.qwen_edit = Some(QwenEdit {
                 encoder_weights: weights(&part(states))?,
                 vae_weights: weights(&part("vae"))?,

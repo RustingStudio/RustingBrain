@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Ming-Image-0.2-Design text-to-image (MIT). `ImagePipeline::load` picks it
+  when the folder's `config.json` names `bailingmm_moe_v2_lite`.
+  `bailing_moe` is its prompt encoder, a Bailing MoE v2 model of 20 layers
+  with 256 experts a layer, held NF4 on the host and read on the first
+  prompt. `ming` adds the connector and the direct rows. The transformer is
+  Z-Image's, the autoencoder Qwen-Image's, which decodes RGBA, so the image
+  comes back with four channels. The model's twelve steps are eleven here at
+  shift 6, because its last sigma level is zero twice.
+  Measured on one RTX 3060 12 GB, `examples/text_to_image` at 1024², seed 7,
+  `QUANTIZE=1 CUDA=0 RB_Q8_CACHE=0`: load 18.7 s, upload 4.8 s, first prompt
+  51.2 s (reading and rounding the encoder included), 11 steps 31.1 s,
+  decode 0.5 s; 7,458 MiB peak on the card for the process.
+  Parity against the reference (ignored tests, `tools/ming_refs.py` in
+  RustingFrame): VAE 1.5e-3, connector 4.2e-6, transformer 1.2e-1 in Q8,
+  encoder layer by layer at most 3.3e-3 with 4 of 46,880 expert picks
+  differing. The NF4 encoder ends 2.6e-1 off at its last layer, where the
+  reference run in BF16 is 1.4e-1 off.
+
 ## 5.1.0
 
 - `TransformerLm::set_residual_scales(&[f32])`: one factor per layer on both
