@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `PipelineConfig::tile` is a `Tile`: `Off`, `Both` (what `true` was),
+  `Horizontal` (left edge onto right only: a side-scroller background, a
+  parallax layer, a 360-degree panorama, top and bottom free) or `Vertical`.
+  A free axis is neither rolled in the denoiser nor wrapped in the decode.
+  `text_to_image` takes `TILE=x` / `TILE=y`.
+- Ming-Image edit denoising, measured again (1024^2, 11 steps, two frames,
+  RTX 3060, same two edit jobs through RustingFrame, card otherwise idle):
+  68.5-68.7 s on the default Q8 path, 52.2-52.4 s with `RB_ZIMAGE_W8A8=1`.
+  The 51 s below was measured while W8A8 was still on by default; 68-73 s
+  since is that switch, not a slowdown.
 - Ming-Image edits: `ImagePipeline::set_references` with one RGB picture the
   size of the output. The picture goes through the Qwen2.5-VL vision tower
   (`ming_vision`, 4.1e-6 relative L2 from the reference in F32) into the
@@ -9,7 +19,7 @@
   transformer as a second frame (one step 5.8e-2 from diffusers at 512^2 on
   Q8 weights, 6.7e-2 without the frame). 1024^2 on an RTX 3060: the first
   edit's prompt encode 58 s (vision tower included), denoising 51 s for the
-  two frames, about 100 s more on the host to read the picture through the
+  two frames (with W8A8, then the default; 68.5 s on Q8), about 100 s more on the host to read the picture through the
   autoencoder; 21.7 GB peak host memory, 9.2 GB VRAM.
 - Ming-Image keeps the prompt encoder as `mllm/model.nf4.safetensors` (11 GB,
   `RB_MING_NF4` names another path or `0` turns it off) after the first load.

@@ -14,7 +14,8 @@
 //! weight, which is a quarter of the memory. `QUANTIZE=fp8` stores the
 //! denoiser's block linears as FP8 E4M3 instead.
 //!
-//! `TILE=1` makes a seamless, tileable picture (see `PipelineConfig::tile`).
+//! `TILE=1` makes a seamless, tileable picture, `TILE=x` one that wraps left
+//! to right only, `TILE=y` top to bottom only (see `PipelineConfig::tile`).
 //!
 //! `STEPS` and `GUIDANCE` override what the model asked for, which is what
 //! lets a run be lined up against another implementation's. `NEGATIVE` is the
@@ -105,7 +106,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pipeline.config.guidance = guidance;
     }
 
-    pipeline.config.tile = std::env::var("TILE").is_ok_and(|v| v == "1");
+    pipeline.config.tile = match std::env::var("TILE").as_deref() {
+        Ok("1") => rusting_brain::Tile::Both,
+        Ok("x") => rusting_brain::Tile::Horizontal,
+        Ok("y") => rusting_brain::Tile::Vertical,
+        _ => rusting_brain::Tile::Off,
+    };
 
     let started = std::time::Instant::now();
     let conditioning = pipeline.condition(&prompt, width, height)?;

@@ -40,6 +40,8 @@ Single GPU, one architecture family. Other shapes are in
   prompt encoder as one 11 GB NF4 file after the first load, which reads the
   encoder in 38-48 s instead of 52 s from the BF16 shards (87 s on the run
   that writes the file; same RTX 3060 host, measured through RustingFrame).
+  Seamless tiling (`PipelineConfig::tile`) both ways for textures, or one
+  axis only (`Tile::Horizontal`) for side-scroller backgrounds.
 - **Dense networks**: regression and classification with CSV, `.npy`, IDX and
   image-folder loaders.
 - **Backends**: CPU, CUDA, and Metal for dense networks.

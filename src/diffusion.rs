@@ -639,17 +639,46 @@ pub struct Tiled<'a, D> {
     pub denoiser: &'a mut D,
     pub height: usize,
     pub width: usize,
-    /// Off, every call passes straight through.
-    pub on: bool,
+    /// Which edges wrap; [`Tile::Off`] passes every call straight through.
+    pub tile: Tile,
+}
+
+/// Which way a picture wraps around for seamless tiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tile {
+    #[default]
+    Off,
+    /// Both ways: a texture that tiles a floor or a wall.
+    Both,
+    /// Left edge onto right only: a side-scroller's background or parallax
+    /// layer, a 360-degree panorama. Top and bottom stay free (sky, ground).
+    Horizontal,
+    /// Top edge onto bottom only: a vertical scroller's background.
+    Vertical,
+}
+
+impl Tile {
+    /// Whether rows (top onto bottom) and columns (left onto right) wrap.
+    pub fn wraps(self) -> (bool, bool) {
+        match self {
+            Tile::Off => (false, false),
+            Tile::Both => (true, true),
+            Tile::Horizontal => (false, true),
+            Tile::Vertical => (true, false),
+        }
+    }
 }
 
 impl<D> Tiled<'_, D> {
     fn offset(&self, sigma: f32) -> (usize, usize) {
         let mut rng = StdRng::seed_from_u64(u64::from(sigma.to_bits()));
-        (
+        let (dy, dx) = (
             rng.gen_range(0..self.height.max(1)),
             rng.gen_range(0..self.width.max(1)),
-        )
+        );
+        // A free axis is not rolled: its edges are not meant to meet.
+        let (rows, columns) = self.tile.wraps();
+        (if rows { dy } else { 0 }, if columns { dx } else { 0 })
     }
 }
 
@@ -680,7 +709,7 @@ impl<D: Denoiser> Tiled<'_, D> {
         sigma: f32,
         unconditional: bool,
     ) -> Result<Option<Matrix>, NetworkError> {
-        if !self.on {
+        if self.tile == Tile::Off {
             return match unconditional {
                 false => self.denoiser.denoise(latents, sigma).map(Some),
                 true => self.denoiser.denoise_unconditional(latents, sigma),
@@ -928,11 +957,20 @@ mod tests {
             denoiser: &mut model,
             height: h,
             width: w,
-            on: true,
+            tile: Tile::Both,
         };
         let want = Double.denoise(&latents, 0.5).unwrap();
         assert_eq!(tiled.denoise(&latents, 0.5).unwrap().data, want.data);
         assert!(tiled.denoise(&Matrix::new(4, cols), 0.5).is_err());
+
+        // Horizontal wraps only: rows stay where they are at every sigma.
+        tiled.tile = Tile::Horizontal;
+        for sigma in [0.1, 0.5, 0.9] {
+            assert_eq!(tiled.offset(sigma).0, 0);
+        }
+        tiled.tile = Tile::Vertical;
+        assert!((1..20).all(|i| tiled.offset(i as f32 / 20.0).1 == 0));
+        assert!((1..20).any(|i| tiled.offset(i as f32 / 20.0).0 != 0));
     }
 
     /// A model whose image is a fixed target: the velocity towards it is

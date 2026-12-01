@@ -32,7 +32,7 @@
 use crate::clip::ClipTextEncoder;
 use crate::conv::{FeatureMap, pixel_shuffle, pixel_unshuffle};
 use crate::diffusion::{
-    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, Tiled, noise, sample, sample_from,
+    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, Tile, Tiled, noise, sample, sample_from,
 };
 use crate::flux3::Flux3;
 use crate::matrix::Matrix;
@@ -85,8 +85,9 @@ pub struct PipelineConfig {
     /// Seamless tiling: the picture wraps around, so copies of it laid side
     /// by side show no seam (game textures). The denoiser sees its latent
     /// rolled (see [`Tiled`]) and the decoder a latent wrapped around its
-    /// edges. Off by default.
-    pub tile: bool,
+    /// edges. [`Tile::Horizontal`] or [`Tile::Vertical`] wrap one axis only
+    /// (a side-scroller's background). Off by default.
+    pub tile: Tile,
 }
 
 impl Default for PipelineConfig {
@@ -105,7 +106,7 @@ impl Default for PipelineConfig {
             patch: 2,
             latent_channels: 16,
             betas: None,
-            tile: false,
+            tile: Tile::Off,
         }
     }
 }
@@ -1830,7 +1831,7 @@ impl ImagePipeline {
     /// The denoiser behind [`Tiled`], rolling only with [`PipelineConfig::tile`].
     fn tiled(&mut self, (height, width): (usize, usize)) -> Tiled<'_, ImageDenoiser> {
         Tiled {
-            on: self.config.tile,
+            tile: self.config.tile,
             denoiser: &mut self.denoiser,
             height,
             width,
@@ -1859,15 +1860,20 @@ impl ImagePipeline {
             None => FeatureMap::from_tokens(latent, rows, columns)?,
         };
         let unpacked = pixel_shuffle(&packed, self.config.patch)?;
-        if !self.config.tile {
+        if self.config.tile == Tile::Off {
             return self.decoder.decode(&unpacked);
         }
-        let margin = TILE_MARGIN.min(unpacked.height).min(unpacked.width);
-        let image = self.decoder.decode(&wrap_pad(&unpacked, margin))?;
+        let (rows, columns) = self.config.tile.wraps();
+        let margin = |wraps: bool, side: usize| if wraps { TILE_MARGIN.min(side) } else { 0 };
+        let margins = (
+            margin(rows, unpacked.height),
+            margin(columns, unpacked.width),
+        );
+        let image = self.decoder.decode(&wrap_pad(&unpacked, margins))?;
         let up = self.upscale();
         Ok(crop(
             &image,
-            margin * up,
+            (margins.0 * up, margins.1 * up),
             unpacked.height * up,
             unpacked.width * up,
         ))
@@ -2446,28 +2452,30 @@ fn pooled_width(denoiser: &ImageDenoiser, width: usize) -> Result<(), NetworkErr
 // device and host convolutions a wrap mode if a seam ever measures.
 pub const TILE_MARGIN: usize = 8;
 
-/// `map` with `margin` pixels of the opposite edge wrapped around each side.
-fn wrap_pad(map: &FeatureMap, margin: usize) -> FeatureMap {
+/// `map` with `my` rows of the opposite edge wrapped above and below and
+/// `mx` columns left and right.
+fn wrap_pad(map: &FeatureMap, (my, mx): (usize, usize)) -> FeatureMap {
     let (h, w) = (map.height, map.width);
-    let mut out = FeatureMap::new(map.channels, h + 2 * margin, w + 2 * margin);
+    let mut out = FeatureMap::new(map.channels, h + 2 * my, w + 2 * mx);
     for c in 0..map.channels {
         for y in 0..out.height {
-            let from = (y + h - margin % h) % h;
+            let from = (y + h - my % h) % h;
             for x in 0..out.width {
                 out.data[(c * out.height + y) * out.width + x] =
-                    map.data[(c * h + from) * w + (x + w - margin % w) % w];
+                    map.data[(c * h + from) * w + (x + w - mx % w) % w];
             }
         }
     }
     out
 }
 
-/// The `height` x `width` window of `map` that starts `margin` in on both axes.
-fn crop(map: &FeatureMap, margin: usize, height: usize, width: usize) -> FeatureMap {
+/// The `height` x `width` window of `map` that starts `my` rows down and `mx`
+/// columns in.
+fn crop(map: &FeatureMap, (my, mx): (usize, usize), height: usize, width: usize) -> FeatureMap {
     let mut out = FeatureMap::new(map.channels, height, width);
     for c in 0..map.channels {
         for y in 0..height {
-            let from = (c * map.height + y + margin) * map.width + margin;
+            let from = (c * map.height + y + my) * map.width + mx;
             let to = (c * height + y) * width;
             out.data[to..to + width].copy_from_slice(&map.data[from..from + width]);
         }
@@ -2513,7 +2521,7 @@ mod tests {
             latent_channels: 4,
             betas: None,
             solver: Solver::default(),
-            tile: false,
+            tile: Tile::Off,
         };
 
         let vae = VaeConfig {
@@ -3300,20 +3308,27 @@ mod tests {
             .iter_mut()
             .enumerate()
             .for_each(|(i, v)| *v = i as f32);
-        let padded = wrap_pad(&map, 2);
+        let padded = wrap_pad(&map, (2, 2));
         assert_eq!((padded.height, padded.width), (7, 8));
         // The padded row above the first is the last, the column left of
         // the first is the last.
         assert_eq!(padded.data[8 + 1], map.data[2 * 4 + 3]);
-        assert_eq!(crop(&padded, 2, 3, 4).data, map.data);
+        assert_eq!(crop(&padded, (2, 2), 3, 4).data, map.data);
+        // Columns only: the rows are the map's own.
+        let wide = wrap_pad(&map, (0, 1));
+        assert_eq!((wide.height, wide.width), (3, 6));
+        assert_eq!(wide.data[0], map.data[3]);
+        assert_eq!(crop(&wide, (0, 1), 3, 4).data, map.data);
 
-        let (mut pipeline, _) = pipeline("tile");
-        pipeline.config.tile = true;
-        let image = pipeline
-            .generate("bricks", 32, 16, Some(3), |_, _| true)
-            .unwrap();
-        assert_eq!((image.channels, image.height, image.width), (3, 16, 32));
-        assert!(image.data.iter().all(|value| value.is_finite()));
+        for tile in [Tile::Both, Tile::Horizontal] {
+            let (mut pipeline, _) = pipeline("tile");
+            pipeline.config.tile = tile;
+            let image = pipeline
+                .generate("bricks", 32, 16, Some(3), |_, _| true)
+                .unwrap();
+            assert_eq!((image.channels, image.height, image.width), (3, 16, 32));
+            assert!(image.data.iter().all(|value| value.is_finite()));
+        }
     }
 
     #[test]
