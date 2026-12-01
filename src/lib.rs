@@ -263,7 +263,7 @@ pub use dataset::{
     Standardizer,
 };
 pub use diffusion::{
-    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, noise, sample, sample_consistency,
+    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, Tiled, noise, sample, sample_consistency,
     sample_from, sample_unipc, sample_with_sigmas,
 };
 pub use ema::Ema;

@@ -32,7 +32,7 @@
 use crate::clip::ClipTextEncoder;
 use crate::conv::{FeatureMap, pixel_shuffle, pixel_unshuffle};
 use crate::diffusion::{
-    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, noise, sample, sample_from,
+    Denoiser, Inpaint, SamplingConfig, Scheduler, Solver, Tiled, noise, sample, sample_from,
 };
 use crate::flux3::Flux3;
 use crate::matrix::Matrix;
@@ -82,6 +82,11 @@ pub struct PipelineConfig {
     /// on, which is what makes the run a DDIM one. A rectified-flow model
     /// leaves this empty and walks a straight line instead.
     pub betas: Option<(f32, f32, usize)>,
+    /// Seamless tiling: the picture wraps around, so copies of it laid side
+    /// by side show no seam (game textures). The denoiser sees its latent
+    /// rolled (see [`Tiled`]) and the decoder a latent wrapped around its
+    /// edges. Off by default.
+    pub tile: bool,
 }
 
 impl Default for PipelineConfig {
@@ -100,6 +105,7 @@ impl Default for PipelineConfig {
             patch: 2,
             latent_channels: 16,
             betas: None,
+            tile: false,
         }
     }
 }
@@ -1637,6 +1643,7 @@ impl ImagePipeline {
         on_step: impl FnMut(usize, &Matrix) -> bool,
     ) -> Result<Matrix, NetworkError> {
         let patches = conditioning.height * conditioning.width;
+        let grid = (conditioning.height, conditioning.width);
         let channels = self.denoiser.in_channels();
         if start.rows != patches || start.cols != channels {
             return Err(NetworkError::InvalidConfig(format!(
@@ -1666,7 +1673,8 @@ impl ImagePipeline {
             guidance: self.config.guidance,
             seed,
         };
-        let latent = sample(&mut self.denoiser, scheduler, start, &settings, on_step);
+        let mut tiled = self.tiled(grid);
+        let latent = sample(&mut tiled, scheduler, start, &settings, on_step);
         // What an edit keeps on the device does not fit beside the decode.
         if let ImageDenoiser::QwenImage21(model) = &mut self.denoiser {
             model.release();
@@ -1771,6 +1779,7 @@ impl ImagePipeline {
         on_step: impl FnMut(usize, &Matrix) -> bool,
     ) -> Result<Matrix, NetworkError> {
         let patches = conditioning.height * conditioning.width;
+        let grid = (conditioning.height, conditioning.width);
         let channels = self.denoiser.in_channels();
         if latent.rows != patches || latent.cols != channels {
             return Err(NetworkError::InvalidConfig(format!(
@@ -1801,27 +1810,35 @@ impl ImagePipeline {
             guidance: self.config.guidance,
             seed,
         };
+        let mut tiled = self.tiled(grid);
         match keep {
             Some(keep) => {
                 let mut inpaint = Inpaint {
-                    denoiser: &mut self.denoiser,
+                    denoiser: &mut tiled,
                     image: latent,
                     keep,
                 };
                 sample_from(&mut inpaint, scheduler, start, &settings, first, on_step)
             }
-            None => sample_from(
-                &mut self.denoiser,
-                scheduler,
-                start,
-                &settings,
-                first,
-                on_step,
-            ),
+            None => sample_from(&mut tiled, scheduler, start, &settings, first, on_step),
+        }
+    }
+
+    /// The denoiser behind [`Tiled`], rolling only with [`PipelineConfig::tile`].
+    fn tiled(&mut self, (height, width): (usize, usize)) -> Tiled<'_, ImageDenoiser> {
+        Tiled {
+            on: self.config.tile,
+            denoiser: &mut self.denoiser,
+            height,
+            width,
         }
     }
 
     /// Unpacks a sampled latent and decodes it to an image in `[-1, 1]`.
+    ///
+    /// With [`PipelineConfig::tile`] the latent is first wrapped around by
+    /// [`TILE_MARGIN`] on every side and the decoded margin cut off again, so
+    /// the decoder paints each edge with the opposite one beside it.
     pub fn decode(
         &self,
         latent: &Matrix,
@@ -1839,7 +1856,18 @@ impl ImagePipeline {
             None => FeatureMap::from_tokens(latent, rows, columns)?,
         };
         let unpacked = pixel_shuffle(&packed, self.config.patch)?;
-        self.decoder.decode(&unpacked)
+        if !self.config.tile {
+            return self.decoder.decode(&unpacked);
+        }
+        let margin = TILE_MARGIN.min(unpacked.height).min(unpacked.width);
+        let image = self.decoder.decode(&wrap_pad(&unpacked, margin))?;
+        let up = self.upscale();
+        Ok(crop(
+            &image,
+            margin * up,
+            unpacked.height * up,
+            unpacked.width * up,
+        ))
     }
 
     /// Packs a latent into the patch grid a denoiser reads, which is the
@@ -2408,6 +2436,42 @@ fn pooled_width(denoiser: &ImageDenoiser, width: usize) -> Result<(), NetworkErr
     }
 }
 
+/// Latent pixels a tiled decode wraps around each edge.
+// ponytail: the wrapped margin stands in for circular padding in every
+// decoder convolution; it is exact while a pixel's receptive field stays
+// inside it, and costs the decode (2 * 8 / side) more area each way. Give the
+// device and host convolutions a wrap mode if a seam ever measures.
+pub const TILE_MARGIN: usize = 8;
+
+/// `map` with `margin` pixels of the opposite edge wrapped around each side.
+fn wrap_pad(map: &FeatureMap, margin: usize) -> FeatureMap {
+    let (h, w) = (map.height, map.width);
+    let mut out = FeatureMap::new(map.channels, h + 2 * margin, w + 2 * margin);
+    for c in 0..map.channels {
+        for y in 0..out.height {
+            let from = (y + h - margin % h) % h;
+            for x in 0..out.width {
+                out.data[(c * out.height + y) * out.width + x] =
+                    map.data[(c * h + from) * w + (x + w - margin % w) % w];
+            }
+        }
+    }
+    out
+}
+
+/// The `height` x `width` window of `map` that starts `margin` in on both axes.
+fn crop(map: &FeatureMap, margin: usize, height: usize, width: usize) -> FeatureMap {
+    let mut out = FeatureMap::new(map.channels, height, width);
+    for c in 0..map.channels {
+        for y in 0..height {
+            let from = (c * map.height + y + margin) * map.width + margin;
+            let to = (c * height + y) * width;
+            out.data[to..to + width].copy_from_slice(&map.data[from..from + width]);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2446,6 +2510,7 @@ mod tests {
             latent_channels: 4,
             betas: None,
             solver: Solver::default(),
+            tile: false,
         };
 
         let vae = VaeConfig {
@@ -3223,6 +3288,29 @@ mod tests {
         assert_eq!((image.height, image.width), (16, 32));
         assert!(image.data.iter().all(|value| value.is_finite()));
         assert_eq!(to_rgb8(&image).len(), 32 * 16 * 3);
+    }
+
+    #[test]
+    fn a_tiled_image_keeps_its_size_and_the_wrap_is_undone_by_the_crop() {
+        let mut map = FeatureMap::new(2, 3, 4);
+        map.data
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, v)| *v = i as f32);
+        let padded = wrap_pad(&map, 2);
+        assert_eq!((padded.height, padded.width), (7, 8));
+        // The padded row above the first is the last, the column left of
+        // the first is the last.
+        assert_eq!(padded.data[8 + 1], map.data[2 * 4 + 3]);
+        assert_eq!(crop(&padded, 2, 3, 4).data, map.data);
+
+        let (mut pipeline, _) = pipeline("tile");
+        pipeline.config.tile = true;
+        let image = pipeline
+            .generate("bricks", 32, 16, Some(3), |_, _| true)
+            .unwrap();
+        assert_eq!((image.channels, image.height, image.width), (3, 16, 32));
+        assert!(image.data.iter().all(|value| value.is_finite()));
     }
 
     #[test]
