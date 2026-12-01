@@ -452,6 +452,36 @@ impl Quantized {
         })
     }
 
+    /// The packed 4-bit indices (rows of `cols.div_ceil(BLOCK) * BLOCK / 2`
+    /// bytes), one scale per block and the codebook; `None` unless 4-bit.
+    pub(crate) fn four_bit(&self) -> Option<(&[u8], &[f32], Codebook)> {
+        match &self.values {
+            Values::Four { codebook, packed } => Some((packed, &self.scales, *codebook)),
+            _ => None,
+        }
+    }
+
+    /// The weight [`Quantized::four_bit`] took apart, or `None` if the parts
+    /// do not fit the shape.
+    pub(crate) fn from_four_bit(
+        rows: usize,
+        cols: usize,
+        codebook: Codebook,
+        packed: Vec<u8>,
+        scales: Vec<f32>,
+    ) -> Option<Self> {
+        let blocks = cols.div_ceil(BLOCK);
+        let fits = rows.checked_mul(blocks * BLOCK / 2) == Some(packed.len())
+            && rows.checked_mul(blocks) == Some(scales.len());
+        fits.then_some(Self {
+            rows,
+            cols,
+            values: Values::Four { codebook, packed },
+            scales,
+            group: BLOCK,
+        })
+    }
+
     /// The int8 values, row-major, and one scale per row, for an upload, or
     /// `None` for 4-bit weights, which have no device path yet.
     #[cfg(feature = "cuda")]
@@ -933,6 +963,15 @@ mod tests {
         let four = Quantized::from_matrix_4bit(&weights, Codebook::Nf4).bytes();
         assert_eq!(four, 8 * 256 + 8 * 8 * 4);
         assert!(four * 10 < Quantized::from_matrix(&weights).bytes() * 6);
+    }
+
+    #[test]
+    fn a_4bit_weight_taken_apart_goes_back_together() {
+        let weight = Quantized::from_matrix_4bit(&Matrix::from_vec(4, 128, normal(512)), Codebook::Nf4);
+        let (packed, scales, codebook) = weight.four_bit().unwrap();
+        let back = Quantized::from_four_bit(4, 128, codebook, packed.to_vec(), scales.to_vec());
+        assert_eq!(back.as_ref(), Some(&weight));
+        assert!(Quantized::from_four_bit(5, 128, codebook, packed.to_vec(), scales.to_vec()).is_none());
     }
 
     #[test]

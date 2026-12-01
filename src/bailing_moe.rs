@@ -141,7 +141,23 @@ impl SwiGlu {
         weights: ExpertWeights,
     ) -> Result<Self, NetworkError> {
         let mut read = |name: &str| -> Result<Dense, NetworkError> {
-            let weight = file.matrix(&format!("{prefix}.{name}.weight"))?;
+            let name = format!("{prefix}.{name}.weight");
+            // Already rounded, in a file `write_nf4` wrote.
+            if let Some(packed) = file.info(&format!("{name}.nf4")) {
+                let (rows, cols) = (packed.shape[0], packed.shape[1] * 2);
+                let packed = file.tensor(&format!("{name}.nf4"))?.0;
+                let scales = file.tensor(&format!("{name}.nf4_scales"))?.0;
+                let quantized = Quantized::from_four_bit(
+                    rows,
+                    cols,
+                    Codebook::Nf4,
+                    packed.into_iter().map(|v| v as u8).collect(),
+                    scales,
+                )
+                .ok_or_else(|| NetworkError::InvalidDataset(format!("{name}.nf4 is damaged")))?;
+                return Dense::from_quantized(quantized, None);
+            }
+            let weight = file.matrix(&name)?;
             let quantized = match weights {
                 ExpertWeights::Q8 => Quantized::from_matrix(&weight),
                 ExpertWeights::Four(codebook) => Quantized::from_matrix_4bit(&weight, codebook),
@@ -490,6 +506,31 @@ impl BailingMoe {
 
     pub fn config(&self) -> &BailingConfig {
         &self.config
+    }
+
+    /// The 4-bit routed expert weight stored under `name` in the checkpoint
+    /// (`model.model.layers.{i}.mlp.experts.{e}.{gate,up,down}_proj.weight`).
+    pub(crate) fn expert_weight(&self, name: &str) -> Option<&Quantized> {
+        let rest = name.strip_prefix("model.model.layers.")?;
+        let mut parts = rest.split('.');
+        let layer: usize = parts.next()?.parse().ok()?;
+        let (Some("mlp"), Some("experts")) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        let expert: usize = parts.next()?.parse().ok()?;
+        let FeedForward::Moe { experts, .. } = &self.layers.get(layer)?.ffn else {
+            return None;
+        };
+        let mlp = experts.get(expert)?;
+        let dense = match parts.next()? {
+            "gate_proj" => &mlp.gate,
+            "up_proj" => &mlp.up,
+            "down_proj" => &mlp.down,
+            _ => return None,
+        };
+        dense
+            .quantized()
+            .filter(|q| q.four_bit().is_some() && q.shape().1 % crate::quantized::BLOCK == 0)
     }
 
     /// The embedding rows of `ids`.

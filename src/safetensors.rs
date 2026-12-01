@@ -1088,6 +1088,20 @@ impl ShardedSafeTensors {
         Ok(changed)
     }
 
+    /// One tensor's dtype and shape, from its shard's header, without
+    /// reading it; `None` for a name not here or a `.gguf` file.
+    pub fn info(&mut self, name: &str) -> Option<TensorInfo> {
+        let file = self.map.get(name)?.clone();
+        if self.gguf.is_some() {
+            return None;
+        }
+        if !self.shards.contains_key(&file) {
+            let shard = SafeTensors::open(self.directory.join(&file)).ok()?;
+            self.shards.insert(file.clone(), shard);
+        }
+        self.shards.get(&file)?.info(name).cloned()
+    }
+
     /// How many values a tensor holds, from its shard's header.
     fn size_of(&mut self, file: &str, name: &str) -> Option<usize> {
         if let Some(gguf) = &self.gguf {
@@ -1206,16 +1220,39 @@ pub fn write_as<P: AsRef<Path>>(
     metadata: &BTreeMap<String, String>,
     dtype: Dtype,
 ) -> Result<(), NetworkError> {
-    let path = path.as_ref();
-    let width = match dtype {
-        Dtype::F32 => 4,
-        Dtype::Bf16 => 2,
-        other => {
+    if !matches!(dtype, Dtype::F32 | Dtype::Bf16) {
+        return Err(NetworkError::InvalidSnapshot(format!(
+            "{dtype:?} is read but not written"
+        )));
+    }
+    for (name, shape, values) in tensors {
+        let expected: usize = shape.iter().product();
+        if expected != values.len() {
             return Err(NetworkError::InvalidSnapshot(format!(
-                "{other:?} is read but not written"
+                "{name}: a {shape:?} tensor holds {expected} values, not {}",
+                values.len()
             )));
         }
-    };
+    }
+    let layout: Vec<(String, Vec<usize>, Dtype)> = tensors
+        .iter()
+        .map(|(name, shape, _)| (name.to_string(), shape.to_vec(), dtype))
+        .collect();
+    write_streamed(path, &layout, metadata, |index| {
+        Ok(std::borrow::Cow::Borrowed(tensors[index].2))
+    })
+}
+
+/// [`write_as`] with a dtype per tensor (`F32`, `Bf16` or `U8`, which takes
+/// whole values 0 to 255), its values asked of `values` by index only as it
+/// is written: a checkpoint larger than memory is written a tensor at a time.
+pub fn write_streamed<'a, P: AsRef<Path>>(
+    path: P,
+    tensors: &[(String, Vec<usize>, Dtype)],
+    metadata: &BTreeMap<String, String>,
+    mut values: impl FnMut(usize) -> Result<std::borrow::Cow<'a, [f32]>, NetworkError>,
+) -> Result<(), NetworkError> {
+    let path = path.as_ref();
     let mut header = serde_json::Map::new();
     if !metadata.is_empty() {
         header.insert(
@@ -1230,21 +1267,24 @@ pub fn write_as<P: AsRef<Path>>(
     }
 
     let mut offset = 0u64;
-    for (name, shape, values) in tensors {
-        let expected: usize = shape.iter().product();
-        if expected != values.len() {
-            return Err(NetworkError::InvalidSnapshot(format!(
-                "{name}: a {shape:?} tensor holds {expected} values, not {}",
-                values.len()
-            )));
-        }
-        let end = offset + (values.len() * width) as u64;
+    for (name, shape, dtype) in tensors {
+        let label = match dtype {
+            Dtype::F32 => "F32",
+            Dtype::Bf16 => "BF16",
+            Dtype::U8 => "U8",
+            other => {
+                return Err(NetworkError::InvalidSnapshot(format!(
+                    "{other:?} is read but not written"
+                )));
+            }
+        };
+        let end = offset + (shape.iter().product::<usize>() * dtype.size()) as u64;
         let entry = serde_json::json!({
-            "dtype": format!("{dtype:?}").to_uppercase(),
+            "dtype": label,
             "shape": shape,
             "data_offsets": [offset, end],
         });
-        if header.insert((*name).to_string(), entry).is_some() {
+        if header.insert(name.clone(), entry).is_some() {
             return Err(NetworkError::InvalidSnapshot(format!(
                 "{name} appears twice in one checkpoint"
             )));
@@ -1261,12 +1301,21 @@ pub fn write_as<P: AsRef<Path>>(
     let mut writer = BufWriter::new(file);
     writer.write_all(&(header.len() as u64).to_le_bytes())?;
     writer.write_all(&header)?;
-    for (_, _, values) in tensors {
+    for (index, (name, shape, dtype)) in tensors.iter().enumerate() {
+        let values = values(index)?;
+        if values.len() != shape.iter().product::<usize>() {
+            return Err(NetworkError::InvalidSnapshot(format!(
+                "{name}: a {shape:?} tensor holds {} values, not {}",
+                shape.iter().product::<usize>(),
+                values.len()
+            )));
+        }
         // A value at a time rather than a `Vec<u8>` of the whole tensor, so a
         // 400 MB parameter does not need 400 MB of scratch to be written.
-        for value in *values {
+        for value in values.iter() {
             match dtype {
                 Dtype::Bf16 => writer.write_all(&to_bf16(*value).to_le_bytes())?,
+                Dtype::U8 => writer.write_all(&[*value as u8])?,
                 _ => writer.write_all(&value.to_le_bytes())?,
             }
         }
@@ -1721,6 +1770,27 @@ mod writer_tests {
         assert_eq!(file.tensor("w").unwrap().0, [1.0, -2.5, 0.0, 1.0]);
 
         assert!(write_as(&path, &[], &BTreeMap::new(), Dtype::I32).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_streamed_file_keeps_each_tensors_width() {
+        let path = scratch("streamed");
+        let layout = [
+            ("bytes".to_string(), vec![3], Dtype::U8),
+            ("half".to_string(), vec![2], Dtype::Bf16),
+            ("full".to_string(), vec![1], Dtype::F32),
+        ];
+        let data = [vec![0.0f32, 7.0, 255.0], vec![1.0, -2.5], vec![0.1]];
+        write_streamed(&path, &layout, &BTreeMap::new(), |i| {
+            Ok(std::borrow::Cow::Borrowed(&data[i][..]))
+        })
+        .unwrap();
+        let mut file = SafeTensors::open(&path).unwrap();
+        assert_eq!(file.info("bytes").unwrap().dtype, Dtype::U8);
+        for ((name, ..), want) in layout.iter().zip(&data) {
+            assert_eq!(&file.tensor(name).unwrap().0, want, "{name}");
+        }
         std::fs::remove_file(&path).ok();
     }
 

@@ -186,6 +186,11 @@ impl Dense {
         Ok(layer)
     }
 
+    /// The rounded weight, if the layer holds one.
+    pub(crate) fn quantized(&self) -> Option<&crate::quantized::Quantized> {
+        self.quantized.as_ref()
+    }
+
     /// Output width.
     pub fn out_dim(&self) -> usize {
         self.weight.rows
