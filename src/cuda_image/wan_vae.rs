@@ -11,7 +11,9 @@
 //! `DeviceConv` removes it if it ever shows in a profile.
 
 use super::*;
-use crate::wan_vae::{CausalConv3d, Streams, WanAttention, WanResnet, WanVaeDecoder, unpatchify};
+use crate::wan_vae::{
+    CausalConv3d, Streams, WanAttention, WanResnet, WanVaeDecoder, WanVaeEncoder, unpatchify,
+};
 use std::sync::atomic::Ordering;
 
 const WAN_KERNELS: &str = r#"
@@ -214,11 +216,27 @@ fn upload_all(gpu: &ImageGpu, conv: &CausalConv3d) -> Result<DeviceCausal, Netwo
 }
 
 fn upload_wan_resnet(gpu: &ImageGpu, resnet: &WanResnet) -> Result<DeviceWanResnet, NetworkError> {
+    upload_wan_resnet_with(gpu, resnet, upload_all)
+}
+
+/// The newest tap alone: all a single picture, with nothing before it, reads.
+fn upload_newest(gpu: &ImageGpu, conv: &CausalConv3d) -> Result<DeviceCausal, NetworkError> {
+    tap_channels(conv)?;
+    Ok(DeviceCausal {
+        taps: vec![upload_tap(gpu, conv, conv.taps - 1, 0..conv.conv.weight.rows)?],
+    })
+}
+
+fn upload_wan_resnet_with(
+    gpu: &ImageGpu,
+    resnet: &WanResnet,
+    causal: fn(&ImageGpu, &CausalConv3d) -> Result<DeviceCausal, NetworkError>,
+) -> Result<DeviceWanResnet, NetworkError> {
     Ok(DeviceWanResnet {
         norm1: upload_gamma(gpu, &resnet.norm1, tap_channels(&resnet.conv1)?)?,
-        conv1: upload_all(gpu, &resnet.conv1)?,
+        conv1: causal(gpu, &resnet.conv1)?,
         norm2: upload_gamma(gpu, &resnet.norm2, tap_channels(&resnet.conv2)?)?,
-        conv2: upload_all(gpu, &resnet.conv2)?,
+        conv2: causal(gpu, &resnet.conv2)?,
         shortcut: resnet
             .shortcut
             .as_ref()
@@ -442,6 +460,112 @@ impl DeviceWanDecoder {
             video.extend(k.causal(&self.conv_out, streams.next(), frame, None)?);
         }
         Ok(video)
+    }
+}
+
+/// A Wan 2.1 [`WanVaeEncoder`] on the device, for one picture at a time:
+/// every causal convolution keeps only its newest tap, which is all a lone
+/// frame reads (the older ones see the clip's zero padding), and the time
+/// downsamplers pass a first chunk through untouched.
+pub struct DeviceWanEncoder {
+    kernels: WanKernels,
+    pub config: crate::wan_vae::WanVaeConfig,
+    conv_in: DeviceCausal,
+    down_blocks: Vec<(Vec<DeviceWanResnet>, Option<DeviceConv>)>,
+    mid: (DeviceWanResnet, DeviceWanAttention, DeviceWanResnet),
+    norm_out: CudaSlice<f32>,
+    conv_out: DeviceCausal,
+    quant: DeviceConv,
+}
+
+impl std::fmt::Debug for DeviceWanEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceWanEncoder").finish_non_exhaustive()
+    }
+}
+
+impl DeviceWanEncoder {
+    /// Refuses Wan 2.2's averaging shortcuts, which have no device kernel.
+    pub fn upload(gpu: &Arc<ImageGpu>, encoder: &WanVaeEncoder) -> Result<Self, NetworkError> {
+        let down_blocks = encoder
+            .down_blocks
+            .iter()
+            .map(|block| -> Result<_, NetworkError> {
+                if block.shortcut.is_some() {
+                    return Err(NetworkError::InvalidConfig(
+                        "the device Wan encoder has no averaging shortcut (Wan 2.2)".into(),
+                    ));
+                }
+                let resnets = block
+                    .resnets
+                    .iter()
+                    .map(|resnet| upload_wan_resnet_with(gpu, resnet, upload_newest))
+                    .collect::<Result<_, _>>()?;
+                let downsample = match &block.downsample {
+                    Some(down) => Some(DeviceConv {
+                        pad_end: 1,
+                        ..upload_conv(gpu, &down.conv)?
+                    }),
+                    None => None,
+                };
+                Ok((resnets, downsample))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            kernels: WanKernels::new(gpu)?,
+            config: encoder.config.clone(),
+            conv_in: upload_newest(gpu, &encoder.conv_in)?,
+            down_blocks,
+            mid: (
+                upload_wan_resnet_with(gpu, &encoder.mid.first, upload_newest)?,
+                upload_wan_attention(gpu, &encoder.mid.attention)?,
+                upload_wan_resnet_with(gpu, &encoder.mid.last, upload_newest)?,
+            ),
+            norm_out: upload_gamma(gpu, &encoder.norm_out, tap_channels(&encoder.conv_out)?)?,
+            conv_out: upload_newest(gpu, &encoder.conv_out)?,
+            quant: upload_conv(gpu, &encoder.quant)?,
+        })
+    }
+
+    /// [`WanVaeEncoder::encode_mean`] of the one-frame clip `[frame]`.
+    pub fn encode_mean(&self, frame: &FeatureMap) -> Result<FeatureMap, NetworkError> {
+        let (k, gpu) = (&self.kernels, &*self.kernels.gpu);
+        let patched = crate::wan_vae::patchify(frame, self.config.patch_size)?;
+        if patched.channels != self.config.in_channels {
+            return Err(NetworkError::InvalidTarget {
+                expected: self.config.in_channels,
+                actual: patched.channels,
+            });
+        }
+        // One-tap layers keep no history, so these streams stay empty.
+        let mut streams = Streams::new();
+        let mut hidden = k.causal(&self.conv_in, streams.next(), vec![upload_map(gpu, &patched)?], None)?;
+        for (resnets, downsample) in &self.down_blocks {
+            for resnet in resnets {
+                hidden = k.resnet(resnet, &mut streams, hidden)?;
+            }
+            if let Some(conv) = downsample {
+                hidden = vec![gpu.conv(conv, &hidden[0])?];
+            }
+        }
+        hidden = k.resnet(&self.mid.0, &mut streams, hidden)?;
+        hidden = vec![k.attention(&self.mid.1, &hidden[0])?];
+        hidden = k.resnet(&self.mid.2, &mut streams, hidden)?;
+        k.rms(&mut hidden[0], &self.norm_out, true)?;
+        hidden = k.causal(&self.conv_out, streams.next(), hidden, None)?;
+        let moments = download_map(gpu, &gpu.conv(&self.quant, &hidden[0])?)?;
+        if moments.data.iter().any(|value| !value.is_finite()) {
+            return Err(NetworkError::Cuda(
+                "Wan VAE encode overflowed FP16 on the device; encode on the host".into(),
+            ));
+        }
+        let size = self.config.z_dim * moments.pixels();
+        FeatureMap::from_vec(
+            self.config.z_dim,
+            moments.height,
+            moments.width,
+            moments.data[..size].to_vec(),
+        )
     }
 }
 

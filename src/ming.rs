@@ -150,6 +150,13 @@ pub struct LazyMingEncoder {
     encoder: std::sync::OnceLock<MingEncoder>,
     /// An edit's picture as the vision tower reads it, while one is set.
     pub picture: Option<FeatureMap>,
+    vae: std::sync::OnceLock<crate::wan_vae::WanVaeEncoder>,
+    /// The device an edit's picture is encoded on, when set.
+    #[cfg(feature = "cuda")]
+    pub gpu: Option<std::sync::Arc<crate::cuda_image::ImageGpu>>,
+    /// `None` inside once the upload failed, so it is not retried.
+    #[cfg(feature = "cuda")]
+    device_vae: std::sync::OnceLock<Option<crate::cuda_image::wan_vae::DeviceWanEncoder>>,
 }
 
 impl LazyMingEncoder {
@@ -159,24 +166,55 @@ impl LazyMingEncoder {
             precision,
             encoder: std::sync::OnceLock::new(),
             picture: None,
+            vae: std::sync::OnceLock::new(),
+            #[cfg(feature = "cuda")]
+            gpu: None,
+            #[cfg(feature = "cuda")]
+            device_vae: std::sync::OnceLock::new(),
         }
     }
 
     /// An edit's picture (RGB in `[-1, 1]`, the size of the picture to make)
     /// as the denoiser's reference latent, through the Wan 2.1 encoder. The
     /// picture is opaque: alpha 1, as the pipeline's RGBA conversion has it.
-    // ponytail: reads the encoder from disk on every edit (a second or so);
-    // keep it if edits come in bulk.
+    /// The encoder is read on the first edit and kept: on the device when
+    /// [`Self::gpu`] is set, on the host otherwise or if the device fails.
     pub fn reference_latent(&self, image: &FeatureMap) -> Result<FeatureMap, NetworkError> {
-        let config = crate::wan_vae::WanVaeConfig::from_file(self.model.join("vae/config.json"))?;
-        let vae = crate::wan_vae::WanVaeEncoder::load(
-            self.model.join("vae/diffusion_pytorch_model.safetensors"),
-            config,
-        )?;
         let mut frame = FeatureMap::new(4, image.height, image.width);
         frame.data[..image.data.len()].copy_from_slice(&image.data);
         frame.data[image.data.len()..].fill(1.0);
-        Ok(vae.encode(&[frame])?.remove(0))
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = &self.gpu {
+            if self.device_vae.get().is_none() {
+                let device =
+                    crate::cuda_image::wan_vae::DeviceWanEncoder::upload(gpu, self.host_vae()?);
+                // ponytail: the host copy stays read (about 250 MB) for the
+                // fallback below; drop it if host memory gets tight.
+                let _ = self.device_vae.set(device.ok());
+            }
+            if let Some(Some(device)) = self.device_vae.get()
+                && let Ok(mean) = device.encode_mean(&frame)
+            {
+                let mut latent = [mean];
+                device.config.normalize(&mut latent);
+                let [latent] = latent;
+                return Ok(latent);
+            }
+        }
+        Ok(self.host_vae()?.encode(&[frame])?.remove(0))
+    }
+
+    fn host_vae(&self) -> Result<&crate::wan_vae::WanVaeEncoder, NetworkError> {
+        if self.vae.get().is_none() {
+            let config =
+                crate::wan_vae::WanVaeConfig::from_file(self.model.join("vae/config.json"))?;
+            let vae = crate::wan_vae::WanVaeEncoder::load(
+                self.model.join("vae/diffusion_pytorch_model.safetensors"),
+                config,
+            )?;
+            let _ = self.vae.set(vae);
+        }
+        Ok(self.vae.get().expect("set above"))
     }
 
     /// [`MingEncoder::encode`], reading the model first if this is the first
@@ -537,6 +575,50 @@ mod tests {
         let error = relative(&got.data, &latent.0);
         eprintln!("ming vae encoder: relative L2 {error:.3e}");
         assert!(error < 1e-3, "{error}");
+    }
+
+    /// [`super::LazyMingEncoder::reference_latent`] on the device against
+    /// diffusers (as above), then the time of a 1024x1024 edit picture on the
+    /// host and on the device, the encoder already read.
+    #[test]
+    #[ignore = "needs Ming-Image-0.2-Design, tools/ming_refs.py output and a CUDA device"]
+    fn ming_reference_latent_on_the_device() {
+        let (reference, model) = dirs();
+        let mut file = SafeTensors::open(reference.join("vae_encode.safetensors")).unwrap();
+        let image = file.tensor("image").unwrap();
+        let latent = file.tensor("latent").unwrap();
+        let frame =
+            FeatureMap::from_vec(image.1[0], image.1[1], image.1[2], image.0).unwrap();
+        let gpu = crate::cuda_image::ImageGpu::new(0).unwrap();
+        let host = super::LazyMingEncoder::new(&model, Precision::F32);
+        let encoder = crate::cuda_image::wan_vae::DeviceWanEncoder::upload(
+            &gpu,
+            host.host_vae().unwrap(),
+        )
+        .unwrap();
+        let mut got = [encoder.encode_mean(&frame).unwrap()];
+        encoder.config.normalize(&mut got);
+        let error = relative(&got[0].data, &latent.0);
+        eprintln!("ming vae encoder on the device: relative L2 {error:.3e}");
+        assert!(error < 1e-2, "{error}");
+        drop(encoder);
+        let mut device = super::LazyMingEncoder::new(&model, Precision::F32);
+        device.gpu = Some(gpu);
+        let big = FeatureMap::from_vec(
+            3,
+            1024,
+            1024,
+            (0..3 * 1024 * 1024).map(|i| ((i * 7919 % 2001) as f32 / 1000.0) - 1.0).collect(),
+        )
+        .unwrap();
+        for (name, encoder) in [("device", &device), ("host", &host)] {
+            for run in 0..2 {
+                let started = std::time::Instant::now();
+                encoder.reference_latent(&big).unwrap();
+                eprintln!("ming reference latent 1024x1024 {name} run {run}: {:?}", started.elapsed());
+            }
+        }
+        assert!(device.device_vae.get().is_some_and(Option::is_some), "not on the device");
     }
 
     /// `proj_in`, the non-causal connector and `proj_out` against

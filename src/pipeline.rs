@@ -1453,6 +1453,9 @@ impl ImagePipeline {
         for tower in self.encoder.towers() {
             tower.attach_device(gpu.clone())?;
         }
+        if let PromptEncoder::Ming(encoder) = &mut self.encoder {
+            encoder.gpu = Some(gpu.clone());
+        }
         if let Some(pooled) = &mut self.pooled {
             pooled.encoder.attach_device(gpu)?;
         }
