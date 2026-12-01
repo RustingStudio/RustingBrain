@@ -88,6 +88,14 @@ pub struct PipelineConfig {
     /// edges. [`Tile::Horizontal`] or [`Tile::Vertical`] wrap one axis only
     /// (a side-scroller's background). Off by default.
     pub tile: Tile,
+    /// Left-right symmetry: the picture is its own mirror image about the
+    /// middle column (a front-facing character, a top-down ship, an icon or
+    /// an emblem). The left half of the denoiser's guess at the clean latent
+    /// is mirrored onto the right at every step (see [`Mirrored`]), so the
+    /// model sees and composes one symmetric whole instead of a half copied
+    /// over afterwards; the decoded picture is mirrored once more, as the
+    /// decoder is not exactly symmetric. Off by default.
+    pub mirror: bool,
 }
 
 impl Default for PipelineConfig {
@@ -107,6 +115,7 @@ impl Default for PipelineConfig {
             latent_channels: 16,
             betas: None,
             tile: Tile::Off,
+            mirror: false,
         }
     }
 }
@@ -1677,7 +1686,7 @@ impl ImagePipeline {
             guidance: self.config.guidance,
             seed,
         };
-        let mut tiled = self.tiled(grid);
+        let mut tiled = self.shaped(grid);
         let latent = sample(&mut tiled, scheduler, start, &settings, on_step);
         // What an edit keeps on the device does not fit beside the decode.
         if let ImageDenoiser::QwenImage21(model) = &mut self.denoiser {
@@ -1814,7 +1823,7 @@ impl ImagePipeline {
             guidance: self.config.guidance,
             seed,
         };
-        let mut tiled = self.tiled(grid);
+        let mut tiled = self.shaped(grid);
         match keep {
             Some(keep) => {
                 let mut inpaint = Inpaint {
@@ -1828,13 +1837,24 @@ impl ImagePipeline {
         }
     }
 
-    /// The denoiser behind [`Tiled`], rolling only with [`PipelineConfig::tile`].
-    fn tiled(&mut self, (height, width): (usize, usize)) -> Tiled<'_, ImageDenoiser> {
-        Tiled {
-            tile: self.config.tile,
-            denoiser: &mut self.denoiser,
-            height,
-            width,
+    /// The denoiser behind [`Tiled`] and [`Mirrored`], rolling only with
+    /// [`PipelineConfig::tile`] and mirroring only with
+    /// [`PipelineConfig::mirror`].
+    fn shaped(
+        &mut self,
+        (height, width): (usize, usize),
+    ) -> Mirrored<'_, Tiled<'_, ImageDenoiser>> {
+        Mirrored {
+            on: self.config.mirror,
+            grid: (height, width),
+            patch: self.config.patch,
+            norm: self.decoder.patch_norm(),
+            denoiser: Tiled {
+                tile: self.config.tile,
+                denoiser: &mut self.denoiser,
+                height,
+                width,
+            },
         }
     }
 
@@ -1860,8 +1880,20 @@ impl ImagePipeline {
             None => FeatureMap::from_tokens(latent, rows, columns)?,
         };
         let unpacked = pixel_shuffle(&packed, self.config.patch)?;
+        let mut image = self.decode_tiled(&unpacked)?;
+        if self.config.mirror {
+            // The decoder's convolutions are not mirror-symmetric, so a
+            // symmetric latent decodes to a nearly symmetric picture.
+            mirror_left(&mut image);
+        }
+        Ok(image)
+    }
+
+    /// [`VaeDecoder::decode`], wrapped around its edges as
+    /// [`PipelineConfig::tile`] asks.
+    fn decode_tiled(&self, unpacked: &FeatureMap) -> Result<FeatureMap, NetworkError> {
         if self.config.tile == Tile::Off {
-            return self.decoder.decode(&unpacked);
+            return self.decoder.decode(unpacked);
         }
         let (rows, columns) = self.config.tile.wraps();
         let margin = |wraps: bool, side: usize| if wraps { TILE_MARGIN.min(side) } else { 0 };
@@ -1869,7 +1901,7 @@ impl ImagePipeline {
             margin(rows, unpacked.height),
             margin(columns, unpacked.width),
         );
-        let image = self.decoder.decode(&wrap_pad(&unpacked, margins))?;
+        let image = self.decoder.decode(&wrap_pad(unpacked, margins))?;
         let up = self.upscale();
         Ok(crop(
             &image,
@@ -2385,6 +2417,101 @@ fn number(json: &serde_json::Value, name: &str) -> Option<f32> {
 
 /// `(x - mean) / std` per packed column when `forward`, and its inverse
 /// otherwise: the batch norm FLUX.2's autoencoder keeps over patches.
+/// Left-right symmetry ([`PipelineConfig::mirror`]): a [`Denoiser`] whose
+/// prediction points at a mirrored copy of the clean latent the model
+/// guessed. With `x` the latent at noise `sigma` and `p` the prediction, the
+/// guess is `x - sigma * p`, and the prediction handed on is
+/// `(x - S(x - sigma * p)) / sigma` with `S` a latent whose right half is
+/// its left half mirrored (see `mirror_left`). What is not symmetric in `x` (the starting noise's odd part) is
+/// then walked down with sigma, as [`Inpaint`] walks a kept region, so the
+/// last latent is exactly symmetric under any solver. `S` works on the
+/// unpacked latent (patches of `patch` latent pixels on a `grid` of
+/// patches), with a FLUX.2 latent's patch statistics `norm` taken out first.
+pub struct Mirrored<'a, D> {
+    pub denoiser: D,
+    pub on: bool,
+    pub grid: (usize, usize),
+    pub patch: usize,
+    pub norm: Option<(&'a [f32], &'a [f32])>,
+}
+
+impl<D> Mirrored<'_, D> {
+    /// `S`: `packed` with its right half the left half's mirror image.
+    fn symmetric(&self, packed: &Matrix) -> Result<Matrix, NetworkError> {
+        let (rows, columns) = self.grid;
+        let mut packed = packed.clone();
+        if let Some((mean, std)) = self.norm {
+            normalise_patches(&mut packed, mean, std, false)?;
+        }
+        let mut map = pixel_shuffle(
+            &FeatureMap::from_tokens(&packed, rows, columns)?,
+            self.patch,
+        )?;
+        mirror_left(&mut map);
+        let mut packed = pixel_unshuffle(&map, self.patch)?.to_tokens();
+        if let Some((mean, std)) = self.norm {
+            normalise_patches(&mut packed, mean, std, true)?;
+        }
+        Ok(packed)
+    }
+
+    fn steer(
+        &self,
+        latents: &Matrix,
+        sigma: f32,
+        prediction: Matrix,
+    ) -> Result<Matrix, NetworkError> {
+        if !self.on {
+            return Ok(prediction);
+        }
+        let sigma = sigma.max(1e-6);
+        let mut guess = latents.clone();
+        guess
+            .data
+            .iter_mut()
+            .zip(&prediction.data)
+            .for_each(|(x, p)| *x -= sigma * p);
+        let mut steered = self.symmetric(&guess)?;
+        steered
+            .data
+            .iter_mut()
+            .zip(&latents.data)
+            .for_each(|(s, x)| *s = (x - *s) / sigma);
+        Ok(steered)
+    }
+}
+
+impl<D: Denoiser> Denoiser for Mirrored<'_, D> {
+    fn denoise(&mut self, latents: &Matrix, sigma: f32) -> Result<Matrix, NetworkError> {
+        let prediction = self.denoiser.denoise(latents, sigma)?;
+        self.steer(latents, sigma, prediction)
+    }
+
+    fn denoise_unconditional(
+        &mut self,
+        latents: &Matrix,
+        sigma: f32,
+    ) -> Result<Option<Matrix>, NetworkError> {
+        match self.denoiser.denoise_unconditional(latents, sigma)? {
+            Some(prediction) => self.steer(latents, sigma, prediction).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `map` with its right half replaced by the left half's mirror image, in
+/// place. Copied, not averaged with the right half: on Ming-Image the average
+/// of two halves that disagree came out soft, with ghosts of whatever stood
+/// on one side only (a plume, a sword), and the copy did not.
+fn mirror_left(map: &mut FeatureMap) {
+    let width = map.width;
+    for row in map.data.chunks_mut(width) {
+        for x in 0..width / 2 {
+            row[width - 1 - x] = row[x];
+        }
+    }
+}
+
 fn normalise_patches(
     latent: &mut Matrix,
     mean: &[f32],
@@ -2522,6 +2649,7 @@ mod tests {
             betas: None,
             solver: Solver::default(),
             tile: Tile::Off,
+            mirror: false,
         };
 
         let vae = VaeConfig {
@@ -3329,6 +3457,82 @@ mod tests {
             assert_eq!((image.channels, image.height, image.width), (3, 16, 32));
             assert!(image.data.iter().all(|value| value.is_finite()));
         }
+    }
+
+    #[test]
+    fn a_mirrored_run_ends_on_the_mirrored_left_half_of_what_the_model_wants() {
+        // A model that pulls every latent straight at one lopsided target.
+        struct Towards(Matrix);
+        impl Denoiser for Towards {
+            fn denoise(&mut self, x: &Matrix, sigma: f32) -> Result<Matrix, NetworkError> {
+                let mut p = x.clone();
+                p.data
+                    .iter_mut()
+                    .zip(&self.0.data)
+                    .for_each(|(p, t)| *p = (*p - t) / sigma);
+                Ok(p)
+            }
+        }
+        // 3x4 patches of 2x2 latent pixels, 2 channels: an 8-wide latent.
+        let (grid, patch) = ((3, 4), 2);
+        let target = noise(12, 8, Some(1));
+        let unpack = |m: &Matrix| {
+            pixel_shuffle(&FeatureMap::from_tokens(m, grid.0, grid.1).unwrap(), patch).unwrap()
+        };
+        let mean = [0.5_f32, -1.0, 0.0, 2.0, 0.1, 0.2, 0.3, 0.4];
+        let std = [1.0_f32, 2.0, 0.5, 1.5, 1.0, 3.0, 0.7, 1.2];
+        for norm in [None, Some((&mean[..], &std[..]))] {
+            let mut mirrored = Mirrored {
+                denoiser: Towards(target.clone()),
+                on: true,
+                grid,
+                patch,
+                norm,
+            };
+            let settings = SamplingConfig {
+                steps: 6,
+                solver: Solver::default(),
+                guidance: 1.0,
+                seed: Some(2),
+            };
+            let scheduler = Scheduler::FlowMatch {
+                shift: 3.0,
+                terminal: 0.0,
+            };
+            let end = sample(
+                &mut mirrored,
+                scheduler,
+                noise(12, 8, Some(2)),
+                &settings,
+                |_, _| true,
+            )
+            .unwrap();
+            let want = unpack(&mirrored.symmetric(&target).unwrap());
+            let got = unpack(&end);
+            for (a, b) in got.data.iter().zip(&want.data) {
+                assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+            }
+            // Symmetric in the unpacked latent the decoder reads: column x
+            // is column 7 - x.
+            let mut plain = end.clone();
+            if let Some((mean, std)) = norm {
+                normalise_patches(&mut plain, mean, std, false).unwrap();
+            }
+            let plain = unpack(&plain);
+            let row = &plain.data[..8];
+            assert!((row[0] - row[7]).abs() < 1e-4 && (row[2] - row[5]).abs() < 1e-4);
+            assert!((row[0] - row[1]).abs() > 1e-3, "not just flattened");
+        }
+        // Off, the run is the model's own.
+        let mut off = Mirrored {
+            denoiser: Towards(target.clone()),
+            on: false,
+            grid,
+            patch,
+            norm: None,
+        };
+        let p = off.denoise(&target, 0.5).unwrap();
+        assert!(p.data.iter().all(|v| *v == 0.0));
     }
 
     #[test]

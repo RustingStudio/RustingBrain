@@ -41,7 +41,12 @@ Single GPU, one architecture family. Other shapes are in
   encoder in 38-48 s instead of 52 s from the BF16 shards (87 s on the run
   that writes the file; same RTX 3060 host, measured through RustingFrame).
   Seamless tiling (`PipelineConfig::tile`) both ways for textures, or one
-  axis only (`Tile::Horizontal`) for side-scroller backgrounds.
+  axis only (`Tile::Horizontal`) for side-scroller backgrounds. Left-right
+  symmetry (`PipelineConfig::mirror`) for front-facing characters, top-down
+  ships, icons and emblems: the left half of the model's clean-latent guess
+  is mirrored onto the right at every step, so it composes one symmetric
+  picture with no extra model pass (Ming-Image 1024x1024, 11 steps, RTX 3060
+  through RustingFrame: denoise 29.8 s mirrored, 30.3 s plain).
 - **Dense networks**: regression and classification with CSV, `.npy`, IDX and
   image-folder loaders.
 - **Backends**: CPU, CUDA, and Metal for dense networks.

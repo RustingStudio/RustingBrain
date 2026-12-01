@@ -293,7 +293,8 @@ pub use norm::RmsNorm;
 pub use optimizers::{Optimizer, Schedule, SpikeGuard};
 pub use param::{CudaDevice, Linear, Lora, Param};
 pub use pipeline::{
-    DynamicShift, ImageDenoiser, ImagePipeline, PipelineConfig, PooledEncoder, PromptEncoder,
+    DynamicShift, ImageDenoiser, ImagePipeline, Mirrored, PipelineConfig, PooledEncoder,
+    PromptEncoder,
 };
 pub use rng::RunRng;
 pub use rope::Rope;

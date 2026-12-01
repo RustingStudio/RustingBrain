@@ -16,6 +16,7 @@
 //!
 //! `TILE=1` makes a seamless, tileable picture, `TILE=x` one that wraps left
 //! to right only, `TILE=y` top to bottom only (see `PipelineConfig::tile`).
+//! `MIRROR=1` makes it left-right symmetric (see `PipelineConfig::mirror`).
 //!
 //! `STEPS` and `GUIDANCE` override what the model asked for, which is what
 //! lets a run be lined up against another implementation's. `NEGATIVE` is the
@@ -112,6 +113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("y") => rusting_brain::Tile::Vertical,
         _ => rusting_brain::Tile::Off,
     };
+    pipeline.config.mirror = std::env::var("MIRROR").as_deref() == Ok("1");
 
     let started = std::time::Instant::now();
     let conditioning = pipeline.condition(&prompt, width, height)?;
