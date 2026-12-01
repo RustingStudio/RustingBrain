@@ -622,6 +622,104 @@ impl<D: Denoiser> Denoiser for Inpaint<'_, D> {
     }
 }
 
+/// Seamless tiling: a [`Denoiser`] that shows the model its latent rolled
+/// (wrapped around) by an offset that changes from step to step, then rolls
+/// the prediction back.
+///
+/// A model knits together only what it sees side by side, and the picture's
+/// own edges never are. Rolled, the edges sit inside the view at almost every
+/// step, so the model paints across them and the picture wraps. The offset
+/// is drawn from `sigma`, so the conditional and unconditional passes of one
+/// step see the same roll. `height` x `width` is the latent grid, rows in
+/// raster order (a packed latent's patches, or a UNet's pixels).
+// ponytail: one roll a step, the model's own edge moves each step and the
+// last steps barely change the picture. A window-weighted blend of two views
+// a step (double the cost) is the upgrade if a seam ever shows.
+pub struct Tiled<'a, D> {
+    pub denoiser: &'a mut D,
+    pub height: usize,
+    pub width: usize,
+    /// Off, every call passes straight through.
+    pub on: bool,
+}
+
+impl<D> Tiled<'_, D> {
+    fn offset(&self, sigma: f32) -> (usize, usize) {
+        let mut rng = StdRng::seed_from_u64(u64::from(sigma.to_bits()));
+        (
+            rng.gen_range(0..self.height.max(1)),
+            rng.gen_range(0..self.width.max(1)),
+        )
+    }
+}
+
+/// `latents` with the grid row `(r + dy) % height`, column `(c + dx) %
+/// width` at `(r, c)`; [`roll`] by `height - dy`, `width - dx` undoes it.
+pub(crate) fn roll(
+    latents: &Matrix,
+    height: usize,
+    width: usize,
+    (dy, dx): (usize, usize),
+) -> Matrix {
+    let mut out = latents.clone();
+    let cols = latents.cols;
+    for r in 0..height {
+        for c in 0..width {
+            let from = ((r + dy) % height * width + (c + dx) % width) * cols;
+            let to = (r * width + c) * cols;
+            out.data[to..to + cols].copy_from_slice(&latents.data[from..from + cols]);
+        }
+    }
+    out
+}
+
+impl<D: Denoiser> Tiled<'_, D> {
+    fn around(
+        &mut self,
+        latents: &Matrix,
+        sigma: f32,
+        unconditional: bool,
+    ) -> Result<Option<Matrix>, NetworkError> {
+        if !self.on {
+            return match unconditional {
+                false => self.denoiser.denoise(latents, sigma).map(Some),
+                true => self.denoiser.denoise_unconditional(latents, sigma),
+            };
+        }
+        let (h, w) = (self.height, self.width);
+        if latents.rows != h * w {
+            return Err(NetworkError::InvalidConfig(format!(
+                "tiling a {h}x{w} grid needs {} latent rows, not {}",
+                h * w,
+                latents.rows
+            )));
+        }
+        let (dy, dx) = self.offset(sigma);
+        let rolled = roll(latents, h, w, (dy, dx));
+        let prediction = match unconditional {
+            false => Some(self.denoiser.denoise(&rolled, sigma)?),
+            true => self.denoiser.denoise_unconditional(&rolled, sigma)?,
+        };
+        Ok(prediction.map(|p| roll(&p, h, w, ((h - dy) % h, (w - dx) % w))))
+    }
+}
+
+impl<D: Denoiser> Denoiser for Tiled<'_, D> {
+    fn denoise(&mut self, latents: &Matrix, sigma: f32) -> Result<Matrix, NetworkError> {
+        Ok(self
+            .around(latents, sigma, false)?
+            .expect("a conditional prediction"))
+    }
+
+    fn denoise_unconditional(
+        &mut self,
+        latents: &Matrix,
+        sigma: f32,
+    ) -> Result<Option<Matrix>, NetworkError> {
+        self.around(latents, sigma, true)
+    }
+}
+
 /// Multistep consistency sampling, the loop a latent consistency model (LCM)
 /// and its relatives (LCM-LoRA, TCD) run in two to eight steps.
 ///
@@ -801,6 +899,41 @@ fn unipc_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Doubles every value: blind to where a value sits in the grid.
+    struct Double;
+
+    impl Denoiser for Double {
+        fn denoise(&mut self, latents: &Matrix, _sigma: f32) -> Result<Matrix, NetworkError> {
+            Ok(Matrix::from_vec(
+                latents.rows,
+                latents.cols,
+                latents.data.iter().map(|v| v * 2.0).collect(),
+            ))
+        }
+    }
+
+    #[test]
+    fn tiling_rolls_the_grid_and_rolls_the_prediction_back() {
+        let (h, w, cols) = (3, 5, 2);
+        let latents = Matrix::from_vec(h * w, cols, (0..h * w * cols).map(|v| v as f32).collect());
+        let rolled = roll(&latents, h, w, (1, 2));
+        // Grid cell (0, 0) now holds what was at (1, 2).
+        assert_eq!(rolled.row(0), latents.row(w + 2));
+        assert_eq!(roll(&rolled, h, w, (h - 1, w - 2)).data, latents.data);
+
+        // A model blind to position predicts the same thing rolled or not.
+        let mut model = Double;
+        let mut tiled = Tiled {
+            denoiser: &mut model,
+            height: h,
+            width: w,
+            on: true,
+        };
+        let want = Double.denoise(&latents, 0.5).unwrap();
+        assert_eq!(tiled.denoise(&latents, 0.5).unwrap().data, want.data);
+        assert!(tiled.denoise(&Matrix::new(4, cols), 0.5).is_err());
+    }
 
     /// A model whose image is a fixed target: the velocity towards it is
     /// `(target - x) / sigma`, which is exactly what a rectified-flow model

@@ -14,6 +14,8 @@
 //! weight, which is a quarter of the memory. `QUANTIZE=fp8` stores the
 //! denoiser's block linears as FP8 E4M3 instead.
 //!
+//! `TILE=1` makes a seamless, tileable picture (see `PipelineConfig::tile`).
+//!
 //! `STEPS` and `GUIDANCE` override what the model asked for, which is what
 //! lets a run be lined up against another implementation's. `NEGATIVE` is the
 //! prompt a guided run pushes away from, empty by default.
@@ -102,6 +104,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(guidance) = std::env::var("GUIDANCE").ok().and_then(|v| v.parse().ok()) {
         pipeline.config.guidance = guidance;
     }
+
+    pipeline.config.tile = std::env::var("TILE").is_ok_and(|v| v == "1");
 
     let started = std::time::Instant::now();
     let conditioning = pipeline.condition(&prompt, width, height)?;
