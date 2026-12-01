@@ -350,12 +350,12 @@ impl ImageDenoiser {
         match self {
             Self::Transformer(denoiser) => denoiser.set_unconditional(conditioning),
             Self::Unet(denoiser) => denoiser.set_unconditional(conditioning),
-            // Z-Image-Turbo and FLUX 3 Klein are distilled to run without
-            // guidance.
+            // FLUX 3 Klein is distilled to run without guidance.
             // ponytail: Qwen-Image 2.1 ships with its true CFG at 1.0, off,
             // so there is no second pass; add the unconditional text cache
             // to `qwen_image21` if negative prompts are wanted.
-            Self::ZImage(_) | Self::Flux3(_) | Self::QwenImage21(_) => {}
+            Self::ZImage(denoiser) => denoiser.set_unconditional(conditioning),
+            Self::Flux3(_) | Self::QwenImage21(_) => {}
         }
     }
 }
@@ -1868,11 +1868,30 @@ impl ImagePipeline {
         let (columns, rows) = (conditioning.width, conditioning.height);
         // Guidance above one asks for the empty prompt as well.
         let unconditional = match self.config.guidance != 1.0 {
-            true => Some(self.condition("", width, height)?),
+            true => Some(self.unconditional("", &conditioning, width, height)?),
             false => None,
         };
         let latent = self.sample_latent_guided(conditioning, unconditional, seed, on_step)?;
         self.decode(&latent, columns, rows)
+    }
+
+    /// What classifier-free guidance pushes away from: `negative` read by
+    /// the encoder, or for Ming-Image zeros the shape of `conditioning`, as
+    /// its reference pipeline conditions on (it takes no negative prompt).
+    pub fn unconditional(
+        &mut self,
+        negative: &str,
+        conditioning: &Conditioning,
+        width: usize,
+        height: usize,
+    ) -> Result<Conditioning, NetworkError> {
+        if !matches!(self.encoder, PromptEncoder::Ming(_)) {
+            return self.condition(negative, width, height);
+        }
+        let mut zeros = conditioning.clone();
+        zeros.text.data.fill(0.0);
+        zeros.pooled.fill(0.0);
+        Ok(zeros)
     }
 
     /// [`ImagePipeline::set_references`] for Qwen-Image 2.1. Each picture goes
@@ -2004,6 +2023,29 @@ impl ImagePipeline {
     /// call [`ImagePipeline::condition`] after this, not before. Its sides are
     /// multiples of 32 (diffusers resizes it to about a megapixel).
     pub fn set_references(&mut self, images: &[FeatureMap]) -> Result<(), NetworkError> {
+        if let (PromptEncoder::Ming(encoder), ImageDenoiser::ZImage(dit)) =
+            (&mut self.encoder, &mut self.denoiser)
+        {
+            return match images {
+                [] => {
+                    encoder.picture = None;
+                    dit.set_reference(None);
+                    Ok(())
+                }
+                // Ming-Image's edit: the picture goes through the vision
+                // tower into the prompt and, the size of the picture to make,
+                // through the autoencoder as the denoiser's second frame.
+                [image] if image.channels == 3 => {
+                    let latent = encoder.reference_latent(image)?;
+                    dit.set_reference(Some(pixel_unshuffle(&latent, self.config.patch)?.to_tokens()));
+                    encoder.picture = Some(crate::ming_vision::prepare(image));
+                    Ok(())
+                }
+                _ => Err(NetworkError::InvalidConfig(
+                    "Ming-Image edits one RGB picture at a time".into(),
+                )),
+            };
+        }
         if matches!(self.denoiser, ImageDenoiser::QwenImage21(_)) {
             return self.set_qwen_references(images);
         }
@@ -2099,7 +2141,7 @@ impl ImagePipeline {
         let conditioning = self.condition(prompt, image.width, image.height)?;
         let (columns, rows) = (conditioning.width, conditioning.height);
         let unconditional = match self.config.guidance != 1.0 {
-            true => Some(self.condition("", image.width, image.height)?),
+            true => Some(self.unconditional("", &conditioning, image.width, image.height)?),
             false => None,
         };
         let latent = self.sample_latent_from(
@@ -2158,7 +2200,7 @@ impl ImagePipeline {
             (0..step_y).flat_map(move |dy| (0..step_x).map(move |dx| (y + dy, x + dx)))
         });
         let unconditional = match self.config.guidance != 1.0 {
-            true => Some(self.condition("", image.width, image.height)?),
+            true => Some(self.unconditional("", &conditioning, image.width, image.height)?),
             false => None,
         };
 

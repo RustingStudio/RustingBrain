@@ -623,7 +623,8 @@ impl WanDownsample {
 pub(crate) struct WanDownBlock {
     pub(crate) resnets: Vec<WanResnet>,
     pub(crate) downsample: Option<WanDownsample>,
-    pub(crate) shortcut: AvgDown,
+    /// Wan 2.2's averaging shortcut; Wan 2.1 has none.
+    pub(crate) shortcut: Option<AvgDown>,
 }
 
 /// The decoder of a Wan 2.2 autoencoder, `post_quant_conv` included.
@@ -810,26 +811,48 @@ impl WanVaeEncoder {
         path: impl AsRef<std::path::Path>,
         config: WanVaeConfig,
     ) -> Result<Self, NetworkError> {
-        // ponytail: only Wan 2.2's encoder; Wan 2.1's lacks the AvgDown
-        // shortcuts and names its downsamplers as a list. Add it for edits.
-        if !config.residual {
-            return Err(NetworkError::InvalidConfig(
-                "only the residual Wan autoencoder's encoder is supported".into(),
-            ));
-        }
         let mut file = ShardedSafeTensors::open(path)?;
         let base = config.base_dim;
         let mut dims = vec![base];
         dims.extend(config.dim_mult.iter().map(|mult| base * mult));
         let mut down_blocks = Vec::new();
+        // Wan 2.1 (`AutoencoderKLQwenImage`) lists its resnets and
+        // downsamplers in one flat `down_blocks`, with no shortcuts.
+        let mut flat = 0;
         for (index, pair) in dims.windows(2).enumerate() {
             let (in_dim, out_dim) = (pair[0], pair[1]);
+            let down = index + 1 < config.dim_mult.len();
+            let time = down && config.temperal_downsample[index];
+            if !config.residual {
+                let mut resnets = Vec::new();
+                for _ in 0..config.num_res_blocks {
+                    resnets.push(read_resnet(&mut file, &format!("encoder.down_blocks.{flat}"))?);
+                    flat += 1;
+                }
+                let downsample = match down {
+                    true => {
+                        let prefix = format!("encoder.down_blocks.{flat}");
+                        flat += 1;
+                        Some(WanDownsample {
+                            conv: read_conv(&mut file, &format!("{prefix}.resample.1"), 2, 0)?,
+                            time: time
+                                .then(|| read_conv3d(&mut file, &format!("{prefix}.time_conv"), 1, 0))
+                                .transpose()?,
+                        })
+                    }
+                    false => None,
+                };
+                down_blocks.push(WanDownBlock {
+                    resnets,
+                    downsample,
+                    shortcut: None,
+                });
+                continue;
+            }
             let prefix = format!("encoder.down_blocks.{index}");
             let resnets = (0..config.num_res_blocks)
                 .map(|block| read_resnet(&mut file, &format!("{prefix}.resnets.{block}")))
                 .collect::<Result<Vec<_>, _>>()?;
-            let down = index + 1 < config.dim_mult.len();
-            let time = down && config.temperal_downsample[index];
             let downsample = down
                 .then(|| -> Result<WanDownsample, NetworkError> {
                     Ok(WanDownsample {
@@ -865,7 +888,7 @@ impl WanVaeEncoder {
             down_blocks.push(WanDownBlock {
                 resnets,
                 downsample,
-                shortcut,
+                shortcut: Some(shortcut),
             });
         }
         Ok(Self {
@@ -932,14 +955,14 @@ impl WanVaeEncoder {
     ) -> Result<Vec<FeatureMap>, NetworkError> {
         let mut hidden = self.conv_in.forward(streams.next(), chunk)?;
         for block in &self.down_blocks {
-            let skip = block.shortcut.forward(&hidden);
+            let skip = block.shortcut.as_ref().map(|shortcut| shortcut.forward(&hidden));
             for resnet in &block.resnets {
                 hidden = resnet.forward(streams, hidden)?;
             }
             if let Some(downsample) = &block.downsample {
                 hidden = downsample.forward(streams, hidden)?;
             }
-            for (frame, skip) in hidden.iter_mut().zip(&skip) {
+            for (frame, skip) in hidden.iter_mut().zip(skip.iter().flatten()) {
                 for (value, skip) in frame.data.iter_mut().zip(&skip.data) {
                     *value += skip;
                 }

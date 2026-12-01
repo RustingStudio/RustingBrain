@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Ming-Image edits: `ImagePipeline::set_references` with one RGB picture the
+  size of the output. The picture goes through the Qwen2.5-VL vision tower
+  (`ming_vision`, 4.1e-6 relative L2 from the reference in F32) into the
+  prompt ahead of the instruction, and through the Wan 2.1 encoder into the
+  transformer as a second frame (one step 5.8e-2 from diffusers at 512^2 on
+  Q8 weights, 6.7e-2 without the frame). 1024^2 on an RTX 3060: the first
+  edit's prompt encode 58 s (vision tower included), denoising 51 s for the
+  two frames, about 100 s more on the host to read the picture through the
+  autoencoder; 21.7 GB peak host memory, 9.2 GB VRAM.
+- Ming-Image keeps the prompt encoder as `mllm/model.nf4.safetensors` (11 GB,
+  `RB_MING_NF4` names another path or `0` turns it off) after the first load.
+  Loads from it give the same picture byte for byte as the 32 GB BF16
+  shards, which can then be removed.
+- Ming-Image guidance above 1 runs against zero conditionings, as the
+  reference pipeline does (Brain's guidance = the reference's `cfg` + 1).
+- Z-Image's W8A8 path for the block linears, opt in with `RB_ZIMAGE_W8A8=1`:
+  Ming-Image 1024^2 denoising 20.5 s against 30 s, at 25.3 dB PSNR from the
+  Q8 picture.
+
 - Ming-Image-0.2-Design text-to-image (MIT). `ImagePipeline::load` picks it
   when the folder's `config.json` names `bailingmm_moe_v2_lite`.
   `bailing_moe` is its prompt encoder, a Bailing MoE v2 model of 20 layers

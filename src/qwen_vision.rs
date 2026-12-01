@@ -261,7 +261,7 @@ impl QwenVision {
 /// ponytail: a `[tokens, tokens]` score matrix per head, 67 MB at the 4096
 /// patches of a megapixel times however many heads run at once. Walk the
 /// queries in slabs if a much larger picture is ever read.
-fn attention(qkv: &Matrix, rotary: &Rotary) -> Matrix {
+pub(crate) fn attention(qkv: &Matrix, rotary: &Rotary) -> Matrix {
     let (tokens, dim) = (qkv.rows, qkv.cols / 3);
     let head_dim = dim / HEADS;
     let columns = |source: &Matrix, start: usize, width: usize| {

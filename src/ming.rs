@@ -13,7 +13,7 @@
 //! transformer's 3840 wide).
 
 use crate::bailing_moe::{BailingConfig, BailingMoe, ExpertWeights};
-use crate::conv::Dense;
+use crate::conv::{Dense, FeatureMap};
 use crate::matrix::Matrix;
 use crate::network::NetworkError;
 use crate::safetensors::ShardedSafeTensors;
@@ -78,9 +78,20 @@ impl MingHeads {
 /// The prompt as `apply_chat_template` in `processing_bailingmm2.py` writes
 /// one user turn, with the default (non-thinking) system prompt.
 pub fn chat_template(prompt: &str) -> String {
+    picture_template(prompt, 0)
+}
+
+/// [`chat_template`] with an edit's picture ahead of the prompt: `<image>`,
+/// `patches` patch tokens (one per 28-pixel square), `</image>` and a line
+/// break, as the processor expands the message's image entry.
+pub fn picture_template(prompt: &str, patches: usize) -> String {
+    let picture = match patches {
+        0 => String::new(),
+        n => format!("<image>{}</image>\n", "<imagePatch>".repeat(n)),
+    };
     format!(
         "<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|>\
-         <role>HUMAN</role>{prompt}<|role_end|><role>ASSISTANT</role>"
+         <role>HUMAN</role>{picture}{prompt}<|role_end|><role>ASSISTANT</role>"
     )
 }
 
@@ -88,21 +99,38 @@ pub fn chat_template(prompt: &str) -> String {
 /// (`<image>`, 256 patch tokens, `</image>`), each token's `[t, h, w]`
 /// position and whether it is a patch token.
 ///
-/// The positions are `get_t_scale_rope_index` for one 16 x 16 generated
-/// image (grid `[1, 2, 512]`, so one row of 256 after the 2 x 2 merge, at
-/// time scale 2): text counts up on all three axes, the patch row sits one
-/// past `<image>` with its width centred on it, and `</image>` follows.
-pub fn sequence(prompt_ids: &[u32], patch: u32) -> (Vec<u32>, Vec<[f32; 3]>, Vec<bool>) {
-    let t = prompt_ids.len();
+/// The positions are `get_t_scale_rope_index`: text counts up on all three
+/// axes; a run of patch tokens over a merged `h x w` grid takes the next
+/// step `t` and sits at `[t, t + row - (h - 1) / 2, t + column - (w - 1) / 2]`.
+/// The runs are `picture`'s merged grid when the prompt holds an edit's
+/// picture, then the generated image's one row of 256 (grid `[1, 2, 512]`
+/// after the 2 x 2 merge).
+pub fn sequence(
+    prompt_ids: &[u32],
+    patch: u32,
+    picture: Option<(usize, usize)>,
+) -> (Vec<u32>, Vec<[f32; 3]>, Vec<bool>) {
     let mut ids = prompt_ids.to_vec();
     ids.push(patch + 1);
     ids.extend(std::iter::repeat_n(patch, QUERY_ROWS));
     ids.push(patch + 2);
-    let mut positions: Vec<[f32; 3]> = (0..=t).map(|i| [i as f32; 3]).collect();
-    let row = (t + 1) as f32;
-    let centre = ((QUERY_ROWS - 1) / 2) as f32;
-    positions.extend((0..QUERY_ROWS).map(|j| [row, row, row + j as f32 - centre]));
-    positions.push([row + 1.0; 3]);
+    let mut grids = picture.into_iter().chain([(1, QUERY_ROWS)]);
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(ids.len());
+    let mut next = 0usize;
+    while positions.len() < ids.len() {
+        if ids[positions.len()] != patch {
+            positions.push([next as f32; 3]);
+        } else {
+            let (h, w) = grids.next().expect("one grid a patch run");
+            for row in 0..h {
+                for column in 0..w {
+                    let at = |i: usize, n: usize| (next + i) as f32 - ((n - 1) / 2) as f32;
+                    positions.push([next as f32, at(row, h), at(column, w)]);
+                }
+            }
+        }
+        next += 1;
+    }
     let image = ids.iter().map(|id| *id == patch).collect();
     (ids, positions, image)
 }
@@ -120,6 +148,8 @@ pub struct LazyMingEncoder {
     model: std::path::PathBuf,
     precision: Precision,
     encoder: std::sync::OnceLock<MingEncoder>,
+    /// An edit's picture as the vision tower reads it, while one is set.
+    pub picture: Option<FeatureMap>,
 }
 
 impl LazyMingEncoder {
@@ -128,7 +158,25 @@ impl LazyMingEncoder {
             model: model.to_owned(),
             precision,
             encoder: std::sync::OnceLock::new(),
+            picture: None,
         }
+    }
+
+    /// An edit's picture (RGB in `[-1, 1]`, the size of the picture to make)
+    /// as the denoiser's reference latent, through the Wan 2.1 encoder. The
+    /// picture is opaque: alpha 1, as the pipeline's RGBA conversion has it.
+    // ponytail: reads the encoder from disk on every edit (a second or so);
+    // keep it if edits come in bulk.
+    pub fn reference_latent(&self, image: &FeatureMap) -> Result<FeatureMap, NetworkError> {
+        let config = crate::wan_vae::WanVaeConfig::from_file(self.model.join("vae/config.json"))?;
+        let vae = crate::wan_vae::WanVaeEncoder::load(
+            self.model.join("vae/diffusion_pytorch_model.safetensors"),
+            config,
+        )?;
+        let mut frame = FeatureMap::new(4, image.height, image.width);
+        frame.data[..image.data.len()].copy_from_slice(&image.data);
+        frame.data[image.data.len()..].fill(1.0);
+        Ok(vae.encode(&[frame])?.remove(0))
     }
 
     /// [`MingEncoder::encode`], reading the model first if this is the first
@@ -142,8 +190,91 @@ impl LazyMingEncoder {
             )?;
             let _ = self.encoder.set(encoder);
         }
-        self.encoder.get().expect("set above").encode(prompt)
+        self.encoder.get().expect("set above").encode_with(prompt, self.picture.as_ref())
     }
+}
+
+/// The language model with its routed experts already rounded to NF4, the
+/// rest as the checkpoint has it, minus `lm_head`: written on the first load
+/// and read instead of `mllm/`'s shards after. `RB_MING_NF4` names another
+/// path for it, or is `0` to neither write nor read one.
+pub const NF4_FILE: &str = "mllm/model.nf4.safetensors";
+
+/// Where the NF4 copy is kept, `None` when `RB_MING_NF4=0`.
+pub fn nf4_path(model: &Path) -> Option<std::path::PathBuf> {
+    match std::env::var_os("RB_MING_NF4") {
+        Some(value) if value == "0" => None,
+        Some(value) => Some(value.into()),
+        None => Some(model.join(NF4_FILE)),
+    }
+}
+
+/// `mllm/`'s weights: the NF4 copy when it is there and `nf4` asks for
+/// experts in NF4, the published shards otherwise.
+pub fn mllm_weights(model: &Path, nf4: bool) -> Result<ShardedSafeTensors, NetworkError> {
+    match nf4_path(model).filter(|cache| nf4 && cache.exists()) {
+        Some(cache) => ShardedSafeTensors::open(cache),
+        None => ShardedSafeTensors::open(model.join("mllm/model.safetensors.index.json")),
+    }
+}
+
+/// Writes the NF4 copy ([`NF4_FILE`]): `llm`'s 4-bit experts as `<name>.nf4` (packed
+/// indices, `U8`) and `<name>.nf4_scales`, every other tensor of `source`
+/// but `lm_head` copied at its own width. Through a `.part` file, so a load
+/// that dies half way leaves nothing to be read.
+fn write_nf4(
+    source: &mut ShardedSafeTensors,
+    llm: &BailingMoe,
+    path: &Path,
+) -> Result<(), NetworkError> {
+    use crate::safetensors::Dtype;
+    use std::borrow::Cow;
+    let names: Vec<String> = source
+        .names()
+        .filter(|name| !name.contains("lm_head"))
+        .map(str::to_owned)
+        .collect();
+    // (written name, shape, dtype, source name, 0 whole / 1 packed / 2 scales)
+    let mut layout = Vec::new();
+    for name in names {
+        if let Some(weight) = llm.expert_weight(&name) {
+            let (packed, scales, _) = weight.four_bit().expect("expert_weight is 4-bit");
+            let rows = weight.shape().0;
+            let pair = [(".nf4", packed.len(), Dtype::U8, 1), (".nf4_scales", scales.len(), Dtype::F32, 2)];
+            for (suffix, len, dtype, part) in pair {
+                layout.push((format!("{name}{suffix}"), vec![rows, len / rows], dtype, name.clone(), part));
+            }
+            continue;
+        }
+        let info = source
+            .info(&name)
+            .ok_or_else(|| NetworkError::InvalidDataset(format!("no header for {name}")))?;
+        let dtype = match info.dtype {
+            Dtype::Bf16 => Dtype::Bf16,
+            _ => Dtype::F32,
+        };
+        layout.push((name.clone(), info.shape, dtype, name, 0));
+    }
+    let tensors: Vec<(String, Vec<usize>, Dtype)> = layout
+        .iter()
+        .map(|(name, shape, dtype, ..)| (name.clone(), shape.clone(), *dtype))
+        .collect();
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    crate::safetensors::write_streamed(&part, &tensors, &Default::default(), |index| {
+        let (_, _, _, name, kind) = &layout[index];
+        let Some(weight) = llm.expert_weight(name).filter(|_| *kind > 0) else {
+            return Ok(Cow::Owned(source.tensor(name)?.0));
+        };
+        let (packed, scales, _) = weight.four_bit().expect("expert_weight is 4-bit");
+        Ok(match kind {
+            1 => Cow::Owned(packed.iter().map(|b| *b as f32).collect()),
+            _ => Cow::Borrowed(scales),
+        })
+    })?;
+    std::fs::rename(&part, path)?;
+    Ok(())
 }
 
 /// Ming-Image's prompt encoder: tokenizer, the Bailing MoE language model and
@@ -153,6 +284,10 @@ pub struct MingEncoder {
     llm: BailingMoe,
     heads: MingHeads,
     patch: u32,
+    model: std::path::PathBuf,
+    precision: Precision,
+    /// The vision tower, read on the first edit.
+    vision: std::sync::OnceLock<crate::ming_vision::MingVision>,
 }
 
 impl MingEncoder {
@@ -175,14 +310,24 @@ impl MingEncoder {
             .ok_or_else(|| NetworkError::InvalidConfig("no image_patch_token".into()))?
             as u32;
         let config = BailingConfig::from_json(llm_config)?;
-        let mut file = ShardedSafeTensors::open(model.join("mllm/model.safetensors.index.json"))?;
+        let nf4 = experts == ExpertWeights::Four(crate::quantized::Codebook::Nf4);
+        let mut file = mllm_weights(model, nf4)?;
         let llm = BailingMoe::read(&mut file, config, precision, experts)?;
+        if let Some(cache) = nf4_path(model).filter(|cache| nf4 && !cache.exists()) {
+            // A directory that cannot be written keeps loading from the shards.
+            if let Err(error) = write_nf4(&mut file, &llm, &cache) {
+                eprintln!("ming: not keeping {}: {error}", cache.display());
+            }
+        }
         drop(file);
         Ok(Self {
             tokenizer: Bpe::from_file(model.join("mllm/tokenizer.json"))?,
             llm,
             heads: MingHeads::load(model, precision)?,
             patch,
+            model: model.to_owned(),
+            precision,
+            vision: std::sync::OnceLock::new(),
         })
     }
 
@@ -194,8 +339,32 @@ impl MingEncoder {
     /// `(connector rows [256, 2560], pre-projected rows [tokens, 3840])`, the
     /// two captions of [`crate::zimage::ZImage`] with `zero_masked` set.
     pub fn encode(&self, prompt: &str) -> Result<(Matrix, Matrix), NetworkError> {
-        let prompt_ids = self.prompt_ids(prompt)?;
-        let states = self.states(&prompt_ids)?;
+        self.encode_with(prompt, None)
+    }
+
+    /// [`MingEncoder::encode`] for an edit: `picture` (RGB in `[0, 1]`, sides
+    /// multiples of 28, see [`crate::ming_vision::prepare`]) goes through the
+    /// vision tower into the prompt ahead of the instruction.
+    pub fn encode_with(
+        &self,
+        prompt: &str,
+        picture: Option<&FeatureMap>,
+    ) -> Result<(Matrix, Matrix), NetworkError> {
+        let seen = match picture {
+            None => None,
+            Some(picture) => {
+                if self.vision.get().is_none() {
+                    let mut file = mllm_weights(&self.model, true)?;
+                    let _ = self.vision.set(crate::ming_vision::MingVision::read(&mut file, self.precision)?);
+                }
+                let rows = self.vision.get().expect("set above").forward(picture)?;
+                let side = 2 * crate::ming_vision::PATCH;
+                Some(((picture.height / side, picture.width / side), rows))
+            }
+        };
+        let patches = seen.as_ref().map_or(0, |(_, rows)| rows.rows);
+        let prompt_ids = self.tokenizer.encode(&picture_template(prompt, patches))?;
+        let states = self.states_with(&prompt_ids, seen.as_ref())?;
         let t = prompt_ids.len();
         let hidden = self.llm.config().hidden;
         let last = &states[self.llm.config().layers];
@@ -215,9 +384,28 @@ impl MingEncoder {
 
     /// The language model's `hidden_states` over the prompt and image block.
     pub fn states(&self, prompt_ids: &[u32]) -> Result<Vec<Matrix>, NetworkError> {
-        let (ids, positions, image) = sequence(prompt_ids, self.patch);
+        self.states_with(prompt_ids, None)
+    }
+
+    /// [`MingEncoder::states`] with an edit's picture: its merged grid and
+    /// the tower's rows, which replace the prompt's patch tokens' embeddings.
+    fn states_with(
+        &self,
+        prompt_ids: &[u32],
+        picture: Option<&((usize, usize), Matrix)>,
+    ) -> Result<Vec<Matrix>, NetworkError> {
+        let (ids, positions, image) = sequence(prompt_ids, self.patch, picture.map(|(grid, _)| *grid));
         let mut embeds = self.llm.embed(&ids)?;
         let hidden = embeds.cols;
+        if let Some((_, rows)) = picture {
+            let first = prompt_ids.iter().position(|id| *id == self.patch).ok_or_else(|| {
+                NetworkError::InvalidConfig("the prompt lost its picture's tokens".into())
+            })?;
+            if rows.cols != hidden || prompt_ids[first..].iter().take_while(|id| **id == self.patch).count() != rows.rows {
+                return Err(NetworkError::InvalidConfig("the picture's rows do not fit its tokens".into()));
+            }
+            embeds.data[first * hidden..(first + rows.rows) * hidden].copy_from_slice(&rows.data);
+        }
         let start = (prompt_ids.len() + 1) * hidden;
         embeds.data[start..start + QUERY_ROWS * hidden]
             .copy_from_slice(&self.heads.query_tokens.data);
@@ -295,6 +483,62 @@ mod tests {
         assert!(error < 1e-2, "{error}");
     }
 
+    /// The vision tower and `linear_proj` an edit reads its picture with,
+    /// against the reference's own code in F32 (`tools/ming_refs.py ... vit`).
+    #[test]
+    #[ignore = "needs Ming-Image-0.2-Design and tools/ming_refs.py output"]
+    fn ming_vision_matches_reference() {
+        let (reference, model) = dirs();
+        let mut file = SafeTensors::open(reference.join("vit.safetensors")).unwrap();
+        let image = file.tensor("image").unwrap();
+        let embeds = file.tensor("embeds").unwrap();
+        let mut weights = super::mllm_weights(&model, true).unwrap();
+        let vision = crate::ming_vision::MingVision::read(&mut weights, Precision::F32).unwrap();
+        let picture = FeatureMap {
+            channels: image.1[0],
+            height: image.1[1],
+            width: image.1[2],
+            data: image.0,
+        };
+        let got = vision.forward(&picture).unwrap();
+        assert_eq!([got.rows, got.cols], [embeds.1[0], embeds.1[1]]);
+        let error = relative(&got.data, &embeds.0);
+        eprintln!("ming vision tower: relative L2 {error:.3e}");
+        assert!(error < 1e-3, "{error}");
+    }
+
+    /// The Wan 2.1 encoder an edit reads its reference with, against
+    /// diffusers (`tools/ming_refs.py ... vae_encode`), on the host.
+    #[test]
+    #[ignore = "needs Ming-Image-0.2-Design and the output of tools/ming_refs.py"]
+    fn ming_vae_encoder_matches_diffusers() {
+        let (reference, model) = dirs();
+        let mut file = SafeTensors::open(reference.join("vae_encode.safetensors")).unwrap();
+        let image = file.tensor("image").unwrap();
+        let latent = file.tensor("latent").unwrap();
+        let config =
+            crate::wan_vae::WanVaeConfig::from_file(model.join("vae/config.json")).unwrap();
+        let encoder = crate::wan_vae::WanVaeEncoder::load(
+            model.join("vae/diffusion_pytorch_model.safetensors"),
+            config,
+        )
+        .unwrap();
+        let frame = FeatureMap {
+            channels: image.1[0],
+            height: image.1[1],
+            width: image.1[2],
+            data: image.0,
+        };
+        let got = encoder.encode(&[frame]).unwrap().swap_remove(0);
+        assert_eq!(
+            [got.channels, got.height, got.width],
+            [latent.1[0], latent.1[1], latent.1[2]]
+        );
+        let error = relative(&got.data, &latent.0);
+        eprintln!("ming vae encoder: relative L2 {error:.3e}");
+        assert!(error < 1e-3, "{error}");
+    }
+
     /// `proj_in`, the non-causal connector and `proj_out` against
     /// transformers (`tools/ming_refs.py ... connector`), on the host.
     #[test]
@@ -318,7 +562,8 @@ mod tests {
     /// One transformer step against the reference `diffusion/transformer.py`
     /// in F32 (`tools/ming_refs.py ... dit`): random connector rows through
     /// `cap_embedder` plus pre-projected rows, zero-masked padding. Q8 on
-    /// device 0.
+    /// device 0. With `REF=1` the reference also carries an edit picture's latent
+    /// as the second frame: 5.8e-2 at 512^2 (`Q8=1`), 6.7e-2 without.
     #[test]
     #[ignore = "needs Ming-Image-0.2-Design, the output of tools/ming_refs.py and a CUDA device"]
     fn ming_transformer_matches_reference() {
@@ -366,6 +611,8 @@ mod tests {
             width: grid / patch,
             guidance: 0.0,
         });
+        // `REF=1` output: an edit's reference latent as the second frame.
+        dit.set_reference(file.tensor("ref").ok().map(|(r, _)| pack(r)));
         let got = dit.denoise(&pack(noise), sigma).unwrap();
         // The reference's raw output is the negated velocity.
         let want = pack(want.iter().map(|v| -v).collect());
@@ -422,7 +669,7 @@ mod tests {
             .iter()
             .map(|id| id.as_u64().unwrap() as u32)
             .collect();
-        let (ids, positions, image) = super::sequence(&prompt_ids, 157157);
+        let (ids, positions, image) = super::sequence(&prompt_ids, 157157, None);
         assert_eq!(ids, want);
 
         let config = BailingConfig::from_file(model.join("mllm/config.json")).unwrap();
@@ -495,5 +742,27 @@ mod tests {
             eprintln!("ming mllm hidden_states[{layer}]: relative L2 {error:.3e}");
             assert!(error < if layer == 20 { 0.3 } else { 0.05 }, "{layer}: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    #[test]
+    fn a_picture_takes_one_step_and_centres_its_grid() {
+        let p = 9;
+        let (ids, positions, image) = super::sequence(&[1, p, p, p, p, 2], p, Some((2, 2)));
+        assert_eq!(ids.len(), 6 + 2 + super::QUERY_ROWS);
+        assert_eq!(&positions[..7], &[
+            [0.0; 3],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 2.0],
+            [1.0, 2.0, 1.0],
+            [1.0, 2.0, 2.0],
+            [2.0; 3],
+            [3.0; 3],
+        ]);
+        assert_eq!(positions[7], [4.0, 4.0, 4.0 - 127.0]);
+        assert_eq!(*positions.last().unwrap(), [5.0; 3]);
+        assert_eq!(image.iter().filter(|m| **m).count(), 4 + super::QUERY_ROWS);
     }
 }

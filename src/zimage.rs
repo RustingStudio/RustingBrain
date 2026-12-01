@@ -130,6 +130,11 @@ pub struct ZImage {
     /// they are on the device.
     blocks: Vec<Block>,
     conditioning: Option<Conditioning>,
+    /// What classifier-free guidance pushes away from, `None` without it.
+    unconditional: Option<Conditioning>,
+    /// An edit's reference picture, packed as the latents are: it rides as a
+    /// second frame of image tokens and is dropped from what comes out.
+    reference: Option<Matrix>,
     #[cfg(feature = "cuda")]
     device: Option<device::DeviceZImage>,
 }
@@ -248,6 +253,8 @@ impl ZImage {
             blocks,
             config,
             conditioning: None,
+            unconditional: None,
+            reference: None,
             #[cfg(feature = "cuda")]
             device: None,
         })
@@ -259,9 +266,46 @@ impl ZImage {
 
     pub fn set_conditioning(&mut self, conditioning: Conditioning) {
         self.conditioning = Some(conditioning);
+        self.unconditional = None;
         #[cfg(feature = "cuda")]
         if let Some(device) = &mut self.device {
             device.prepared = None;
+            device.unprepared = None;
+        }
+    }
+
+    /// The conditioning classifier-free guidance pushes away from. Set it
+    /// after [`ZImage::set_conditioning`], which clears it.
+    pub fn set_unconditional(&mut self, conditioning: Conditioning) {
+        self.unconditional = Some(conditioning);
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &mut self.device {
+            device.unprepared = None;
+        }
+    }
+
+    /// The picture an edit reworks (Ming-Image), packed and scaled as the
+    /// latents are, the same size; `None` for none.
+    pub fn set_reference(&mut self, reference: Option<Matrix>) {
+        self.reference = reference;
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &mut self.device {
+            device.prepared = None;
+            device.unprepared = None;
+        }
+    }
+
+    /// Image frames a step runs: the latents, then the reference if any.
+    fn frames(&self) -> usize {
+        1 + usize::from(self.reference.is_some())
+    }
+
+    /// Swaps the two conditionings and what the device prepared for each.
+    fn swap_conditioning(&mut self) {
+        std::mem::swap(&mut self.conditioning, &mut self.unconditional);
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &mut self.device {
+            std::mem::swap(&mut device.prepared, &mut device.unprepared);
         }
     }
 
@@ -419,13 +463,12 @@ impl ZImage {
     }
 
     /// The RoPE `cos` and `sin` tables, `[image_rows + caption_rows, head_dim
-    /// / 2]`, in the unified order: image tokens at `(counted + 1, y, x)`,
-    /// image padding at `(0, 0, 0)`, caption token `i` at `(i + 1, 0, 0)`.
-    /// `counted` is the padded caption length.
+    /// / 2]`, in the unified order: frame `f`'s image tokens at `(counted + 1
+    /// + f, y, x)`, image padding at `(0, 0, 0)`, caption token `i` at `(i +
+    /// 1, 0, 0)`. `counted` is the padded caption length.
     fn rope(
         &self,
-        height: usize,
-        width: usize,
+        (height, width, frames): (usize, usize, usize),
         image_rows: usize,
         (caption_rows, counted): (usize, usize),
     ) -> (Vec<f32>, Vec<f32>) {
@@ -442,7 +485,10 @@ impl ZImage {
         let (mut cos, mut sin) = (vec![0.0; rows * half], vec![0.0; rows * half]);
         for row in 0..rows {
             let position = match row {
-                r if r < height * width => [counted + 1, r / width, r % width],
+                r if r < frames * height * width => {
+                    let (frame, cell) = (r / (height * width), r % (height * width));
+                    [counted + 1 + frame, cell / width, cell % width]
+                }
                 r if r < image_rows => [0, 0, 0],
                 r => [r - image_rows + 1, 0, 0],
             };
@@ -479,6 +525,20 @@ impl Denoiser for ZImage {
         Err(NetworkError::InvalidConfig(
             "Z-Image runs on CUDA only: move the pipeline to a device first".into(),
         ))
+    }
+
+    fn denoise_unconditional(
+        &mut self,
+        latents: &Matrix,
+        sigma: f32,
+    ) -> Result<Option<Matrix>, NetworkError> {
+        if self.unconditional.is_none() {
+            return Ok(None);
+        }
+        self.swap_conditioning();
+        let result = self.denoise(latents, sigma);
+        self.swap_conditioning();
+        result.map(Some)
     }
 }
 
@@ -545,9 +605,9 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
 "#;
 
     pub(crate) struct Linear {
-        weight: Act,
+        pub(crate) weight: Act,
         pub(crate) units: usize,
-        inner: usize,
+        pub(crate) inner: usize,
     }
 
     impl Linear {
@@ -616,6 +676,11 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
         /// The scale and gate of an unmodulated block.
         ones: CudaSlice<f32>,
         pub(super) prepared: Option<Prepared>,
+        /// The same for the unconditional pass.
+        pub(super) unprepared: Option<Prepared>,
+        /// The int8 tensor-core path for the block linears, `None` when it
+        /// is off (unless `RB_ZIMAGE_W8A8=1`) or the card is older than sm_80.
+        w8a8: Option<crate::cuda_w8a8::W8a8>,
         dim: usize,
         heads: usize,
         refiners: usize,
@@ -685,7 +750,18 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
                     })
                 })
                 .collect::<Result<Vec<_>, NetworkError>>()?;
+            // Opt in (`RB_ZIMAGE_W8A8=1`): faster, but further from the
+            // reference. Ming-Image at 1024^2, 11 steps, RTX 3060: 20.5 s of
+            // denoising against 30 s on the Q8 path; one DiT step at 512^2
+            // 1.3e-1 from diffusers on the same Q8 weights (relative L2)
+            // against 6.7e-2, and the finished picture at 25.3 dB PSNR from
+            // the Q8 one.
+            let w8a8 = match std::env::var("RB_ZIMAGE_W8A8").as_deref() == Ok("1") {
+                true => crate::cuda_w8a8::W8a8::load(&gpu)?,
+                false => None,
+            };
             Ok(Self {
+                w8a8,
                 context: context.clone(),
                 rms_scale: get("rms_scale")?,
                 rms_gate_add: get("rms_gate_add")?,
@@ -693,6 +769,7 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
                 blocks,
                 ones: gpu.upload(&vec![1.0; config.dim])?,
                 prepared: None,
+                unprepared: None,
                 dim: config.dim,
                 heads: config.heads,
                 refiners: config.refiners,
@@ -718,7 +795,7 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
                     actual: latents.rows,
                 });
             }
-            let image_rows = model.image_rows(latents.rows);
+            let image_rows = model.image_rows(latents.rows * model.frames());
             if self
                 .prepared
                 .as_ref()
@@ -733,7 +810,21 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
             let dim = self.dim;
             let time = model.time(sigma)?;
             let modulation = gpu.upload(&model.modulation(&time)?)?;
-            let mut image = gpu.upload(&model.embed_image(latents, image_rows)?.data)?;
+            let image = match &model.reference {
+                Some(reference) if reference.rows == latents.rows && reference.cols == latents.cols => {
+                    let mut both = latents.clone();
+                    both.data.extend_from_slice(&reference.data);
+                    both.rows += reference.rows;
+                    model.embed_image(&both, image_rows)?
+                }
+                Some(_) => {
+                    return Err(NetworkError::InvalidConfig(
+                        "an edit's reference must be the size of the picture it makes".into(),
+                    ));
+                }
+                None => model.embed_image(latents, image_rows)?,
+            };
+            let mut image = gpu.upload(&image.data)?;
             let prepared = self.prepared.as_ref().expect("prepared above");
             let tables = (&prepared.cos, &prepared.sin);
             let at = |index: usize| Some(modulation.slice(index * 4 * dim..(index + 1) * 4 * dim));
@@ -772,7 +863,8 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
             };
             let rows = model.caption_rows(conditioning);
             let caption_rows = rows.0;
-            let (cos, sin) = model.rope(conditioning.height, conditioning.width, image_rows, rows);
+            let grid = (conditioning.height, conditioning.width, model.frames());
+            let (cos, sin) = model.rope(grid, image_rows, rows);
             let (cos, sin) = (gpu.upload(&cos)?, gpu.upload(&sin)?);
             let mut caption = gpu.upload(
                 &model
@@ -902,6 +994,15 @@ extern "C" __global__ void head_norm_rope(float*x,const float*scale,const float*
             rows: usize,
             out: &mut CudaSlice<f32>,
         ) -> Result<(), NetworkError> {
+            if let (Some(w8a8), Some((bytes, scales, group))) = (&self.w8a8, linear.weight.int8())
+            {
+                let parts = (&bytes.slice(..), &scales.slice(..), group);
+                let (x, mut y) = (x.all(), out.slice_mut(..));
+                let (units, inner) = (linear.units, linear.inner);
+                if w8a8.project(gpu, parts, units, inner, &x, &mut y, rows, 0.0)? {
+                    return Ok(());
+                }
+            }
             linear.project(gpu, x, rows, out)
         }
 

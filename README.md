@@ -34,7 +34,12 @@ Single GPU, one architecture family. Other shapes are in
 - **Images and video**: FLUX, FLUX.2, Stable Diffusion 1.x to 3, Z-Image,
   Ming-Image-0.2-Design and Wan 2.2, loaded from the published safetensors
   directory. Ming-Image at 1024², 11 steps: 31 s of denoising and 7.5 GB on
-  an RTX 3060 (measured, conditions in [CHANGELOG.md](CHANGELOG.md)).
+  an RTX 3060 (measured, conditions in [CHANGELOG.md](CHANGELOG.md)); 20.5 s
+  with `RB_ZIMAGE_W8A8=1` (int8 activations, further from the reference).
+  Ming-Image also edits (one picture plus an instruction) and keeps its MoE
+  prompt encoder as one 11 GB NF4 file after the first load, which reads the
+  encoder in 38-48 s instead of 52 s from the BF16 shards (87 s on the run
+  that writes the file; same RTX 3060 host, measured through RustingFrame).
 - **Dense networks**: regression and classification with CSV, `.npy`, IDX and
   image-folder loaders.
 - **Backends**: CPU, CUDA, and Metal for dense networks.
