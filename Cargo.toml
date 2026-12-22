@@ -1,0 +1,60 @@
+[package]
+name = "rusting_brain"
+version = "6.1.0"
+edition = "2024"
+description = "RustingBrain 6.1 language model training snapshot"
+readme = "README.md"
+license-file = "LICENSE.md"
+rust-version = "1.88"
+documentation = "https://github.com/RustingStudio/RustingBrain/tree/kaze-6.1"
+homepage = "https://github.com/RustingStudio/RustingBrain"
+repository = "https://github.com/RustingStudio/RustingBrain.git"
+keywords = ["llm", "transformer", "machine-learning", "cuda", "mixture-of-experts"]
+categories = ["science", "algorithms"]
+
+[dependencies]
+matrixmultiply = { version = "0.3.11", features = ["threading", "avx512"] }
+rayon = "1.11.0"
+rand = { version = "0.8", features =["std", "std_rng"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+memmap2 = "0.9"
+cudarc = { version = "0.19.3", optional = true, default-features = false, features = ["std", "cublas", "nvrtc", "runtime", "dynamic-loading", "cuda-13010", "f16"] }
+tract-onnx = { version = "0.21", optional = true }
+# Decoders only: the default feature set pulls in every format plus their
+# encoders, and a dataset loader reads PNG and JPEG.
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
+half = { version = "2", optional = true }
+# Loads an XLA device plugin (PJRT) at run time: CPU, CUDA or TPU.
+libloading = { version = "0.9", optional = true }
+
+# Metal only exists on Apple platforms, so the dependency is target-scoped:
+# `--features metal` stays a valid (if inert) request on Linux and Windows,
+# where `metal_training` is simply not compiled and the backend reports
+# `MetalFeatureDisabled` instead of failing to build.
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.33", optional = true }
+
+[features]
+default = []
+cuda = ["dep:cudarc", "dep:half"]
+# Compatibility aliases. Cargo features are additive, so selecting a concrete
+# ABI in each alias makes `--all-features` invalid. The crate now has one
+# supported backend ABI and keeps the historic names as source-compatible aliases.
+cuda-11-8 = ["cuda"]
+cuda-12-0 = ["cuda"]
+cuda-12-4 = ["cuda"]
+cuda-12-6 = ["cuda"]
+cuda-12-8 = ["cuda"]
+cuda-13-0 = ["cuda"]
+cuda-13-1 = ["cuda"]
+metal = ["dep:metal"]
+onnx = ["dep:tract-onnx"]
+xla = ["dep:libloading"]
+images = ["dep:image"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
