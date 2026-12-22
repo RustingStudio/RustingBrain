@@ -880,7 +880,7 @@ impl GatedDeltaNet {
                 gate_hidden,
                 gated,
                 starts,
-                history: Some(history).filter(|_| self.config.conv_size > 0),
+                history: (self.config.conv_size > 0).then_some(history),
             },
         ))
     }

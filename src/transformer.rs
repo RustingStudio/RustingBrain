@@ -2341,8 +2341,12 @@ impl TransformerLm {
         let Some(looping) = self.config.looping else {
             return;
         };
-        for index in looping.start..looping.start + looping.len {
-            let FeedForward::Moe(moe) = &self.blocks[index].feed_forward else {
+        for (offset, block) in self.blocks[looping.start..looping.start + looping.len]
+            .iter()
+            .enumerate()
+        {
+            let index = looping.start + offset;
+            let FeedForward::Moe(moe) = &block.feed_forward else {
                 continue;
             };
             let mut caches: Vec<_> = schedule
@@ -8977,22 +8981,16 @@ mod tests {
 
         let layout = crate::batch::Layout::single(ids.len());
         let mut hidden = model.embedding.forward(&ids).unwrap();
-        for index in 0..2 {
-            hidden = model.blocks[index]
-                .forward_train(&hidden, layout, 0)
-                .unwrap()
-                .0;
+        for block in &model.blocks[0..2] {
+            hidden = block.forward_train(&hidden, layout, 0).unwrap().0;
         }
         for (pass, active) in active.iter().enumerate() {
             let mut looped = hidden.clone();
-            for index in 2..4 {
+            for block in &model.blocks[2..4] {
                 for row in (0..ids.len()).filter(|&row| !active[row]) {
                     looped.row_mut(row).copy_from_slice(hidden.row(row));
                 }
-                looped = model.blocks[index]
-                    .forward_train(&looped, layout, pass)
-                    .unwrap()
-                    .0;
+                looped = block.forward_train(&looped, layout, pass).unwrap().0;
             }
             let scores = model.depth_routers[pass].forward(&hidden);
             for row in (0..ids.len()).filter(|&row| active[row]) {
@@ -9002,11 +9000,8 @@ mod tests {
                 }
             }
         }
-        for index in 4..6 {
-            hidden = model.blocks[index]
-                .forward_train(&hidden, layout, 0)
-                .unwrap()
-                .0;
+        for block in &model.blocks[4..6] {
+            hidden = block.forward_train(&hidden, layout, 0).unwrap().0;
         }
         let expected = model.head_forward(&model.final_norm.forward(&hidden));
         for (a, b) in logits.data.iter().zip(&expected.data) {
@@ -9190,33 +9185,24 @@ mod tests {
         // H <- H + g_r * L_r(H) from the plain blocks, pass by pass.
         let layout = crate::batch::Layout::single(ids.len());
         let mut hidden = model.embedding.forward(&ids).unwrap();
-        for index in 0..2 {
-            hidden = model.blocks[index]
-                .forward_train(&hidden, layout, 0)
-                .unwrap()
-                .0;
+        for block in &model.blocks[0..2] {
+            hidden = block.forward_train(&hidden, layout, 0).unwrap().0;
         }
         for pass in 0..3 {
             let mut looped = hidden.clone();
-            for index in 2..4 {
-                looped = model.blocks[index]
-                    .forward_train(&looped, layout, pass)
-                    .unwrap()
-                    .0;
+            for block in &model.blocks[2..4] {
+                looped = block.forward_train(&looped, layout, pass).unwrap().0;
             }
             let scores = model.depth_routers[pass].forward(&hidden);
-            for row in 0..hidden.rows {
-                let gate = 0.1 / (1.0 + (-scores.data[row]).exp());
+            for (row, score) in scores.data.iter().enumerate() {
+                let gate = 0.1 / (1.0 + (-score).exp());
                 for (h, o) in hidden.row_mut(row).iter_mut().zip(looped.row(row)) {
                     *h += gate * o;
                 }
             }
         }
-        for index in 4..6 {
-            hidden = model.blocks[index]
-                .forward_train(&hidden, layout, 0)
-                .unwrap()
-                .0;
+        for block in &model.blocks[4..6] {
+            hidden = block.forward_train(&hidden, layout, 0).unwrap().0;
         }
         let expected = model.head_forward(&model.final_norm.forward(&hidden));
         for (a, b) in logits.data.iter().zip(&expected.data) {

@@ -523,8 +523,11 @@ impl NgramMemory {
         // `open` checked the file holds every table and accumulator.
         let floats = |range: std::ops::Range<usize>| -> Vec<f32> {
             map[start + 4 * range.start..start + 4 * range.end]
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect()
         };
         let values = opened.table_values();

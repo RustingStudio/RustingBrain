@@ -678,8 +678,10 @@ fn read_q8(reader: &mut Q8Reader, key: &str) -> Option<Quantized> {
     }
     let shape = read_block(reader).ok()?;
     let mut shape = shape
-        .chunks_exact(8)
-        .map(|size| u64::from_le_bytes(size.try_into().expect("eight bytes")) as usize);
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|size| u64::from_le_bytes(*size) as usize);
     let (rows, cols, group) = (shape.next()?, shape.next()?, shape.next()?);
     let data = read_block(reader).ok()?;
     let scales = read_block(reader).ok()?;
@@ -689,8 +691,11 @@ fn read_q8(reader: &mut Q8Reader, key: &str) -> Option<Quantized> {
         group,
         data.into_iter().map(|q| q as i8).collect(),
         scales
-            .chunks_exact(4)
-            .map(|scale| f32::from_le_bytes(scale.try_into().expect("four bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect(),
     )
 }
