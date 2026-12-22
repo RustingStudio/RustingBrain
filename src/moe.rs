@@ -23,6 +23,7 @@ pub const DEFAULT_AUX_LOSS_WEIGHT: f32 = 0.01;
 pub const DEFAULT_ROUTER_Z_LOSS_WEIGHT: f32 = 1e-3;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub struct MoeConfig {
     pub num_experts: usize,
     /// Top-k. `1` is switch-style routing.
@@ -36,6 +37,14 @@ pub struct MoeConfig {
     pub aux_loss_weight: f32,
     /// `0.0` disables the z-loss.
     pub router_z_loss_weight: f32,
+    /// Router matrices, one per pass of a looped block; the experts are shared
+    /// by every pass. Absent before 6.1, where it was always one.
+    #[serde(default = "one_pass")]
+    pub passes: usize,
+}
+
+fn one_pass() -> usize {
+    1
 }
 
 impl MoeConfig {
@@ -47,7 +56,13 @@ impl MoeConfig {
             shared_expert: false,
             aux_loss_weight: DEFAULT_AUX_LOSS_WEIGHT,
             router_z_loss_weight: DEFAULT_ROUTER_Z_LOSS_WEIGHT,
+            passes: 1,
         }
+    }
+
+    pub fn with_passes(mut self, passes: usize) -> Self {
+        self.passes = passes;
+        self
     }
 
     pub fn with_shared_expert(mut self, shared_expert: bool) -> Self {
@@ -82,21 +97,31 @@ impl MoeConfig {
                 "expert d_ff must be non-zero".into(),
             ));
         }
+        if self.passes == 0 {
+            return Err(NetworkError::InvalidConfig(
+                "a MoE layer needs at least one router pass".into(),
+            ));
+        }
         Ok(())
     }
 }
 
 /// A bias-free `d_model -> num_experts` projection producing one logit per
-/// expert per token.
+/// expert per token, one matrix per pass of a looped block.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Router {
+    /// Pass 0's matrix, the only one a 6.0 router has.
     pub projection: Linear,
+    /// Passes `1..`, empty outside a loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_passes: Vec<Linear>,
 }
 
 impl Router {
     pub fn new(d_model: usize, num_experts: usize, rng: &mut StdRng) -> Self {
         Self {
             projection: Linear::new(d_model, num_experts, rng),
+            later_passes: Vec::new(),
         }
     }
 
@@ -104,21 +129,45 @@ impl Router {
         self.projection.out_features()
     }
 
-    /// `[tokens, d_model] -> [tokens, num_experts]` logits.
-    pub fn forward(&self, input: &Matrix) -> Matrix {
-        self.projection.forward(input)
+    pub fn passes(&self) -> usize {
+        1 + self.later_passes.len()
     }
 
-    pub fn backward(&mut self, input: &Matrix, grad_logits: &Matrix) -> Matrix {
-        self.projection.backward(input, grad_logits)
+    /// The matrix pass `pass` routes with. Panics past [`Router::passes`].
+    pub fn pass(&self, pass: usize) -> &Linear {
+        match pass {
+            0 => &self.projection,
+            _ => &self.later_passes[pass - 1],
+        }
+    }
+
+    pub fn pass_mut(&mut self, pass: usize) -> &mut Linear {
+        match pass {
+            0 => &mut self.projection,
+            _ => &mut self.later_passes[pass - 1],
+        }
+    }
+
+    /// `[tokens, d_model] -> [tokens, num_experts]` logits of pass `pass`.
+    pub fn forward(&self, input: &Matrix, pass: usize) -> Matrix {
+        self.pass(pass).forward(input)
+    }
+
+    pub fn backward(&mut self, input: &Matrix, grad_logits: &Matrix, pass: usize) -> Matrix {
+        self.pass_mut(pass).backward(input, grad_logits)
     }
 
     pub(crate) fn linears_mut(&mut self) -> Vec<&mut Linear> {
-        vec![&mut self.projection]
+        std::iter::once(&mut self.projection)
+            .chain(&mut self.later_passes)
+            .collect()
     }
 
     pub fn params_mut(&mut self) -> Vec<&mut Param> {
-        self.projection.params_mut()
+        self.linears_mut()
+            .into_iter()
+            .flat_map(Linear::params_mut)
+            .collect()
     }
 }
 
@@ -130,6 +179,9 @@ pub type Expert = SwiGlu;
 /// loop has to add to the language-modelling loss.
 #[derive(Clone, Debug)]
 pub struct MoeCache {
+    /// The loop pass this ran as, whose router matrix the backward pass
+    /// updates.
+    pass: usize,
     input: Matrix,
     /// Full softmax over the router logits, `[tokens, num_experts]`. Needed
     /// whole (not just the top-k) because the load-balancing loss measures the
@@ -151,6 +203,13 @@ pub struct MoeCache {
     expert_outputs: Vec<Matrix>,
     expert_caches: Vec<Option<SwiGluCache>>,
     shared_cache: Option<SwiGluCache>,
+    /// Router probability summed over the valid tokens, per expert.
+    mass: Vec<f32>,
+    /// Routed slots per expert and valid tokens, summed over every pass of the
+    /// micro-batch by [`MoeLayer::pool_passes`]; this pass's own until then.
+    /// The balance loss and its gradient read these.
+    pooled_counts: Vec<usize>,
+    pooled_tokens: usize,
     aux_loss: f32,
     z_loss: f32,
 }
@@ -172,7 +231,13 @@ impl MoeCache {
         self.aux_loss + self.z_loss
     }
 
-    /// Fraction of routed token slots that went to each expert. Sums to one.
+    /// The loop pass this cache ran as.
+    pub fn pass(&self) -> usize {
+        self.pass
+    }
+
+    /// Fraction of this pass's routed token slots that went to each expert.
+    /// Sums to one.
     pub fn load_fractions(&self) -> Vec<f32> {
         let experts = self.expert_tokens.len();
         let slots = self.routed_slots().max(1) as f32;
@@ -222,8 +287,14 @@ impl MoeLayer {
             .shared_expert
             .then(|| SwiGlu::new(d_model, config.d_ff, rng));
 
+        let mut router = Router::new(d_model, config.num_experts, rng);
+        // Drawn last, so a one-pass layer draws exactly what 6.0 drew.
+        router.later_passes = (1..config.passes)
+            .map(|_| Linear::new(d_model, config.num_experts, rng))
+            .collect();
+
         Ok(Self {
-            router: Router::new(d_model, config.num_experts, rng),
+            router,
             experts,
             shared,
             config,
@@ -234,22 +305,30 @@ impl MoeLayer {
         self.router.projection.in_features()
     }
 
-    pub fn forward(&self, input: &Matrix) -> Result<Matrix, NetworkError> {
-        Ok(self.forward_train(input, Layout::default())?.0)
+    pub fn forward(&self, input: &Matrix, pass: usize) -> Result<Matrix, NetworkError> {
+        Ok(self.forward_train(input, Layout::default(), pass)?.0)
     }
 
     /// `layout.valid` marks padding rows, which are routed nowhere and left out
-    /// of the load-balancing statistics.
+    /// of the load-balancing statistics. `pass` picks the router matrix; the
+    /// experts are the same at every pass.
     pub fn forward_train(
         &self,
         input: &Matrix,
         layout: Layout<'_>,
+        pass: usize,
     ) -> Result<(Matrix, MoeCache), NetworkError> {
         if input.cols != self.d_model() {
             return Err(NetworkError::InvalidInput {
                 expected: self.d_model(),
                 actual: input.cols,
             });
+        }
+        if pass >= self.router.passes() {
+            return Err(NetworkError::InvalidConfig(format!(
+                "MoE pass {pass} but the router has {} passes",
+                self.router.passes()
+            )));
         }
 
         let tokens = input.rows;
@@ -259,7 +338,7 @@ impl MoeLayer {
         layout.check(tokens)?;
         let valid_tokens = (0..tokens).filter(|&token| layout.is_valid(token)).count();
 
-        let logits = self.router.forward(input);
+        let logits = self.router.forward(input, pass);
         let (probabilities, log_sum_exp) = softmax_rows(&logits);
         let assignments = self.route(&probabilities, layout);
 
@@ -318,12 +397,14 @@ impl MoeLayer {
             cache
         });
 
-        let (aux_loss, z_loss) =
-            self.auxiliary_losses(&probabilities, &expert_tokens, &log_sum_exp, layout);
+        let (mass, z_loss) = self.auxiliary_losses(&probabilities, &log_sum_exp, layout);
+        let pooled_counts: Vec<usize> = expert_tokens.iter().map(Vec::len).collect();
+        let aux_loss = self.balance_loss(&pooled_counts, &mass, valid_tokens);
 
         Ok((
             output,
             MoeCache {
+                pass,
                 input: input.clone(),
                 probabilities,
                 log_sum_exp,
@@ -334,6 +415,9 @@ impl MoeLayer {
                 expert_outputs,
                 expert_caches,
                 shared_cache,
+                mass,
+                pooled_counts,
+                pooled_tokens: valid_tokens,
                 aux_loss,
                 z_loss,
             },
@@ -442,11 +526,13 @@ impl MoeLayer {
             }
         }
 
-        if self.config.aux_loss_weight != 0.0 && cache.valid_tokens > 0 {
-            let scale = self.config.aux_loss_weight * experts as f32 / cache.valid_tokens as f32;
-            let slots = (cache.valid_tokens * top_k) as f32;
+        // The balance loss reads the load pooled over the passes, so its
+        // gradient does too.
+        if self.config.aux_loss_weight != 0.0 && cache.pooled_tokens > 0 {
+            let scale = self.config.aux_loss_weight * experts as f32 / cache.pooled_tokens as f32;
+            let slots = (cache.pooled_tokens * top_k) as f32;
             for expert in 0..experts {
-                let load = cache.expert_tokens[expert].len() as f32 / slots;
+                let load = cache.pooled_counts[expert] as f32 / slots;
                 for token in 0..tokens {
                     if cache.assignments[token * top_k].0 == UNROUTED {
                         continue;
@@ -480,7 +566,7 @@ impl MoeLayer {
             }
         }
 
-        let from_router = self.router.backward(&cache.input, &grad_logits);
+        let from_router = self.router.backward(&cache.input, &grad_logits, cache.pass);
         for (slot, value) in grad_input.data.iter_mut().zip(&from_router.data) {
             *slot += value;
         }
@@ -524,9 +610,10 @@ impl MoeLayer {
         params
     }
 
-    /// Every weight in the layer, routed experts included.
+    /// Every weight in the layer, routed experts and every pass's router
+    /// included.
     pub fn num_parameters(&self) -> usize {
-        self.router.projection.weight.len()
+        self.router.passes() * self.router.projection.weight.len()
             + self
                 .experts
                 .iter()
@@ -535,7 +622,7 @@ impl MoeLayer {
             + self.shared.as_ref().map_or(0, SwiGlu::num_parameters)
     }
 
-    /// Weights a single token actually multiplies against: the router, its
+    /// Weights a single token actually multiplies against: one pass's router, its
     /// `experts_per_token` experts, and the shared expert if there is one.
     pub fn active_parameters(&self) -> usize {
         let per_expert = self.experts.first().map_or(0, SwiGlu::num_parameters);
@@ -592,50 +679,81 @@ impl MoeLayer {
         assignments
     }
 
-    /// The Switch Transformer load-balancing loss and the ST-MoE z-loss.
-    ///
-    /// `aux = num_experts * sum_i f_i * P_i * weight`, where `f_i` is the
-    /// fraction of routed token slots that went to expert `i` and `P_i` is the
-    /// mean router probability on it. Note that its *minimum* is
-    /// `weight * 1.0`, reached when routing is perfectly uniform, not zero: the
-    /// loss is a scaled dot product of two distributions that each sum to one.
+    /// Per-expert router probability summed over the valid tokens, and the
+    /// ST-MoE z-loss.
     fn auxiliary_losses(
         &self,
         probabilities: &Matrix,
-        expert_tokens: &[Vec<usize>],
         log_sum_exp: &[f32],
         layout: Layout<'_>,
-    ) -> (f32, f32) {
+    ) -> (Vec<f32>, f32) {
+        let experts = self.config.num_experts;
         let rows = probabilities.rows;
         let valid: Vec<usize> = (0..rows).filter(|&token| layout.is_valid(token)).collect();
         if valid.is_empty() {
-            return (0.0, 0.0);
+            return (vec![0.0; experts], 0.0);
         }
 
-        let experts = self.config.num_experts;
-        let tokens = valid.len() as f32;
-        let slots = valid.len() as f32 * self.config.experts_per_token as f32;
-
-        let mut aux = 0.0;
-        for (expert, routed) in expert_tokens.iter().enumerate().take(experts) {
-            let load = routed.len() as f32 / slots;
-            let mass = valid
-                .iter()
-                .map(|&token| probabilities.row(token)[expert])
-                .sum::<f32>()
-                / tokens;
-            aux += load * mass;
-        }
-        aux *= experts as f32 * self.config.aux_loss_weight;
+        let mass = (0..experts)
+            .map(|expert| {
+                valid
+                    .iter()
+                    .map(|&token| probabilities.row(token)[expert])
+                    .sum::<f32>()
+            })
+            .collect();
 
         let z = self.config.router_z_loss_weight
             * valid
                 .iter()
                 .map(|&token| log_sum_exp[token] * log_sum_exp[token])
                 .sum::<f32>()
-            / tokens;
+            / valid.len() as f32;
 
-        (aux, z)
+        (mass, z)
+    }
+
+    /// The Switch Transformer load-balancing loss of one pass.
+    ///
+    /// `aux = num_experts * sum_i f_i * P_i * weight`, where `f_i` is the
+    /// fraction of routed token slots that went to expert `i` and `P_i` is the
+    /// mean router probability on it. Note that its *minimum* is
+    /// `weight * 1.0`, reached when routing is perfectly uniform, not zero: the
+    /// loss is a scaled dot product of two distributions that each sum to one.
+    ///
+    /// `counts` and `tokens` are pooled over the passes and `mass` is this
+    /// pass's, so the passes' shares sum to the pooled loss.
+    fn balance_loss(&self, counts: &[usize], mass: &[f32], tokens: usize) -> f32 {
+        if tokens == 0 {
+            return 0.0;
+        }
+        let experts = self.config.num_experts;
+        let slots = tokens as f32 * self.config.experts_per_token as f32;
+        let mut aux = 0.0;
+        for (&count, &mass) in counts.iter().zip(mass) {
+            aux += (count as f32 / slots) * (mass / tokens as f32);
+        }
+        aux * (experts as f32 * self.config.aux_loss_weight)
+    }
+
+    /// Pools the load of every pass this layer ran in one micro-batch: each
+    /// cache's balance loss and its gradient then read the summed expert
+    /// counts and tokens. The z-loss stays per pass.
+    pub fn pool_passes(&self, caches: &mut [&mut MoeCache]) {
+        let experts = self.config.num_experts;
+        let mut counts = vec![0; experts];
+        let mut tokens = 0;
+        for cache in caches.iter() {
+            for (total, routed) in counts.iter_mut().zip(&cache.expert_tokens) {
+                *total += routed.len();
+            }
+            tokens += cache.valid_tokens;
+        }
+        for cache in caches.iter_mut() {
+            cache.aux_loss = self.balance_loss(&counts, &cache.mass, tokens);
+            cache.pooled_counts.clone_from(&counts);
+            cache.pooled_tokens = tokens;
+        }
     }
 }
 
@@ -693,10 +811,203 @@ mod tests {
         input
     }
 
+    fn fold(data: &[f32]) -> u64 {
+        data.iter().fold(0u64, |hash, value| {
+            hash.wrapping_mul(1_000_003)
+                .wrapping_add(u64::from(value.to_bits()))
+        })
+    }
+
+    /// A 6.0 layer, its bits captured on 691eba1 before passes existed.
+    #[test]
+    fn one_pass_is_the_6_0_moe() {
+        let mut moe = layer(MoeConfig::new(4, 2, 6).with_shared_expert(true), 8, 21);
+        let input = Matrix::from_vec(
+            5,
+            8,
+            (0..40)
+                .map(|i| ((i * 23) % 19) as f32 / 9.0 - 1.0)
+                .collect(),
+        );
+        let valid = [true, true, true, false, true];
+        let layout = Layout {
+            valid: Some(&valid),
+            ..Layout::default()
+        };
+        let (output, cache) = moe.forward_train(&input, layout, 0).unwrap();
+        let grad = Matrix::from_vec(5, 8, (0..40).map(|i| (i % 7) as f32 / 3.0 - 1.0).collect());
+        let grad_input = moe.backward(&cache, &grad);
+
+        assert_eq!(fold(&output.data), 0x64a2d6b66fb89a92);
+        assert_eq!(cache.aux_loss().to_bits(), 0x3c2c5330);
+        assert_eq!(cache.z_loss().to_bits(), 0x3ae2693c);
+        assert_eq!(fold(&grad_input.data), 0x888fb7226d135637);
+        assert_eq!(
+            fold(&moe.router.projection.weight.grad.data),
+            0x55a77f7226504f1e
+        );
+        assert_eq!(
+            fold(&moe.experts[1].up.weight.grad.data),
+            0x44994eb118d8b240
+        );
+
+        // A 6.0 file has neither key; it loads as the single pass-0 matrix.
+        let mut json: serde_json::Value = serde_json::to_value(&moe).unwrap();
+        assert!(json["router"].get("later_passes").is_none());
+        json["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("passes")
+            .unwrap();
+        let loaded: MoeLayer = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.config.passes, 1);
+        assert_eq!(loaded, moe);
+    }
+
+    fn two_passes(experts: usize, top_k: usize, d_model: usize, seed: u64) -> MoeLayer {
+        layer(
+            MoeConfig::new(experts, top_k, 4)
+                .with_passes(2)
+                .with_router_z_loss_weight(0.0),
+            d_model,
+            seed,
+        )
+    }
+
+    #[test]
+    fn each_pass_routes_with_its_own_matrix() {
+        let mut moe = two_passes(4, 1, 4, 30);
+        assert_eq!(moe.router.passes(), 2);
+        one_hot_router(&mut moe, 10.0);
+        // Pass 1 sends input column c to expert (c + 1) % 4.
+        let later = &mut moe.router.later_passes[0].weight.value;
+        later.data.fill(0.0);
+        for expert in 0..4 {
+            later.row_mut(expert)[(expert + 3) % 4] = 10.0;
+        }
+
+        let input = one_hot_rows(&[0, 0, 2], 4);
+        let (_, first) = moe.forward_train(&input, Layout::default(), 0).unwrap();
+        let (_, second) = moe.forward_train(&input, Layout::default(), 1).unwrap();
+        assert_eq!(first.load_fractions(), [2.0 / 3.0, 0.0, 1.0 / 3.0, 0.0]);
+        assert_eq!(second.load_fractions(), [0.0, 2.0 / 3.0, 0.0, 1.0 / 3.0]);
+        assert!(moe.forward_train(&input, Layout::default(), 2).is_err());
+
+        // A pass's gradient lands on its own matrix only.
+        let grad = Matrix::from_vec(3, 4, vec![1.0; 12]);
+        moe.backward(&second, &grad);
+        assert!(
+            moe.router
+                .projection
+                .weight
+                .grad
+                .data
+                .iter()
+                .all(|&g| g == 0.0)
+        );
+        assert!(
+            moe.router.later_passes[0]
+                .weight
+                .grad
+                .data
+                .iter()
+                .any(|&g| g != 0.0)
+        );
+    }
+
+    #[test]
+    fn the_balance_loss_reads_the_pooled_load() {
+        let mut moe = two_passes(4, 1, 4, 31);
+        one_hot_router(&mut moe, 10.0);
+        moe.router.later_passes[0] = moe.router.projection.clone();
+
+        // Each pass alone uses two experts; together they use all four.
+        let first_input = one_hot_rows(&[0, 0, 1, 1], 4);
+        let second_input = one_hot_rows(&[2, 2, 3, 3], 4);
+        let (_, mut first) = moe
+            .forward_train(&first_input, Layout::default(), 0)
+            .unwrap();
+        let (_, mut second) = moe
+            .forward_train(&second_input, Layout::default(), 1)
+            .unwrap();
+        let unpooled = first.aux_loss() + second.aux_loss();
+        moe.pool_passes(&mut [&mut first, &mut second]);
+        let pooled = first.aux_loss() + second.aux_loss();
+
+        let together = one_hot_rows(&[0, 0, 1, 1, 2, 2, 3, 3], 4);
+        let (_, whole) = moe.forward_train(&together, Layout::default(), 0).unwrap();
+        assert!(
+            (pooled - whole.aux_loss()).abs() < 1e-6,
+            "{pooled} vs {}",
+            whole.aux_loss()
+        );
+        assert!(pooled < 0.6 * unpooled, "{pooled} vs {unpooled}");
+        // Loads stay per pass.
+        assert_eq!(first.load_fractions(), [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn each_pass_router_gradient_matches_finite_differences() {
+        let mut moe = layer(
+            MoeConfig::new(3, 2, 4)
+                .with_passes(2)
+                .with_aux_loss_weight(0.1),
+            4,
+            32,
+        );
+        let inputs = [
+            Matrix::from_vec(
+                4,
+                4,
+                (0..16)
+                    .map(|i| ((i * 19) % 13) as f32 / 6.0 - 1.0)
+                    .collect(),
+            ),
+            Matrix::from_vec(
+                4,
+                4,
+                (0..16).map(|i| ((i * 7) % 11) as f32 / 5.0 - 1.0).collect(),
+            ),
+        ];
+        let pooled_loss = |moe: &MoeLayer| -> (f32, Vec<MoeCache>) {
+            let (_, mut first) = moe.forward_train(&inputs[0], Layout::default(), 0).unwrap();
+            let (_, mut second) = moe.forward_train(&inputs[1], Layout::default(), 1).unwrap();
+            moe.pool_passes(&mut [&mut first, &mut second]);
+            (
+                first.auxiliary_loss() + second.auxiliary_loss(),
+                vec![first, second],
+            )
+        };
+
+        // Zero upstream gradient isolates the pooled balance and z terms.
+        let (_, caches) = pooled_loss(&moe);
+        for cache in &caches {
+            moe.backward(cache, &Matrix::new(4, 4));
+        }
+
+        let epsilon = 1e-3;
+        for pass in 0..2 {
+            let analytic = moe.router.pass(pass).weight.grad.data.clone();
+            assert!(analytic.iter().any(|&g| g != 0.0));
+            for (index, &expected) in analytic.iter().enumerate() {
+                let mut probe = moe.clone();
+                probe.router.pass_mut(pass).weight.value.data[index] += epsilon;
+                let high = pooled_loss(&probe).0;
+                probe.router.pass_mut(pass).weight.value.data[index] -= 2.0 * epsilon;
+                let low = pooled_loss(&probe).0;
+                let numeric = (high - low) / (2.0 * epsilon);
+                assert!(
+                    (expected - numeric).abs() < 1e-3,
+                    "pass {pass} index {index}: {expected} vs {numeric}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn output_keeps_the_model_dimension() {
         let moe = layer(MoeConfig::new(4, 2, 6), 8, 1);
-        let output = moe.forward(&Matrix::random(5, 8)).unwrap();
+        let output = moe.forward(&Matrix::random(5, 8), 0).unwrap();
 
         assert_eq!(output.rows, 5);
         assert_eq!(output.cols, 8);
@@ -727,7 +1038,7 @@ mod tests {
         for top_k in 1..=4 {
             let moe = layer(MoeConfig::new(4, top_k, 6), 8, 3);
             let (_, cache) = moe
-                .forward_train(&Matrix::random(7, 8), Layout::default())
+                .forward_train(&Matrix::random(7, 8), Layout::default(), 0)
                 .unwrap();
 
             for token in 0..7 {
@@ -744,7 +1055,7 @@ mod tests {
     fn top_one_routing_uses_a_single_expert_per_token() {
         let moe = layer(MoeConfig::new(4, 1, 6), 8, 4);
         let (_, cache) = moe
-            .forward_train(&Matrix::random(6, 8), Layout::default())
+            .forward_train(&Matrix::random(6, 8), Layout::default(), 0)
             .unwrap();
 
         assert_eq!(cache.assignments.len(), 6);
@@ -757,7 +1068,7 @@ mod tests {
     fn every_token_reaches_exactly_top_k_experts() {
         let moe = layer(MoeConfig::new(6, 3, 4), 8, 5);
         let (_, cache) = moe
-            .forward_train(&Matrix::random(9, 8), Layout::default())
+            .forward_train(&Matrix::random(9, 8), Layout::default(), 0)
             .unwrap();
 
         let routed: usize = cache.expert_tokens.iter().map(Vec::len).sum();
@@ -772,7 +1083,7 @@ mod tests {
         let mut balanced = layer(MoeConfig::new(4, 1, 4).with_router_z_loss_weight(0.0), 4, 6);
         one_hot_router(&mut balanced, 30.0);
         let (_, cache) = balanced
-            .forward_train(&one_hot_rows(&[0, 1, 2, 3], 4), Layout::default())
+            .forward_train(&one_hot_rows(&[0, 1, 2, 3], 4), Layout::default(), 0)
             .unwrap();
 
         let weight = balanced.config.aux_loss_weight;
@@ -792,7 +1103,7 @@ mod tests {
         one_hot_router(&mut collapsed, 30.0);
         // Every token now looks the same, so every token picks expert 0.
         let (_, cache) = collapsed
-            .forward_train(&one_hot_rows(&[0, 0, 0, 0], 4), Layout::default())
+            .forward_train(&one_hot_rows(&[0, 0, 0, 0], 4), Layout::default(), 0)
             .unwrap();
 
         let weight = collapsed.config.aux_loss_weight;
@@ -810,12 +1121,12 @@ mod tests {
 
         let input = one_hot_rows(&[0, 1, 2, 3], 4);
         let quiet = small
-            .forward_train(&input, Layout::default())
+            .forward_train(&input, Layout::default(), 0)
             .unwrap()
             .1
             .z_loss();
         let loud = large
-            .forward_train(&input, Layout::default())
+            .forward_train(&input, Layout::default(), 0)
             .unwrap()
             .1
             .z_loss();
@@ -828,7 +1139,7 @@ mod tests {
     fn a_disabled_z_loss_is_zero() {
         let moe = layer(MoeConfig::new(4, 2, 6).with_router_z_loss_weight(0.0), 8, 8);
         let (_, cache) = moe
-            .forward_train(&Matrix::random(4, 8), Layout::default())
+            .forward_train(&Matrix::random(4, 8), Layout::default(), 0)
             .unwrap();
 
         assert_eq!(cache.z_loss(), 0.0);
@@ -843,8 +1154,8 @@ mod tests {
         shared.shared = Some(SwiGlu::new(8, 6, &mut StdRng::seed_from_u64(99)));
 
         let input = Matrix::random(4, 8);
-        let without = plain.forward(&input).unwrap();
-        let with = shared.forward(&input).unwrap();
+        let without = plain.forward(&input, 0).unwrap();
+        let with = shared.forward(&input, 0).unwrap();
 
         for token in 0..4 {
             assert!(
@@ -871,7 +1182,7 @@ mod tests {
 
         // Every token routes to expert 0, so experts 1..4 must stay untouched.
         let input = one_hot_rows(&[0, 0, 0], 4);
-        let (output, cache) = moe.forward_train(&input, Layout::default()).unwrap();
+        let (output, cache) = moe.forward_train(&input, Layout::default(), 0).unwrap();
         let grad_output = Matrix::from_vec(output.rows, output.cols, vec![1.0; output.data.len()]);
         moe.backward(&cache, &grad_output);
 
@@ -910,7 +1221,7 @@ mod tests {
                 .collect(),
         );
 
-        let (output, cache) = moe.forward_train(&input, Layout::default()).unwrap();
+        let (output, cache) = moe.forward_train(&input, Layout::default(), 0).unwrap();
         let grad_output = Matrix::from_vec(output.rows, output.cols, vec![1.0; output.data.len()]);
         let grad_input = moe.backward(&cache, &grad_output);
 
@@ -918,9 +1229,9 @@ mod tests {
         for index in 0..input.data.len() {
             let mut bumped = input.clone();
             bumped.data[index] += epsilon;
-            let high: f32 = moe.forward(&bumped).unwrap().data.iter().sum();
+            let high: f32 = moe.forward(&bumped, 0).unwrap().data.iter().sum();
             bumped.data[index] -= 2.0 * epsilon;
-            let low: f32 = moe.forward(&bumped).unwrap().data.iter().sum();
+            let low: f32 = moe.forward(&bumped, 0).unwrap().data.iter().sum();
             let numeric = (high - low) / (2.0 * epsilon);
             assert!(
                 (grad_input.data[index] - numeric).abs() < 2e-2,
@@ -947,7 +1258,7 @@ mod tests {
                 .collect(),
         );
 
-        let (output, cache) = moe.forward_train(&input, Layout::default()).unwrap();
+        let (output, cache) = moe.forward_train(&input, Layout::default(), 0).unwrap();
         let grad_output = Matrix::from_vec(output.rows, output.cols, vec![1.0; output.data.len()]);
         moe.backward(&cache, &grad_output);
         let analytic = moe.router.projection.weight.grad.data.clone();
@@ -958,9 +1269,9 @@ mod tests {
         for (index, &expected) in analytic.iter().enumerate() {
             let mut probe = moe.clone();
             probe.router.projection.weight.value.data[index] += epsilon;
-            let high: f32 = probe.forward(&input).unwrap().data.iter().sum();
+            let high: f32 = probe.forward(&input, 0).unwrap().data.iter().sum();
             probe.router.projection.weight.value.data[index] -= 2.0 * epsilon;
-            let low: f32 = probe.forward(&input).unwrap().data.iter().sum();
+            let low: f32 = probe.forward(&input, 0).unwrap().data.iter().sum();
             let numeric = (high - low) / (2.0 * epsilon);
             assert!(
                 (expected - numeric).abs() < 2e-2,
@@ -983,7 +1294,7 @@ mod tests {
 
         // Zero upstream gradient isolates the auxiliary losses: the only thing
         // reaching the router is the balancing and z terms.
-        let (output, cache) = moe.forward_train(&input, Layout::default()).unwrap();
+        let (output, cache) = moe.forward_train(&input, Layout::default(), 0).unwrap();
         let grad_output = Matrix::new(output.rows, output.cols);
         moe.backward(&cache, &grad_output);
         let analytic = moe.router.projection.weight.grad.data.clone();
@@ -993,13 +1304,13 @@ mod tests {
             let mut probe = moe.clone();
             probe.router.projection.weight.value.data[index] += epsilon;
             let high = probe
-                .forward_train(&input, Layout::default())
+                .forward_train(&input, Layout::default(), 0)
                 .unwrap()
                 .1
                 .auxiliary_loss();
             probe.router.projection.weight.value.data[index] -= 2.0 * epsilon;
             let low = probe
-                .forward_train(&input, Layout::default())
+                .forward_train(&input, Layout::default(), 0)
                 .unwrap()
                 .1
                 .auxiliary_loss();

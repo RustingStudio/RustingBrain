@@ -146,12 +146,20 @@ impl TokenBatch {
     /// False for padding, for the last position of a sequence, and for a
     /// position whose target a loss mask excluded.
     pub fn predicts(&self, row: usize) -> bool {
-        if row % self.seq_len + 1 >= self.lengths[row / self.seq_len] {
-            return false;
+        self.target_ahead(row, 1).is_some()
+    }
+
+    /// The token `ahead` positions past row `row`, when it is in the same
+    /// sequence and counts toward the loss. `ahead == 1` is the next-token
+    /// target; the MTP head reads further.
+    pub(crate) fn target_ahead(&self, row: usize, ahead: usize) -> Option<u32> {
+        if row % self.seq_len + ahead >= self.lengths[row / self.seq_len] {
+            return None;
         }
         self.supervised
             .as_ref()
-            .is_none_or(|supervised| supervised[row + 1])
+            .is_none_or(|supervised| supervised[row + ahead])
+            .then(|| self.ids[row + ahead])
     }
 
     /// The same batch with different token ids, which is how a masked

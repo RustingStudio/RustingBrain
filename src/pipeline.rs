@@ -510,8 +510,7 @@ impl ChatPrompt {
     /// the user's, whose rows are dropped, and the state after the last
     /// layer. `tokenizer` counts the system turn.
     pub fn qwen_image(pad: u32, tokenizer: &Bpe) -> Result<Self, NetworkError> {
-        let system =
-            "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+        let system = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
         let drop_rows = tokenizer.encode(system)?.len();
         Ok(Self {
             prefix: format!("{system}<|im_start|>user\n"),
@@ -641,7 +640,9 @@ impl PromptEncoder {
                 }
                 let mut states = encoder.forward_layers(&ids, real, &chat.layers)?;
                 while states.rows < rows {
-                    states.data.extend_from_within((states.rows - 1) * states.cols..);
+                    states
+                        .data
+                        .extend_from_within((states.rows - 1) * states.cols..);
                     states.rows += 1;
                 }
                 let dropped = chat.drop_rows.min(states.rows);
@@ -1293,8 +1294,7 @@ impl ImagePipeline {
                 (decoder, None)
             }
             None => {
-                let mut vae =
-                    crate::safetensors::ShardedSafeTensors::open(weights(&part("vae"))?)?;
+                let mut vae = crate::safetensors::ShardedSafeTensors::open(weights(&part("vae"))?)?;
                 let decoder = VaeDecoder::read(&mut vae, "decoder.", decoder_config.clone())?;
                 let image_encoder = VaeEncoder::read(&mut vae, "encoder.", decoder_config).ok();
                 (decoder.into(), image_encoder)

@@ -42,7 +42,7 @@
 //!
 //! # Generating text
 //!
-//! [`TransformerLm::generate`] prefills a per-layer [`KvCache`] with the prompt
+//! [`TransformerLm::generate`] prefills a per-layer [`MixerState`] with the prompt
 //! and then decodes one token at a time, so the *n*-th token costs one row of
 //! attention instead of *n*. [`Sampler`] decides which token that is.
 //!
@@ -107,6 +107,8 @@ pub mod causal_lm_loss;
 pub mod checkpoint;
 pub mod clip;
 pub mod conv;
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda_gated_delta;
 pub mod dataset;
 pub mod dcae;
 pub mod detection;
@@ -119,17 +121,28 @@ pub mod flow_transformer;
 pub mod flux3;
 #[cfg(test)]
 mod fuzz;
+pub mod gated_delta;
+pub mod gated_delta_math;
 pub mod gguf;
 pub mod gltf;
+#[cfg(feature = "cuda")]
+pub(crate) mod gpu_gated_delta;
+#[cfg(feature = "cuda")]
+pub(crate) mod gpu_mla;
 pub mod hf;
 pub mod interoceptive;
 pub mod losses;
 pub mod masked_lm;
 pub mod matrix;
 pub mod mesh;
+pub mod mixer;
+pub mod mla;
 pub mod mmdit;
 pub mod moe;
+pub mod mtp;
+pub mod muon;
 pub mod network;
+pub mod ngram_memory;
 pub mod norm;
 pub mod optimizers;
 pub mod param;
@@ -161,6 +174,8 @@ pub mod vit_encoder;
 pub mod wan_dit;
 pub mod wan_vae;
 pub mod webdataset;
+#[cfg(feature = "xla")]
+pub mod xla;
 pub mod yolo;
 pub mod zimage;
 
@@ -280,12 +295,16 @@ pub use mesh::{
 };
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal_training::{MetalTrainingSession, metal_doctor};
+pub use mixer::{Mixer, MixerKind, MixerState};
+pub use mla::{Mla, MlaCache, MlaConfig, MlaKvCache};
 pub use mmdit::{Conditioning, Dit, DitConfig};
 pub use moe::{Expert, MoeConfig, MoeLayer, Router};
+pub use mtp::{MtpConfig, MtpHead};
 pub use network::{
     CudaTrainingCheckpoint, Dense, DenseLayer, Network, NetworkBuilder, NetworkError, TrainConfig,
     TrainingBackend, TrainingHistory,
 };
+pub use ngram_memory::{MemoryFusion, NgramMemory, NgramMemoryConfig};
 pub use norm::RmsNorm;
 pub use optimizers::{Optimizer, Schedule, SpikeGuard};
 pub use param::{CudaDevice, Linear, Lora, Param};
@@ -303,8 +322,10 @@ pub use text_encoder::{TextEncoder, TextEncoderConfig};
 pub use token_file::{TokenFile, TokenMix, TokenStream};
 pub use tokenizer::{Bpe, Unigram};
 pub use transformer::{
-    BatchDecoder, Decoder, LoraConfig, ParameterCounts, Precision, TransformerBuilder,
-    TransformerConfig, TransformerLm,
+    AttentionGate, BatchDecoder, Decoder, DepthPolicy, ExitedRows, GateForm, LmFeatures,
+    LoopConfig, LoraConfig, MAX_LOOP_COUNT, MAX_NGRAM_BUCKETS, MAX_NGRAM_ORDERS, MorConfig,
+    NgramConfig, ParameterCounts, Precision, TransformerBuilder, TransformerConfig, TransformerLm,
+    ngram_bucket,
 };
 pub use transformer_block::{FeedForward, TransformerBlock};
 pub use unet::{Control, ControlNet, Unet, UnetConfig};

@@ -142,7 +142,7 @@ impl CausalTrunk {
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
             let (output, cache) = block
-                .forward_train(&x, layout)
+                .forward_train(&x, layout, 0)
                 .expect("the window's shape is fixed when the trunk is built");
             blocks.push(cache);
             x = output;

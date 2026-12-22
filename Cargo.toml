@@ -1,14 +1,14 @@
 [package]
 name = "rusting_brain"
-version = "5.0.0"
+version = "6.1.0"
 edition = "2024"
-description = "A Rust deep-learning library for training and running transformer language models, dense and mixture-of-experts, on CPU or CUDA."
+description = "Deep learning in Rust for language models, image generation and neural network training on CPU and CUDA"
 readme = "README.md"
 license-file = "LICENSE.md"
 rust-version = "1.88"
 documentation = "https://docs.rs/rusting_brain"
-homepage = "https://github.com/Vasyl-Trefilov/RustingBrain"
-repository = "https://github.com/Vasyl-Trefilov/RustingBrain.git"
+homepage = "https://github.com/RustingStudio/RustingBrain"
+repository = "https://github.com/RustingStudio/RustingBrain.git"
 keywords = ["llm", "transformer", "machine-learning", "cuda", "mixture-of-experts"]
 categories = ["science", "algorithms"]
 
@@ -19,12 +19,15 @@ rand = { version = "0.8", features =["std", "std_rng"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+memmap2 = "0.9"
 cudarc = { version = "0.19.3", optional = true, default-features = false, features = ["std", "cublas", "nvrtc", "runtime", "dynamic-loading", "cuda-13010", "f16"] }
 tract-onnx = { version = "0.21", optional = true }
 # Decoders only: the default feature set pulls in every format plus their
 # encoders, and a dataset loader reads PNG and JPEG.
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 half = { version = "2", optional = true }
+# Loads an XLA device plugin (PJRT) at run time: CPU, CUDA or TPU.
+libloading = { version = "0.9", optional = true }
 
 # Metal only exists on Apple platforms, so the dependency is target-scoped:
 # `--features metal` stays a valid (if inert) request on Linux and Windows,
@@ -48,6 +51,7 @@ cuda-13-0 = ["cuda"]
 cuda-13-1 = ["cuda"]
 metal = ["dep:metal"]
 onnx = ["dep:tract-onnx"]
+xla = ["dep:libloading"]
 images = ["dep:image"]
 
 [[example]]

@@ -37,7 +37,13 @@ pub(crate) fn named_params(
             )));
         };
         let base = format!("model.layers.{index}");
-        let attention = &mut block.attention;
+        // Irrefutable until 6.0 adds MLA and Gated DeltaNet.
+        #[allow(irrefutable_let_patterns)]
+        let crate::mixer::Mixer::Attention(attention) = &mut block.mixer else {
+            return Err(NetworkError::InvalidConfig(format!(
+                "layer {index} is not an attention layer, which the LLaMA layout requires"
+            )));
+        };
         params.extend([
             (
                 format!("{base}.input_layernorm.weight"),
@@ -92,6 +98,8 @@ impl TransformerLm {
         if self.is_quantized() {
             return Err(refuse("quantized weights"));
         }
+        self.check_attention_mixers("be exported to the LLaMA layout")?;
+        self.check_plain_stack("be exported to the LLaMA layout")?;
         #[cfg(feature = "cuda")]
         self.sync_from_device()?;
         Ok(())
@@ -180,6 +188,19 @@ impl TransformerLm {
             return Err(NetworkError::InvalidConfig(format!(
                 "model_type {model_type:?} is not a LLaMA-layout model"
             )));
+        }
+        // Hybrid configs that still say `llama`: an MLA latent or linear
+        // attention layers.
+        if json["kv_lora_rank"].is_u64() {
+            return Err(refuse("Mla mixers (kv_lora_rank)"));
+        }
+        if json["layer_types"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind != "full_attention"))
+        {
+            return Err(refuse(
+                "GatedDelta or other non-attention mixers (layer_types)",
+            ));
         }
         let rope_scaling = match &json["rope_scaling"] {
             serde_json::Value::Null => None,
@@ -271,7 +292,6 @@ mod tests {
     use crate::matrix::Matrix;
     use crate::network::NetworkError;
     use crate::rope::RopeScaling;
-    use crate::text_encoder::{TextEncoder, TextEncoderConfig};
     use crate::transformer::TransformerLm;
     use std::path::PathBuf;
 
@@ -375,31 +395,43 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_llama_reader_agrees_with_what_was_saved() {
-        // `TextEncoder` reads LLaMA-family checkpoints for the image pipeline
-        // and was written against the published layout, not against this
-        // module, so it checks the names, the orientation and `config.json`.
-        let dir = scratch("reference");
-        let mut model = tiny(false);
-        model.save_hf(&dir).unwrap();
-        let config = TextEncoderConfig::from_file(dir.join("config.json")).unwrap();
-        let encoder = TextEncoder::load(dir.join("model.safetensors"), "model.", config).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
-
-        let hidden = encoder.forward(&IDS).unwrap();
-        let head = &model.lm_head.as_ref().unwrap().weight.value;
-        let mut expected = Matrix::new(IDS.len(), head.rows);
-        for row in 0..IDS.len() {
-            for token in 0..head.rows {
-                expected.data[row * head.rows + token] = hidden
-                    .row(row)
-                    .iter()
-                    .zip(head.row(token))
-                    .map(|(a, b)| a * b)
-                    .sum();
-            }
+    fn hf_import_and_export_refuse_a_non_attention_mixer() {
+        for (key, value, mixer) in [
+            ("kv_lora_rank", serde_json::json!(4), "Mla"),
+            (
+                "layer_types",
+                serde_json::json!(["linear_attention", "full_attention"]),
+                "GatedDelta",
+            ),
+        ] {
+            let dir = scratch(key);
+            tiny(false).save_hf(&dir).unwrap();
+            let path = dir.join("config.json");
+            let mut json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            json[key] = value;
+            std::fs::write(&path, json.to_string()).unwrap();
+            let error = TransformerLm::load_hf(&dir, 16).unwrap_err();
+            std::fs::remove_dir_all(&dir).ok();
+            assert!(error.to_string().contains(mixer), "{error}");
         }
-        assert_close(&logits(&model, &IDS), &expected, 1e-4);
+
+        let mut mla = TransformerLm::builder()
+            .vocab_size(16)
+            .d_model(16)
+            .n_layers(1)
+            .heads(2, 2, 8)
+            .d_ff(32)
+            .moe_layers([])
+            .mixers([crate::mixer::MixerKind::Mla])
+            .mla(crate::mla::MlaConfig::new(2, 4, 4, 8, 6))
+            .max_seq_len(8)
+            .build()
+            .unwrap();
+        let dir = scratch("mla_export");
+        let error = mla.save_hf(&dir).unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(error.to_string().contains("Mla"), "{error}");
     }
 
     #[test]

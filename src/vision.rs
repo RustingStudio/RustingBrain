@@ -186,7 +186,7 @@ impl VisionTransformer {
                 config.rmsnorm_eps,
                 &mut rng,
             )?;
-            block.attention.set_causal(false);
+            block.attention_mut().set_causal(false);
             blocks.push(block);
         }
 
@@ -276,7 +276,7 @@ impl VisionTransformer {
         };
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for block in &self.blocks {
-            let (output, cache) = block.forward_train(&hidden, layout)?;
+            let (output, cache) = block.forward_train(&hidden, layout, 0)?;
             hidden = output;
             blocks.push(cache);
         }
@@ -693,7 +693,7 @@ mod tests {
             model
                 .blocks
                 .iter()
-                .all(|block| !block.attention.is_causal())
+                .all(|block| !block.attention().is_causal())
         );
 
         // Changing the last patch changes the logits, which under a causal
@@ -822,7 +822,7 @@ mod tests {
             loaded
                 .blocks
                 .iter()
-                .all(|block| !block.attention.is_causal())
+                .all(|block| !block.attention().is_causal())
         );
         assert_eq!(
             loaded.forward(&images).unwrap().data,

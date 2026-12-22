@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 /// [`Network::load_json`](crate::network::Network::load_json) already does for
 /// dense networks.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "Matrix", into = "Matrix")]
+#[serde(try_from = "SnapshotMatrix", into = "Matrix")]
 pub struct Param {
     pub value: Matrix,
     pub grad: Matrix,
@@ -46,8 +46,12 @@ pub struct Param {
     /// [`TransformerLm::to_cuda`](crate::transformer::TransformerLm::to_cuda)
     /// and `to_cpu`. While it is present the host `value`, `grad` and moments
     /// are stale: the device owns them.
+    ///
+    /// Boxed: a `DeviceParam` is about 1 KB, and inline it made every
+    /// `Param` (and so every derived `Deserialize` frame holding blocks of
+    /// them) large enough to overflow a 2 MiB thread stack in `load_json`.
     #[cfg(feature = "cuda")]
-    pub(crate) device: Option<crate::gpu_transformer::DeviceParam>,
+    pub(crate) device: Option<Box<crate::gpu_transformer::DeviceParam>>,
     /// Set by [`Param::quantize`]. While it is present `value` keeps its shape
     /// but holds no data, and the forward pass reads the bytes instead.
     #[serde(skip)]
@@ -71,6 +75,15 @@ pub struct Param {
     /// Not serialized: it is a property of a run, not of the weights.
     #[serde(skip)]
     fake_quantize: bool,
+    /// Whether [`Optimizer::Muon`] takes its Muon step on this weight; when
+    /// false it takes the AdamW half. Set by the model builder on the hidden
+    /// projections (attention, feed-forward, experts) and never inferred from
+    /// the shape. Ignored by every other optimizer.
+    ///
+    /// Not serialized: it follows from where the weight sits in the model,
+    /// and loading a model sets it again.
+    #[serde(skip)]
+    pub hidden_matrix: bool,
 }
 
 /// A device, held open so many parameters can share one context.
@@ -195,6 +208,30 @@ impl From<Matrix> for Param {
     }
 }
 
+/// What a snapshot's weight becomes. `data` must hold `rows * cols` values:
+/// the gradient and moments are sized from the shape, and every kernel
+/// indexes by it, so a shape the data does not back is refused here, before
+/// anything is allocated from it.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct SnapshotMatrix(Matrix);
+
+impl TryFrom<SnapshotMatrix> for Param {
+    type Error = String;
+
+    fn try_from(SnapshotMatrix(value): SnapshotMatrix) -> Result<Self, Self::Error> {
+        if value.rows.checked_mul(value.cols) != Some(value.data.len()) {
+            return Err(format!(
+                "a {}x{} weight holds {} values",
+                value.rows,
+                value.cols,
+                value.data.len()
+            ));
+        }
+        Ok(Self::new(value))
+    }
+}
+
 impl From<Param> for Matrix {
     fn from(param: Param) -> Self {
         param.value
@@ -223,6 +260,7 @@ impl Param {
             quantized: None,
             frozen: false,
             fake_quantize: false,
+            hidden_matrix: false,
         }
     }
 
@@ -426,12 +464,14 @@ impl Param {
     ) -> Result<(), crate::network::NetworkError> {
         if self.device.is_none() {
             if let Some(quantized) = &self.quantized {
-                self.device = Some(crate::gpu_transformer::DeviceParam::new_quantized(
-                    context.clone(),
-                    quantized,
-                    self.value.rows,
-                    self.value.cols,
-                )?);
+                self.device = Some(Box::new(
+                    crate::gpu_transformer::DeviceParam::new_quantized(
+                        context.clone(),
+                        quantized,
+                        self.value.rows,
+                        self.value.cols,
+                    )?,
+                ));
                 return Ok(());
             }
             let mut device = crate::gpu_transformer::DeviceParam::new(
@@ -441,7 +481,7 @@ impl Param {
             )?;
             // The optimizer carries on where the host left it.
             device.upload_moments(&self.moment1, &self.moment2)?;
-            self.device = Some(device);
+            self.device = Some(Box::new(device));
         }
         Ok(())
     }
@@ -466,6 +506,19 @@ impl Param {
     ) -> Result<(), crate::network::NetworkError> {
         match &mut self.device {
             Some(device) => device.set_8bit_moments(enabled),
+            None => Ok(()),
+        }
+    }
+
+    /// Holds the device Muon momentum as BF16, or back in FP32. See
+    /// [`TransformerLm::set_bf16_muon_momentum`](crate::transformer::TransformerLm::set_bf16_muon_momentum).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_bf16_momentum(
+        &mut self,
+        enabled: bool,
+    ) -> Result<(), crate::network::NetworkError> {
+        match &mut self.device {
+            Some(device) => device.set_bf16_momentum(enabled),
             None => Ok(()),
         }
     }
@@ -598,6 +651,14 @@ impl Param {
         if self.frozen {
             return;
         }
+        let adam_half;
+        let optimizer = match self.hidden_matrix {
+            true => optimizer,
+            false => {
+                adam_half = optimizer.adam_half();
+                &adam_half
+            }
+        };
         let undecayed;
         let optimizer = match self.value.rows == 1 {
             true => {
@@ -667,6 +728,35 @@ impl Param {
                     *m = beta2 * *m + (1.0 - beta2) * grad;
                     *value -=
                         learning_rate * (crate::optimizers::sign(update) + weight_decay * *value);
+                }
+            }
+            Optimizer::Muon {
+                learning_rate,
+                momentum,
+                nesterov,
+                ns_steps,
+                weight_decay,
+                ..
+            } => {
+                let (rows, cols) = (self.value.rows, self.value.cols);
+                let mut update = Matrix::new(rows, cols);
+                for ((u, grad), b) in update
+                    .data
+                    .iter_mut()
+                    .zip(&self.grad.data)
+                    .zip(&mut self.moment1.data)
+                {
+                    let grad = grad * scale;
+                    *b = momentum * *b + grad;
+                    *u = match nesterov {
+                        true => grad + momentum * *b,
+                        false => *b,
+                    };
+                }
+                let orthogonal = crate::muon::newton_schulz(&update, ns_steps);
+                let shape_scale = 0.2 * (rows.max(cols) as f32).sqrt();
+                for (value, x) in self.value.data.iter_mut().zip(&orthogonal.data) {
+                    *value -= learning_rate * (shape_scale * x + weight_decay * *value);
                 }
             }
         }
@@ -1000,6 +1090,22 @@ impl Dropout {
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[test]
+    fn a_param_whose_data_is_not_rows_by_cols_is_refused() {
+        // Huge shapes with no data: refused before anything is sized from
+        // rows * cols (gradient and moments would ask for 4 TB each).
+        for json in [
+            r#"{"rows":1000000000,"cols":1000000000,"data":[]}"#,
+            r#"{"rows":18446744073709551615,"cols":2,"data":[]}"#,
+            r#"{"rows":2,"cols":2,"data":[1.0,2.0,3.0]}"#,
+            r#"{"rows":1,"cols":2,"data":[1.0,2.0,3.0]}"#,
+        ] {
+            assert!(serde_json::from_str::<Param>(json).is_err(), "{json}");
+        }
+        let param: Param = serde_json::from_str(r#"{"rows":1,"cols":2,"data":[1.0,2.0]}"#).unwrap();
+        assert_eq!(param.grad.data.len(), 2);
+    }
 
     /// Same contract as the other CUDA tests: no device means the test reports
     /// success without running, a broken device is a failure.

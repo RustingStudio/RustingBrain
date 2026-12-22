@@ -166,12 +166,13 @@ impl Flux3 {
                 });
             }
         }
-        let pair = |file: &mut ShardedSafeTensors, name: &str| -> Result<[Dense; 2], NetworkError> {
-            Ok([
-                linear(file, &format!("{name}.linear_1"))?,
-                linear(file, &format!("{name}.linear_2"))?,
-            ])
-        };
+        let pair =
+            |file: &mut ShardedSafeTensors, name: &str| -> Result<[Dense; 2], NetworkError> {
+                Ok([
+                    linear(file, &format!("{name}.linear_1"))?,
+                    linear(file, &format!("{name}.linear_2"))?,
+                ])
+            };
         Ok(Self {
             time: pair(file, "timestep_embedder")?,
             target: pair(file, "target_timestep_embedder")?,
@@ -259,10 +260,10 @@ impl Flux3 {
         let active = |time: &[f32]| time.iter().copied().map(silu).collect::<Vec<f32>>();
         let (image_active, text_active) = (active(&image), active(&text));
         let mut all = Vec::new();
-        for (layer, time) in self
-            .modulations
-            .iter()
-            .zip([&text_active, &image_active, &text_active, &image_active])
+        for (layer, time) in
+            self.modulations
+                .iter()
+                .zip([&text_active, &image_active, &text_active, &image_active])
         {
             all.extend(layer.apply(time)?);
         }
@@ -432,11 +433,9 @@ extern "C" __global__ void gate_add(float*x,const float*a,const float*b,const fl
             let module = context
                 .stream
                 .context()
-                .load_module(
-                    compile_ptx(&format!("{SHARED}{KERNELS}")).map_err(|error| {
-                        NetworkError::Cuda(format!("FLUX 3 kernel compilation failed: {error}"))
-                    })?,
-                )
+                .load_module(compile_ptx(&format!("{SHARED}{KERNELS}")).map_err(|error| {
+                    NetworkError::Cuda(format!("FLUX 3 kernel compilation failed: {error}"))
+                })?)
                 .map_err(cuda_err("FLUX 3 module loading"))?;
             let get = |name: &str| {
                 module
@@ -518,12 +517,28 @@ extern "C" __global__ void gate_add(float*x,const float*a,const float*b,const fl
             // every step.
             let mut text = gpu.upload(&prepared.text)?;
             for block in &self.blocks[..layers] {
-                self.block(&gpu, block, &mut text, text_rows, 0, (&m(0), &m(0), 0), tables)?;
+                self.block(
+                    &gpu,
+                    block,
+                    &mut text,
+                    text_rows,
+                    0,
+                    (&m(0), &m(0), 0),
+                    tables,
+                )?;
             }
             let mut image = gpu.upload(&model.image_in.forward(latents)?.data)?;
             for block in &self.blocks[layers..2 * layers] {
                 let rows = (image_rows, text_rows);
-                self.block(&gpu, block, &mut image, rows.0, rows.1, (&m(1), &m(1), 0), tables)?;
+                self.block(
+                    &gpu,
+                    block,
+                    &mut image,
+                    rows.0,
+                    rows.1,
+                    (&m(1), &m(1), 0),
+                    tables,
+                )?;
             }
 
             let rows = text_rows + image_rows;
@@ -538,7 +553,15 @@ extern "C" __global__ void gate_add(float*x,const float*a,const float*b,const fl
                 .map_err(copy())?;
             drop((text, image));
             for block in &self.blocks[2 * layers..] {
-                self.block(&gpu, block, &mut joint, rows, 0, (&m(2), &m(3), text_rows), tables)?;
+                self.block(
+                    &gpu,
+                    block,
+                    &mut joint,
+                    rows,
+                    0,
+                    (&m(2), &m(3), text_rows),
+                    tables,
+                )?;
             }
             let hidden = gpu.download(&joint)?[text_rows * dim..].to_vec();
             model.finish(Matrix::from_vec(image_rows, dim, hidden), &image_time)
@@ -678,8 +701,8 @@ mod tests {
         let env = |name: &str| std::env::var(name).ok();
         let model = env("RB_FLUX3_MODEL")
             .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/flux-3-image-klein".into());
-        let prompt = env("RB_FLUX3_PROMPT")
-            .unwrap_or_else(|| "a lighthouse on a rocky coast in fog".into());
+        let prompt =
+            env("RB_FLUX3_PROMPT").unwrap_or_else(|| "a lighthouse on a rocky coast in fog".into());
         let number = |name: &str, default: u64| env(name).map_or(default, |v| v.parse().unwrap());
         let grid = number("RB_FLUX3_SIZE", 1024) as usize / 16;
         let seed = Some(number("RB_FLUX3_SEED", 7));
@@ -720,6 +743,9 @@ mod tests {
         if let Some(out) = env("RB_FLUX3_OUT") {
             crate::vae::save_png(&image, out).unwrap();
         }
-        assert!(spread.is_finite() && spread > 0.05, "a flat or broken picture");
+        assert!(
+            spread.is_finite() && spread > 0.05,
+            "a flat or broken picture"
+        );
     }
 }

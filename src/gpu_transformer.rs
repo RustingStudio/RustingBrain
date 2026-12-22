@@ -357,7 +357,7 @@ impl GpuContext {
     ) -> Result<(), NetworkError> {
         let len = rows.len();
         let act = 4 * silu as i32;
-        if cols % 4 == 0 {
+        if cols.is_multiple_of(4) {
             let (n4, cols4) = ((len / 4) as i32, (cols / 4) as i32);
             unsafe {
                 self.stream
@@ -672,6 +672,15 @@ pub struct DeviceParam {
     /// `moment2`, after [`DeviceParam::set_8bit_moments`]. The two FP32
     /// buffers are then one-element placeholders.
     moments8: Option<Moments8>,
+    /// Set by [`DeviceParam::set_momentum_only`] for a weight
+    /// [`Optimizer::Muon`] orthogonalizes: `moment1` is the (negated) Muon
+    /// momentum in FP32, `moment2` a one-element placeholder, and 8-bit state
+    /// does not apply.
+    momentum_only: bool,
+    /// The Muon momentum as BF16, in place of `moment1` (then a one-element
+    /// placeholder), after [`DeviceParam::set_bf16_momentum`]. Widened to
+    /// FP32 for the step and narrowed back after the momentum update.
+    momentum16: Option<CudaSlice<half::bf16>>,
     /// Whether the parameter is held for its value alone. A frozen parameter
     /// is what a LoRA adapter leaves behind, and the point of freezing is that
     /// its gradient and both Adam moments never get allocated, so the base
@@ -848,6 +857,11 @@ impl Clone for DeviceParam {
             moment1: take(2),
             moment2: take(3),
             frozen: self.frozen,
+            momentum_only: self.momentum_only,
+            momentum16: self
+                .momentum16
+                .as_ref()
+                .map(|momentum| duplicate(stream, momentum)),
             moments8: self.moments8.as_ref().map(|state| Moments8 {
                 codes: state.codes.each_ref().map(|codes| duplicate(stream, codes)),
                 absmax: state
@@ -880,6 +894,8 @@ impl DeviceParam {
             moment1: context.zeros(len)?,
             moment2: context.zeros(len)?,
             moments8: None,
+            momentum_only: false,
+            momentum16: None,
             frozen,
             int8: None,
             four_bit: None,
@@ -928,6 +944,8 @@ impl DeviceParam {
             moment1: context.zeros(1)?,
             moment2: context.zeros(1)?,
             moments8: None,
+            momentum_only: false,
+            momentum16: None,
             frozen: true,
             int8,
             four_bit,
@@ -1057,6 +1075,17 @@ impl DeviceParam {
                 );
                 target.data = dequantize8(&codes, &absmax, &map);
             }
+        } else if let Some(momentum) = &self.momentum16 {
+            let host = self
+                .context
+                .stream
+                .clone_dtoh(momentum)
+                .map_err(cuda_err("device to host copy"))?;
+            first.data = host.iter().map(|value| value.to_f32()).collect();
+            second.data.fill(0.0);
+        } else if self.momentum_only {
+            self.context.download(&self.moment1, first)?;
+            second.data.fill(0.0);
         } else {
             self.context.download(&self.moment1, first)?;
             self.context.download(&self.moment2, second)?;
@@ -1091,10 +1120,22 @@ impl DeviceParam {
             }
             return Ok(());
         }
+        if let Some(momentum) = &mut self.momentum16 {
+            let narrow: Vec<half::bf16> =
+                negated.iter().map(|&v| half::bf16::from_f32(v)).collect();
+            return self
+                .context
+                .stream
+                .memcpy_htod(&narrow, momentum)
+                .map_err(cuda_err("host to device copy"));
+        }
         self.context
             .stream
             .memcpy_htod(&negated, &mut self.moment1)
             .map_err(cuda_err("host to device copy"))?;
+        if self.momentum_only {
+            return Ok(());
+        }
         self.context
             .stream
             .memcpy_htod(&second.data, &mut self.moment2)
@@ -1109,7 +1150,11 @@ impl DeviceParam {
     /// like bitsandbytes' dynamic map, so a block's small second moments keep
     /// their relative precision next to a large one.
     pub(crate) fn set_8bit_moments(&mut self, enabled: bool) -> Result<(), NetworkError> {
-        if self.frozen || self.is_quantized() || enabled == self.moments8.is_some() {
+        if self.frozen
+            || self.is_quantized()
+            || self.momentum_only
+            || enabled == self.moments8.is_some()
+        {
             return Ok(());
         }
         let len = self.rows * self.cols;
@@ -1146,6 +1191,221 @@ impl DeviceParam {
         self.moment2 = self.context.zeros(moments)?;
         self.moments8 = state;
         self.upload_moments(&first, &second)
+    }
+
+    /// Holds the Muon momentum alone, in FP32: `moment2` and any 8-bit state
+    /// are released, and the first moment carries over as the momentum. For
+    /// the weights [`Optimizer::Muon`] orthogonalizes; an Adam step on such a
+    /// weight is refused afterwards.
+    pub(crate) fn set_momentum_only(&mut self) -> Result<(), NetworkError> {
+        if self.frozen || self.is_quantized() || self.momentum_only {
+            return Ok(());
+        }
+        let mut first = Matrix::new(self.rows, self.cols);
+        let mut second = Matrix::new(self.rows, self.cols);
+        self.download_moments(&mut first, &mut second)?;
+        self.moments8 = None;
+        self.moment1 = self.context.zeros(self.rows * self.cols)?;
+        self.moment2 = self.context.zeros(1)?;
+        self.momentum_only = true;
+        self.upload_moments(&first, &second)
+    }
+
+    /// Holds the Muon momentum as BF16 (two bytes a weight) instead of FP32,
+    /// or back in FP32. The momentum carries over, rounded on the way in. Only
+    /// for a weight [`DeviceParam::set_momentum_only`] already converted.
+    pub(crate) fn set_bf16_momentum(&mut self, enabled: bool) -> Result<(), NetworkError> {
+        if !self.momentum_only || enabled == self.momentum16.is_some() {
+            return Ok(());
+        }
+        let n = self.rows * self.cols;
+        let mut first = Matrix::new(self.rows, self.cols);
+        let mut second = Matrix::new(self.rows, self.cols);
+        self.download_moments(&mut first, &mut second)?;
+        match enabled {
+            true => {
+                self.moment1 = self.context.zeros(1)?;
+                self.momentum16 = Some(
+                    self.context
+                        .stream
+                        .alloc_zeros::<half::bf16>(n)
+                        .map_err(cuda_alloc_err("device allocation", 2 * n))?,
+                );
+            }
+            false => {
+                self.momentum16 = None;
+                self.moment1 = self.context.zeros(n)?;
+            }
+        }
+        self.upload_moments(&first, &second)
+    }
+
+    /// Bytes the device holds for the momentum, or the first Adam moment.
+    #[cfg(test)]
+    pub(crate) fn momentum_bytes(&self) -> usize {
+        match &self.momentum16 {
+            Some(momentum) => 2 * momentum.len(),
+            None => 4 * self.moment1.len(),
+        }
+    }
+
+    /// One Muon step on the device, all of it on the device apart from the
+    /// norm: momentum, Nesterov, Newton-Schulz as FP32 cuBLAS GEMMs (TF32 when
+    /// the context runs mixed precision), and the scaled update. The gradient
+    /// and momentum are negated here, which Newton-Schulz, an odd polynomial,
+    /// carries through to a negated `X`.
+    ///
+    /// ponytail: allocates its work buffers every step and reads the norm back
+    /// to the host (one sync per hidden matrix); pool them and keep the norm on
+    /// the device if 6.5 shows the overhead matters.
+    fn muon_step(
+        &mut self,
+        learning_rate: f32,
+        momentum: f32,
+        nesterov: bool,
+        ns_steps: usize,
+        weight_decay: f32,
+    ) -> Result<(), NetworkError> {
+        let context = self.context.clone();
+        let stream = &context.stream;
+        let (rows, cols) = (self.rows, self.cols);
+        let n = rows * cols;
+        // BF16 momentum is widened into an FP32 buffer for the update and
+        // narrowed back before Newton-Schulz, which then runs without it.
+        let placeholder = match &self.momentum16 {
+            Some(narrow) => {
+                let mut wide = context.zeros(n)?;
+                unsafe {
+                    stream
+                        .launch_builder(&context.model.from_bf16)
+                        .arg(&mut wide)
+                        .arg(narrow)
+                        .arg(&(n as i32))
+                        .launch(cfg(n))
+                        .map_err(cuda_err("BF16 widening kernel"))?;
+                }
+                Some(std::mem::replace(&mut self.moment1, wide))
+            }
+            None => None,
+        };
+        // B <- mu B + G
+        scale_device(&context, &mut self.moment1, n, momentum)?;
+        axpy_device(&context, &mut self.moment1, &self.negated_grad, n, 1.0)?;
+        // G + mu B, or B
+        let mut x = match nesterov {
+            true => {
+                let mut x = stream
+                    .clone_dtod(&self.negated_grad)
+                    .map_err(cuda_err("device to device copy"))?;
+                axpy_device(&context, &mut x, &self.moment1, n, momentum)?;
+                x
+            }
+            false => stream
+                .clone_dtod(&self.moment1)
+                .map_err(cuda_err("device to device copy"))?,
+        };
+        if let (Some(placeholder), Some(narrow)) = (placeholder, &mut self.momentum16) {
+            unsafe {
+                stream
+                    .launch_builder(&context.model.to_bf16)
+                    .arg(narrow)
+                    .arg(&self.moment1)
+                    .arg(&(n as i32))
+                    .launch(cfg(n))
+                    .map_err(cuda_err("BF16 cast kernel"))?;
+            }
+            self.moment1 = placeholder;
+        }
+        let norm = nrm2_device(&context, &x, n)?;
+        scale_device(&context, &mut x, n, 1.0 / (norm + 1e-7))?;
+
+        // The row-major `rows x cols` buffer is the column-major `cols x rows`
+        // matrix Z = X^T. Wide X (rows <= cols): A = X X^T = Z^T Z and
+        // X <- a X + B X is Z <- a Z + Z B (B is symmetric). Tall X works on
+        // X^T = Z directly: A = Z Z^T, Z <- a Z + B Z. No transposes either way.
+        let wide = rows <= cols;
+        let g = rows.min(cols);
+        let (a, b, c) = crate::muon::NS_COEFFICIENTS;
+        let mut gram = context.zeros(g * g)?;
+        let mut poly = context.zeros(g * g)?;
+        let mut next = context.zeros(n)?;
+        let gemm = |transa, transb, m, n, k, alpha, lda, ldb, beta, ldc| GemmConfig {
+            transa,
+            transb,
+            m: m as i32,
+            n: n as i32,
+            k: k as i32,
+            alpha,
+            lda: lda as i32,
+            ldb: ldb as i32,
+            beta,
+            ldc: ldc as i32,
+        };
+        let (op_n, op_t) = (
+            cublasOperation_t::CUBLAS_OP_N,
+            cublasOperation_t::CUBLAS_OP_T,
+        );
+        for _ in 0..ns_steps {
+            let gram_config = match wide {
+                true => gemm(op_t, op_n, g, g, cols, 1.0, cols, cols, 0.0, g),
+                false => gemm(op_n, op_t, g, g, rows, 1.0, cols, cols, 0.0, g),
+            };
+            unsafe { context.blas.gemm(gram_config, &x, &x, &mut gram) }
+                .map_err(cuda_err("cuBLAS GEMM"))?;
+            // poly = b A + c A A
+            stream
+                .memcpy_dtod(&gram, &mut poly)
+                .map_err(cuda_err("device to device copy"))?;
+            unsafe {
+                context.blas.gemm(
+                    gemm(op_n, op_n, g, g, g, c, g, g, b, g),
+                    &gram,
+                    &gram,
+                    &mut poly,
+                )
+            }
+            .map_err(cuda_err("cuBLAS GEMM"))?;
+            // next = a Z + (Z poly | poly Z)
+            stream
+                .memcpy_dtod(&x, &mut next)
+                .map_err(cuda_err("device to device copy"))?;
+            let result = match wide {
+                true => unsafe {
+                    context.blas.gemm(
+                        gemm(op_n, op_n, cols, rows, rows, 1.0, cols, rows, a, cols),
+                        &x,
+                        &poly,
+                        &mut next,
+                    )
+                },
+                false => unsafe {
+                    context.blas.gemm(
+                        gemm(op_n, op_n, cols, rows, cols, 1.0, cols, cols, a, cols),
+                        &poly,
+                        &x,
+                        &mut next,
+                    )
+                },
+            };
+            result.map_err(cuda_err("cuBLAS GEMM"))?;
+            std::mem::swap(&mut x, &mut next);
+        }
+
+        // W <- W - lr (0.2 sqrt(max) X + wd W), with x holding -X.
+        scale_device(
+            &context,
+            &mut self.value,
+            n,
+            1.0 - learning_rate * weight_decay,
+        )?;
+        let shape_scale = 0.2 * (rows.max(cols) as f32).sqrt();
+        axpy_device(
+            &context,
+            &mut self.value,
+            &x,
+            n,
+            learning_rate * shape_scale,
+        )
     }
 
     /// The L2 norm of this parameter's gradient, computed on the device.
@@ -1538,6 +1798,11 @@ impl DeviceParam {
                         .launch(cfg(elements))
                         .map_err(cuda_err("SGD update kernel"))?;
                 },
+                Optimizer::Adam { .. } if self.momentum_only => {
+                    return Err(NetworkError::UnsupportedCuda(
+                        "an Adam step on a weight that holds Muon momentum alone".into(),
+                    ));
+                }
                 Optimizer::Adam {
                     learning_rate,
                     beta1,
@@ -1626,12 +1891,89 @@ impl DeviceParam {
                         .launch(cfg(elements))
                         .map_err(cuda_err("Lion update kernel"))?;
                 },
+                Optimizer::Muon { .. } if self.moments8.is_some() => {
+                    return Err(NetworkError::UnsupportedCuda(
+                        "8-bit optimizer state is for the AdamW group; Muon keeps FP32 momentum"
+                            .into(),
+                    ));
+                }
+                Optimizer::Muon {
+                    learning_rate,
+                    momentum,
+                    nesterov,
+                    ns_steps,
+                    weight_decay,
+                    ..
+                } => self.muon_step(learning_rate, momentum, nesterov, ns_steps, weight_decay)?,
             }
             self.grad_dirty = false;
             Ok(())
         })();
         self.context.guard(result, ());
     }
+}
+
+/// `x *= s` over the first `n` values.
+fn scale_device(
+    context: &GpuContext,
+    x: &mut CudaSlice<f32>,
+    n: usize,
+    s: f32,
+) -> Result<(), NetworkError> {
+    unsafe {
+        context
+            .stream
+            .launch_builder(&context.scale)
+            .arg(x)
+            .arg(&(n as i32))
+            .arg(&s)
+            .launch(cfg(n))
+            .map_err(cuda_err("scaling kernel"))?;
+    }
+    Ok(())
+}
+
+/// `x += alpha * y`, through the SGD kernel.
+fn axpy_device(
+    context: &GpuContext,
+    x: &mut CudaSlice<f32>,
+    y: &CudaSlice<f32>,
+    n: usize,
+    alpha: f32,
+) -> Result<(), NetworkError> {
+    unsafe {
+        context
+            .stream
+            .launch_builder(&context.sgd)
+            .arg(x)
+            .arg(y)
+            .arg(&(n as i32))
+            .arg(&alpha)
+            .launch(cfg(n))
+            .map_err(cuda_err("axpy kernel"))?;
+    }
+    Ok(())
+}
+
+/// The L2 norm of the first `n` values. Synchronizing: host pointer mode.
+fn nrm2_device(context: &GpuContext, x: &CudaSlice<f32>, n: usize) -> Result<f32, NetworkError> {
+    let (pointer, _guard) = x.device_ptr(&context.stream);
+    let mut norm = 0.0f32;
+    let status = unsafe {
+        cublas_sys::cublasSnrm2_v2(
+            *context.blas.handle(),
+            n as i32,
+            pointer as *const f32,
+            1,
+            &mut norm,
+        )
+    };
+    if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        return Err(NetworkError::Cuda(format!(
+            "cuBLAS norm failed: {status:?}"
+        )));
+    }
+    Ok(norm)
 }
 
 /// Attention entry point used by [`MultiHeadAttention`](crate::attention::MultiHeadAttention).
@@ -1936,6 +2278,93 @@ pub(crate) fn act_lhs_transposed<T, O: DevicePtrMut<T>>(
         ldc: out_stride as i32,
     };
     unsafe { act_dispatch(context, config, x, d, narrow, out_narrow, out) }
+}
+
+/// One GEMM of a [`grouped_gemm`] call, in cuBLAS's column-major terms, with
+/// raw device addresses: `C = alpha * op(A) . op(B) + beta * C`.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupedProblem {
+    pub(crate) transa: cublasOperation_t,
+    pub(crate) transb: cublasOperation_t,
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) a: u64,
+    pub(crate) lda: usize,
+    pub(crate) b: u64,
+    pub(crate) ldb: usize,
+    pub(crate) c: u64,
+    pub(crate) ldc: usize,
+}
+
+/// Every problem in one `cublasGemmGroupedBatchedEx` launch: BF16 operands,
+/// FP32 accumulation and a BF16 result (`C = op(A) . op(B)`). This is what
+/// lets a routed layer run all of its experts' GEMMs for one projection as a
+/// single launch, each expert with its own row count. The entry point takes
+/// only one type for all three matrices: an FP32 `C` is
+/// `CUBLAS_STATUS_NOT_SUPPORTED` on cuBLAS 13.1, sm_86.
+///
+/// # Safety
+///
+/// Every address must stay valid until the stream has run the launch, and
+/// each problem must describe its buffers correctly (all three BF16).
+pub(crate) unsafe fn grouped_gemm(
+    context: &GpuContext,
+    problems: &[GroupedProblem],
+) -> Result<(), NetworkError> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let count = problems.len();
+    let int = |f: fn(&GroupedProblem) -> usize| -> Vec<i32> {
+        problems.iter().map(|p| f(p) as i32).collect()
+    };
+    let (m, n, k) = (int(|p| p.m), int(|p| p.n), int(|p| p.k));
+    let (lda, ldb, ldc) = (int(|p| p.lda), int(|p| p.ldb), int(|p| p.ldc));
+    let transa: Vec<_> = problems.iter().map(|p| p.transa).collect();
+    let transb: Vec<_> = problems.iter().map(|p| p.transb).collect();
+    let alphas = vec![1f32; count];
+    let betas = vec![0f32; count];
+    let sizes = vec![1i32; count];
+    // The three pointer arrays are read by the device, so they go up in one
+    // copy; the shapes and scalars are read on the host.
+    let mut pointers = Vec::with_capacity(3 * count);
+    pointers.extend(problems.iter().map(|p| p.a));
+    pointers.extend(problems.iter().map(|p| p.b));
+    pointers.extend(problems.iter().map(|p| p.c));
+    let pointers = context
+        .stream
+        .clone_htod(&pointers)
+        .map_err(cuda_err("grouped GEMM pointer upload"))?;
+    let (base, _guard) = pointers.device_ptr(&context.stream);
+    let array = |index: usize| (base + (index * count * 8) as u64) as *const std::ffi::c_void;
+    let bf16 = cublas_sys::cudaDataType_t::CUDA_R_16BF;
+    unsafe {
+        cublas_sys::cublasGemmGroupedBatchedEx(
+            *context.blas.handle(),
+            transa.as_ptr(),
+            transb.as_ptr(),
+            m.as_ptr(),
+            n.as_ptr(),
+            k.as_ptr(),
+            alphas.as_ptr() as *const _,
+            array(0) as *const *const _,
+            bf16,
+            lda.as_ptr(),
+            array(1) as *const *const _,
+            bf16,
+            ldb.as_ptr(),
+            betas.as_ptr() as *const _,
+            array(2) as *const *mut _,
+            bf16,
+            ldc.as_ptr(),
+            count as i32,
+            sizes.as_ptr(),
+            cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+        )
+        .result()
+    }
+    .map_err(cuda_err("cuBLAS grouped GEMM"))
 }
 
 /// `out[rows, units] = alpha * x[rows, inner] . w[units, inner]^T + beta * out`
@@ -2413,12 +2842,12 @@ mod tests {
         model
             .add_lora(crate::transformer::LoraConfig::new(4))
             .unwrap();
-        let weights = model.blocks[0].attention.query.weight.len();
+        let weights = model.blocks[0].attention().query.weight.len();
         assert!(model.quantize_lora_base().unwrap() > 0);
         assert!(model.has_quantized_base());
         model.to_cuda(0, 8192).unwrap();
         let device = model.blocks[0]
-            .attention
+            .attention()
             .query
             .weight
             .device
@@ -2460,7 +2889,7 @@ mod tests {
         assert!(model.has_quantized_base());
         model.to_cuda(0, 8192).unwrap();
         let device = model.blocks[0]
-            .attention
+            .attention()
             .query
             .weight
             .device
@@ -2489,7 +2918,7 @@ mod tests {
         gpu.set_mixed_precision(mixed);
         gpu.to_cuda(0, 8192).unwrap();
         let ids = [3u32, 8, 1, 5, 2, 7];
-        let before = cpu.blocks[0].attention.query.weight.value.clone();
+        let before = cpu.blocks[0].attention().query.weight.value.clone();
 
         // Two steps, not one. `up` starts at zero, so the first step is the
         // only thing that moves it off zero and the second is the first one
@@ -2509,12 +2938,12 @@ mod tests {
         // The frozen base is the same matrix it started as, on both paths.
         assert_close(
             "frozen base weight",
-            &gpu.blocks[0].attention.query.weight.value.data,
+            &gpu.blocks[0].attention().query.weight.value.data,
             &before.data,
             0.0,
         );
         let adapter = gpu.blocks[0]
-            .attention
+            .attention()
             .query
             .lora
             .as_ref()
@@ -2718,6 +3147,45 @@ mod tests {
         assert_eq!(again2.data, second.data);
     }
 
+    /// 8-bit Adam state chosen before `to_cuda` keeps the pool near the live
+    /// 10 bytes a weight (value, gradient, two 8-bit moments) during and
+    /// after the upload, never the 16 of FP32 moments.
+    #[test]
+    fn eight_bit_state_chosen_before_upload_never_holds_fp32_moments_or_skips_without_device() {
+        use crate::cuda_training::reserved_high_water;
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut model = TransformerLm::builder()
+            .vocab_size(8192)
+            .d_model(512)
+            .n_layers(4)
+            .heads(8, 4, 64)
+            .d_ff(2048)
+            .moe_layers([])
+            .max_seq_len(64)
+            .seed(3)
+            .build()
+            .unwrap();
+        let weights = model.parameter_counts().total as u64;
+        // Asked for before the upload, the 8-bit state replaces each weight's
+        // FP32 moments as it lands: neither the peak nor what stays reserved
+        // reaches the 16 bytes a weight the FP32 state would hold.
+        model.set_8bit_optimizer_state(true).unwrap();
+        crate::cuda_training::release_freed_memory(0).unwrap();
+        reserved_high_water(0).unwrap();
+        model.to_cuda(0, 8192).unwrap();
+        let peak = reserved_high_water(0).unwrap();
+        let reserved = reserved_high_water(0).unwrap();
+        for (what, bytes) in [("peak", peak), ("held", reserved)] {
+            assert!(
+                bytes < weights * 13,
+                "{what}: {} MiB for {weights} weights",
+                bytes >> 20
+            );
+        }
+    }
+
     /// The whole model with 8-bit Adam state trains like the FP32 state on the
     /// device: the losses stay within a few percent over 30 steps.
     #[test]
@@ -2772,6 +3240,107 @@ mod tests {
         let device = gpu.forward_batch(&batch).unwrap().1.expert_loads();
         assert_eq!(host.len(), 1);
         assert_eq!(device, host);
+    }
+
+    /// The grouped expert GEMMs (one launch per projection across all
+    /// experts) train like the per-expert GEMMs they replace, at 16 experts
+    /// with top-4 routing and ragged loads that leave some experts empty, and
+    /// both stay with the host.
+    #[test]
+    fn grouped_expert_gemms_match_the_per_expert_path_or_skip_without_device() {
+        use crate::gpu_model::{GROUPED_PASSES, PER_EXPERT_GEMMS};
+        if !cuda_or_skip() {
+            return;
+        }
+        let batch = [vec![3u32, 8, 1, 5, 2, 7], vec![9, 4, 4, 0, 11, 6]];
+        // SGD, so a parameter's drift is the learning rate times its gradient
+        // error; Adam's first steps are near sign(g) and would flip on noise.
+        let build = || {
+            tiny()
+                .experts(16, 4)
+                .mixed_precision(true)
+                .optimizer(Optimizer::sgd(0.1))
+                .build()
+                .unwrap()
+        };
+        let mut cpu = build();
+        let loads = cpu
+            .forward_batch(&crate::batch::TokenBatch::new(&batch).unwrap())
+            .unwrap()
+            .1
+            .expert_loads();
+        assert_eq!(loads[0].len(), 16);
+        assert!(
+            loads[0].contains(&0.0),
+            "every expert got a token: {loads:?}"
+        );
+
+        let run = |per_expert: bool| {
+            PER_EXPERT_GEMMS.set(per_expert);
+            let mut gpu = build();
+            gpu.to_cuda(0, 8192).unwrap();
+            let device_loads = gpu
+                .forward_batch(&crate::batch::TokenBatch::new(&batch).unwrap())
+                .unwrap()
+                .1
+                .expert_loads();
+            let losses: Vec<f32> = (0..3)
+                .map(|_| gpu.train_step(&batch).unwrap().lm_loss)
+                .collect();
+            PER_EXPERT_GEMMS.set(false);
+            gpu.sync_from_device().unwrap();
+            let params: Vec<Vec<f32>> = gpu
+                .params_mut()
+                .iter()
+                .map(|param| param.value.data.clone())
+                .collect();
+            (device_loads, losses, params)
+        };
+        let (old_loads, old_losses, old_params) = run(true);
+        let before = GROUPED_PASSES.get();
+        let (new_loads, new_losses, new_params) = run(false);
+        // A forward and three steps of forward and backward.
+        assert_eq!(GROUPED_PASSES.get() - before, 7);
+        // BF16 routing may break a near-tie the other way from the host, so
+        // the device loads are checked against the host in FP32.
+        assert_eq!(new_loads, old_loads);
+        assert!(new_loads[0].contains(&0.0));
+        let mut wide = tiny().experts(16, 4).build().unwrap();
+        wide.to_cuda(0, 8192).unwrap();
+        let wide_loads = wide
+            .forward_batch(&crate::batch::TokenBatch::new(&batch).unwrap())
+            .unwrap()
+            .1
+            .expert_loads();
+        let host_loads = tiny()
+            .experts(16, 4)
+            .build()
+            .unwrap()
+            .forward_batch(&crate::batch::TokenBatch::new(&batch).unwrap())
+            .unwrap()
+            .1
+            .expert_loads();
+        assert_eq!(wide_loads, host_loads);
+        let host: Vec<f32> = (0..3)
+            .map(|_| cpu.train_step(&batch).unwrap().lm_loss)
+            .collect();
+        for step in 0..3 {
+            assert!(
+                (new_losses[step] - old_losses[step]).abs() < 1e-2,
+                "step {step}: grouped {} vs per expert {}",
+                new_losses[step],
+                old_losses[step]
+            );
+            assert!(
+                (new_losses[step] - host[step]).abs() < 2e-2,
+                "step {step}: grouped {} vs host {}",
+                new_losses[step],
+                host[step]
+            );
+        }
+        for (index, (new, old)) in new_params.iter().zip(&old_params).enumerate() {
+            assert_close(&format!("parameter {index}"), new, old, 2e-3);
+        }
     }
 
     #[test]
@@ -2900,6 +3469,260 @@ mod tests {
                 &host_param.value.data,
                 1e-3,
             );
+        }
+    }
+
+    /// Muon's Newton-Schulz runs as cuBLAS GEMMs on the device. The tiny
+    /// model has wide (8x16) and tall (32x16, 12x16) hidden matrices, so both
+    /// layouts of the iteration are covered, and the embedding, router and
+    /// gains take the AdamW half.
+    #[test]
+    fn a_muon_step_on_the_device_matches_the_host_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut cpu = tiny()
+            .optimizer(Optimizer::muon(1e-2, 0.1))
+            .build()
+            .unwrap();
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = [vec![3u32, 8, 1, 5, 2, 7], vec![9, 4, 4, 0, 11, 6]];
+
+        for _ in 0..3 {
+            cpu.train_step(&batch).unwrap();
+            gpu.train_step(&batch).unwrap();
+        }
+        gpu.sync_from_device().unwrap();
+
+        let mut hidden = 0;
+        for (index, (device_param, host_param)) in gpu
+            .params_mut()
+            .iter_mut()
+            .zip(cpu.params_mut())
+            .enumerate()
+        {
+            assert_close(
+                &format!("parameter {index}"),
+                &device_param.value.data,
+                &host_param.value.data,
+                1e-4,
+            );
+            let is_hidden = host_param.hidden_matrix;
+            let (host_first, host_second) = host_param.moments().unwrap();
+            let (host_first, host_second) = (host_first.clone(), host_second.clone());
+            let (first, second) = device_param.moments().unwrap();
+            assert_close(
+                &format!("moment1 {index}"),
+                &first.data,
+                &host_first.data,
+                1e-4,
+            );
+            assert_close(
+                &format!("moment2 {index}"),
+                &second.data,
+                &host_second.data,
+                1e-4,
+            );
+            hidden += is_hidden as usize;
+        }
+        assert!(hidden > 0);
+    }
+
+    /// 8-bit state is for the AdamW group; the Muon group keeps its FP32
+    /// momentum, so the two coexist and the model still trains.
+    #[test]
+    fn muon_with_8bit_adam_state_steps_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut full = tiny()
+            .optimizer(Optimizer::muon(1e-2, 0.0))
+            .build()
+            .unwrap();
+        full.to_cuda(0, 8192).unwrap();
+        let mut small = full.clone();
+        small.set_8bit_optimizer_state(true).unwrap();
+        for param in small.params_mut() {
+            if let Some(device) = &param.device {
+                assert_eq!(
+                    device.moments8.is_some(),
+                    !param.hidden_matrix,
+                    "8-bit state on the AdamW group only"
+                );
+            }
+        }
+        let batch = [
+            vec![3u32, 8, 1, 5, 2, 7, 9, 4],
+            vec![9, 4, 4, 0, 11, 6, 2, 1],
+        ];
+        let (mut first, mut last) = (0.0, (0.0, 0.0));
+        for step in 0..30 {
+            let a = full.train_step(&batch).unwrap().lm_loss;
+            let b = small.train_step(&batch).unwrap().lm_loss;
+            if step == 0 {
+                first = a;
+            }
+            last = (a, b);
+        }
+        assert!(
+            last.0 < 0.5 * first,
+            "Muon did not train: {first} to {}",
+            last.0
+        );
+        assert!(
+            (last.1 - last.0).abs() <= 0.05 * last.0 + 0.02,
+            "with 8-bit AdamW state Muon ends at {} against {}",
+            last.1,
+            last.0
+        );
+    }
+
+    fn muon_tiny_on_device() -> TransformerLm {
+        let mut model = tiny()
+            .optimizer(Optimizer::muon(1e-2, 0.0))
+            .build()
+            .unwrap();
+        model.to_cuda(0, 8192).unwrap();
+        model
+    }
+
+    /// The rounding BF16 storage adds to each step is far below what a step
+    /// adds to the momentum, and Newton-Schulz discards scale, so training
+    /// follows the FP32 run.
+    #[test]
+    fn bf16_momentum_tracks_fp32_momentum_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut full = muon_tiny_on_device();
+        let mut narrow = full.clone();
+        narrow.set_bf16_muon_momentum(true).unwrap();
+        // A fresh batch every step from a noisy rule (the next token is
+        // 3t + 1 mod 24 three times in four, else uniform), so nothing can be
+        // memorized and both runs settle at the noise floor, where a 1% band
+        // is meaningful. On memorizable data the loss heads for zero and any
+        // perturbation, rounding or not, moves it by more than 1%.
+        let mut state = 12345u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        let batches: Vec<Vec<Vec<u32>>> = (0..200)
+            .map(|_| {
+                (0..4)
+                    .map(|_| {
+                        let mut token = next() % 24;
+                        (0..16)
+                            .map(|_| {
+                                let current = token;
+                                token = match next() % 4 {
+                                    0 => next() % 24,
+                                    _ => (3 * token + 1) % 24,
+                                };
+                                current
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        // The final loss is the mean over the last 20 steps.
+        let (mut first, mut last) = (0.0, (0.0, 0.0));
+        for step in 0..200 {
+            let batch = &batches[step % batches.len()];
+            let a = full.train_step(batch).unwrap().lm_loss;
+            let b = narrow.train_step(batch).unwrap().lm_loss;
+            if step == 0 {
+                first = a;
+            }
+            if step >= 180 {
+                last.0 += a / 20.0;
+                last.1 += b / 20.0;
+            }
+        }
+        assert!(last.0 < first, "Muon did not train: {first} to {}", last.0);
+        assert!(
+            (last.1 - last.0).abs() <= 0.01 * last.0,
+            "BF16 momentum ends at {} against {} in FP32",
+            last.1,
+            last.0
+        );
+    }
+
+    /// Saved state is FP32 either way: a BF16 run's file restores into an
+    /// FP32 model and back, each time to the BF16 grid it was saved from.
+    #[test]
+    fn bf16_momentum_round_trips_through_a_checkpoint_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let batch = [vec![3u32, 8, 1, 5, 2, 7], vec![9, 4, 4, 0, 11, 6]];
+        let mut model = muon_tiny_on_device();
+        model.set_bf16_muon_momentum(true).unwrap();
+        for _ in 0..3 {
+            model.train_step(&batch).unwrap();
+        }
+        let path = std::env::temp_dir().join("rusting_brain_bf16_momentum.bin");
+        model.save_optimizer_state(&path).unwrap();
+        let mut fp32 = muon_tiny_on_device();
+        fp32.load_optimizer_state(&path).unwrap();
+        let mut narrow = muon_tiny_on_device();
+        narrow.set_bf16_muon_momentum(true).unwrap();
+        narrow.load_optimizer_state(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut hidden = 0;
+        for ((from, fp32), narrow) in model
+            .params_mut()
+            .iter_mut()
+            .zip(fp32.params_mut())
+            .zip(narrow.params_mut())
+        {
+            let is_hidden = from.hidden_matrix;
+            let saved = from.moments().unwrap().0.clone();
+            assert_eq!(&saved, fp32.moments().unwrap().0);
+            assert_eq!(&saved, narrow.moments().unwrap().0);
+            if is_hidden {
+                assert!(saved.data.iter().any(|&value| value != 0.0));
+                hidden += 1;
+            }
+        }
+        assert!(hidden > 0);
+        // And the restored BF16 model keeps training.
+        narrow.train_step(&batch).unwrap();
+    }
+
+    #[test]
+    fn bf16_momentum_takes_half_the_bytes_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut full = muon_tiny_on_device();
+        let mut narrow = full.clone();
+        narrow.set_bf16_muon_momentum(true).unwrap();
+        let mut hidden = 0;
+        for (a, b) in full.params_mut().iter().zip(narrow.params_mut()) {
+            let (Some(a_device), Some(b_device)) = (&a.device, &b.device) else {
+                continue;
+            };
+            let (wide, slim) = (a_device.momentum_bytes(), b_device.momentum_bytes());
+            match a.hidden_matrix {
+                true => {
+                    assert_eq!(wide, 4 * a.value.data.len());
+                    assert_eq!(slim, 2 * a.value.data.len());
+                    hidden += 1;
+                }
+                false => assert_eq!(wide, slim, "the AdamW group is untouched"),
+            }
+        }
+        assert!(hidden > 0);
+        // And back to FP32.
+        narrow.set_bf16_muon_momentum(false).unwrap();
+        for param in narrow.params_mut() {
+            if let (true, Some(device)) = (param.hidden_matrix, &param.device) {
+                assert_eq!(device.momentum_bytes(), 4 * param.value.data.len());
+            }
         }
     }
 
@@ -3038,6 +3861,90 @@ mod tests {
         }
     }
 
+    /// ProRes factors on both blocks, the dense one and the routed one: the
+    /// forward pass, a training step with and without recomputed activations,
+    /// and a cached decode all have to agree with the host.
+    #[test]
+    fn residual_scales_on_the_device_match_the_host_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let scales = [0.5, 0.25];
+        let ids = [3u32, 8, 1, 5, 2, 7];
+        for checkpoint in [false, true] {
+            let mut cpu = tiny().build().unwrap();
+            cpu.set_residual_scales(&scales).unwrap();
+            let mut gpu = cpu.clone();
+            if checkpoint {
+                gpu.set_checkpoint([0, 1]);
+            }
+            gpu.to_cuda(0, 8192).unwrap();
+
+            let (host_logits, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+            let (device_logits, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+            assert_close("logits", &device_logits.data, &host_logits.data, 1e-3);
+
+            let mut host_decoder = cpu.decoder();
+            let mut device_decoder = gpu.decoder();
+            for turn in [&ids[..4], &ids[4..5]] {
+                host_decoder.feed(turn).unwrap();
+                device_decoder.feed(turn).unwrap();
+                assert_close(
+                    "decoded logits",
+                    device_decoder.logits().unwrap(),
+                    host_decoder.logits().unwrap(),
+                    1e-3,
+                );
+            }
+            drop(device_decoder);
+
+            let host = cpu.train_step(&[&ids[..]]).unwrap();
+            let device = gpu.train_step(&[&ids[..]]).unwrap();
+            gpu.sync_from_device().unwrap();
+            assert!((host.total() - device.total()).abs() < 1e-3);
+            for (index, (device_param, host_param)) in
+                gpu.params_mut().iter().zip(cpu.params_mut()).enumerate()
+            {
+                assert_close(
+                    &format!("checkpoint {checkpoint}, parameter {index}"),
+                    &device_param.value.data,
+                    &host_param.value.data,
+                    1e-3,
+                );
+            }
+        }
+
+        // BF16 activations: the scaled model still tracks the host, and the
+        // factors are not silently dropped (unit scales land far from it).
+        let mut cpu = tiny().mixed_precision(true).build().unwrap();
+        let mut gpu = cpu.clone();
+        cpu.set_residual_scales(&scales).unwrap();
+        gpu.to_cuda(0, 8192).unwrap();
+        let (host_logits, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+        let (unscaled, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+        gpu.set_residual_scales(&scales).unwrap();
+        let (device_logits, _) = gpu.forward_train(&[&ids[..]]).unwrap();
+        assert_close("BF16 logits", &device_logits.data, &host_logits.data, 5e-3);
+        let gap = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(gap(&unscaled.data, &host_logits.data) > 2e-2);
+
+        let batch = crate::batch::TokenBatch::new(&[ids]).unwrap();
+        cpu.zero_grad();
+        gpu.zero_grad();
+        cpu.accumulate_step(&batch).unwrap();
+        gpu.accumulate_step(&batch).unwrap();
+        let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+        assert!(
+            (device - host).abs() <= 2e-2 * host,
+            "BF16 gradient norm: {device} on the device vs {host} on the host"
+        );
+    }
+
     /// Recomputing both blocks in the backward pass, the routed one included,
     /// must train exactly like keeping their activations.
     #[test]
@@ -3097,8 +4004,8 @@ mod tests {
         gpu.to_cuda(0, 8192).unwrap();
         let ids = [3u32, 8, 1, 5];
 
-        let mut host_caches = cpu.new_kv_caches();
-        let mut device_caches = gpu.new_kv_caches();
+        let mut host_caches = cpu.new_mixer_states();
+        let mut device_caches = gpu.new_mixer_states();
         let host = cpu.forward_cached(&ids, &mut host_caches).unwrap();
         let device = gpu.forward_cached(&ids, &mut device_caches).unwrap();
 

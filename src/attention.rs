@@ -13,23 +13,44 @@ use serde::{Deserialize, Serialize};
 /// Growable key/value history for one attention layer.
 ///
 /// Keys and values are stored post-RoPE and post-projection, laid out
-/// `[position, kv_heads * head_dim]`, so a decode step appends one row and the
-/// attention math reads the whole buffer unchanged.
+/// `[entry, kv_heads * head_dim]`, so a decode step appends one row and the
+/// attention math reads the whole buffer unchanged. Each entry keeps its
+/// absolute position: a token that skipped the layer (depth routing) or was
+/// padding has no entry, and the positions after it keep their place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KvCache {
     keys: Vec<f32>,
     values: Vec<f32>,
     width: usize,
     length: usize,
+    /// Positions dropped from the front by a windowed layer: no entry is
+    /// below it.
+    dropped: usize,
+    /// The position of each entry, ascending.
+    positions: Vec<usize>,
+    /// The positions a window needs before the next query, from the last
+    /// [`keep_last`](Self::keep_last).
+    keep: usize,
+    /// Positions kept past `keep`, so a cut of up to that many stays
+    /// in the cache.
+    slack: usize,
+}
+
+/// Rows a windowed prefill takes at a time: the cache holds at most the
+/// window and one chunk.
+const PREFILL_CHUNK: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// The most entries any cache held since a test reset it.
+    static PEAK_STORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl KvCache {
     pub fn new(kv_heads: usize, head_dim: usize) -> Self {
         Self {
-            keys: Vec::new(),
-            values: Vec::new(),
             width: kv_heads * head_dim,
-            length: 0,
+            ..Self::default()
         }
     }
 
@@ -41,7 +62,8 @@ impl KvCache {
             keys: Vec::with_capacity(width * positions),
             values: Vec::with_capacity(width * positions),
             width,
-            length: 0,
+            positions: Vec::with_capacity(positions),
+            ..Self::default()
         }
     }
 
@@ -55,35 +77,152 @@ impl KvCache {
         self.length == 0
     }
 
+    /// Entries held: [`len`](Self::len) less the dropped and skipped
+    /// positions.
+    pub fn stored(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// The absolute position of each entry, ascending.
+    pub fn positions(&self) -> &[usize] {
+        &self.positions
+    }
+
     /// Keeps the first `positions` positions and drops the rest, so a caller
     /// can take back tokens it fed, such as rejected speculative ones.
+    ///
+    /// Positions a windowed layer already dropped cannot come back: once it
+    /// dropped any, a cut other than to zero or to the whole length panics.
+    /// Check [`can_truncate_to`](Self::can_truncate_to) first.
     pub fn truncate(&mut self, positions: usize) {
+        if positions == 0 {
+            return self.clear();
+        }
+        assert!(
+            self.can_truncate_to(positions),
+            "a windowed KV cache dropped its first {} positions and cannot be cut to {positions}",
+            self.dropped
+        );
         self.length = self.length.min(positions);
-        self.keys.truncate(self.length * self.width);
-        self.values.truncate(self.length * self.width);
+        self.cut_entries(self.positions.partition_point(|&at| at < positions));
+    }
+
+    /// Keeps the first `entries` entries.
+    fn cut_entries(&mut self, entries: usize) {
+        self.positions.truncate(entries);
+        self.keys.truncate(entries * self.width);
+        self.values.truncate(entries * self.width);
+    }
+
+    /// Whether [`truncate`](Self::truncate) can cut to `positions`: zero,
+    /// the whole length or more, or anything before the cache dropped a
+    /// position. Once a window dropped any, the next query after a cut would
+    /// need keys that are gone.
+    pub fn can_truncate_to(&self, positions: usize) -> bool {
+        positions == 0
+            || self.dropped == 0
+            || positions >= self.length
+            || self.dropped + self.keep <= positions
+    }
+
+    /// Keeps `positions` more than the window needs, so that a cut of up to
+    /// that many, such as a rejected speculative draft, stays in the cache.
+    pub fn set_slack(&mut self, positions: usize) {
+        self.slack = positions;
     }
 
     pub fn clear(&mut self) {
         self.keys.clear();
         self.values.clear();
+        self.positions.clear();
         self.length = 0;
+        self.dropped = 0;
+    }
+
+    /// Positions dropped from the front; no entry is below it.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Drops every entry but those of the latest `positions` positions.
+    // ponytail: shifts the buffer down each step, O(window) a token; a ring
+    // buffer if decode with a long window shows up in a profile.
+    fn keep_last(&mut self, positions: usize) {
+        self.keep = positions;
+        let cut = self.length.saturating_sub(positions + self.slack);
+        if cut <= self.dropped {
+            return;
+        }
+        self.dropped = cut;
+        let excess = self.positions.partition_point(|&at| at < cut);
+        self.keys.drain(..excess * self.width);
+        self.values.drain(..excess * self.width);
+        self.positions.drain(..excess);
+    }
+
+    /// Advances `rows` positions without entries: the tokens there skipped
+    /// this layer (depth routing), so no later query reads them, while the
+    /// positions after them keep their place.
+    pub(crate) fn skip(&mut self, rows: usize) {
+        self.length += rows;
     }
 
     /// Appends one or more positions worth of keys and values.
     pub fn append(&mut self, keys: &Matrix, values: &Matrix) -> Result<(), NetworkError> {
+        self.append_valid(keys, values, &[])
+    }
+
+    /// [`append`](Self::append) of the rows of `keys` and `values` not in
+    /// `invalid` (ascending, counted from the first row): the others take
+    /// their positions without an entry.
+    pub(crate) fn append_valid(
+        &mut self,
+        keys: &Matrix,
+        values: &Matrix,
+        invalid: &[usize],
+    ) -> Result<(), NetworkError> {
         if keys.cols != self.width || values.cols != self.width {
             return Err(NetworkError::InvalidConfig(format!(
                 "kv cache expected {} columns, got {} keys and {} values",
                 self.width, keys.cols, values.cols
             )));
         }
-
-        self.keys.extend_from_slice(&keys.data);
-        self.values.extend_from_slice(&values.data);
+        if invalid.is_empty() {
+            self.keys.extend_from_slice(&keys.data);
+            self.values.extend_from_slice(&values.data);
+            self.positions.extend(self.length..self.length + keys.rows);
+        } else {
+            for row in (0..keys.rows).filter(|row| invalid.binary_search(row).is_err()) {
+                self.keys.extend_from_slice(keys.row(row));
+                self.values.extend_from_slice(values.row(row));
+                self.positions.push(self.length + row);
+            }
+        }
         self.length += keys.rows;
+        #[cfg(test)]
+        PEAK_STORED.set(PEAK_STORED.get().max(self.positions.len()));
         Ok(())
     }
 
+    /// Appends a carried chunk computed elsewhere (the device): the keys and
+    /// values of its rows not in `invalid`, then drops what a `window` no
+    /// longer reads, as [`MultiHeadAttention::forward_train_carried`] does.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn append_chunk(
+        &mut self,
+        keys: &Matrix,
+        values: &Matrix,
+        invalid: &[usize],
+        window: Option<usize>,
+    ) -> Result<(), NetworkError> {
+        self.append_valid(keys, values, invalid)?;
+        if let Some(window) = window {
+            self.keep_last(window - 1);
+        }
+        Ok(())
+    }
+
+    /// Keys of the entries, `[stored, kv_heads * head_dim]`.
     pub fn keys(&self) -> &[f32] {
         &self.keys
     }
@@ -111,6 +250,24 @@ pub struct AttentionCache {
     probabilities: Vec<Matrix>,
     merged: Matrix,
     seq_len: usize,
+    /// Set by [`MultiHeadAttention::forward_train_carried`], which leaves
+    /// `keys`, `values` and `probabilities` empty: one entry per sequence.
+    carried: Option<Vec<CarriedKeys>>,
+}
+
+/// One sequence of a carried chunk: the history it read, its cached keys and
+/// values with the chunk's own last, and per head the weights over them.
+#[derive(Clone, Debug)]
+struct CarriedKeys {
+    /// Absolute position of the chunk's first row.
+    offset: usize,
+    /// The chunk's rows that took an entry, in order.
+    own: Vec<usize>,
+    /// `[kv, kv_heads * head_dim]`, the entries of `own` the last.
+    keys: Matrix,
+    values: Matrix,
+    /// `[head][seq_len, kv]`.
+    probabilities: Vec<Matrix>,
 }
 
 /// Everything the backward pass needs from a cross-attention forward pass.
@@ -163,6 +320,10 @@ pub struct MultiHeadAttention {
     /// Defaults to true on load, for the same reason `causal` does.
     #[serde(default = "causal_by_default")]
     rope_enabled: bool,
+    /// Sliding-window attention: a query at position `i` reads keys at
+    /// `i - window + 1 ..= i` only. `None` reads the whole prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window: Option<usize>,
 }
 
 pub(crate) fn causal_by_default() -> bool {
@@ -206,6 +367,7 @@ impl MultiHeadAttention {
             head_dim,
             causal: true,
             rope_enabled: true,
+            window: None,
         })
     }
 
@@ -272,6 +434,31 @@ impl MultiHeadAttention {
         self.rope_enabled
     }
 
+    /// Limits every query to the `window` latest keys, its own included. See
+    /// the `window` field.
+    pub fn set_window(&mut self, window: Option<usize>) {
+        assert!(
+            window.is_none() || self.causal,
+            "a sliding window needs a causal layer"
+        );
+        assert_ne!(
+            window,
+            Some(0),
+            "an attention window holds at least one key"
+        );
+        self.window = window;
+    }
+
+    pub fn window(&self) -> Option<usize> {
+        self.window
+    }
+
+    /// The first key position a query at `position` reads.
+    fn first_key(&self, position: usize) -> usize {
+        self.window
+            .map_or(0, |window| (position + 1).saturating_sub(window))
+    }
+
     pub fn d_model(&self) -> usize {
         self.query.in_features()
     }
@@ -323,7 +510,7 @@ impl MultiHeadAttention {
         let mut merged = Matrix::new(input.rows, self.num_heads * self.head_dim);
 
         for head in 0..self.num_heads {
-            let scores = self.head_scores_batched(&queries, &keys, head, seq_len);
+            let scores = self.head_scores_batched(&queries, &keys, head, seq_len, layout.valid);
             self.accumulate_head_output_batched(&scores, &values, head, seq_len, &mut merged);
             probabilities.push(scores);
         }
@@ -340,8 +527,188 @@ impl MultiHeadAttention {
                 probabilities,
                 merged,
                 seq_len,
+                carried: None,
             },
         ))
+    }
+
+    /// [`forward_train`](Self::forward_train) for the next chunk of each
+    /// sequence: `states[s]` holds sequence `s`'s history and takes the
+    /// chunk's keys, as [`forward_cached`](Self::forward_cached) would. An
+    /// invalid row is neither a query nor a key (a hole). The history is a
+    /// constant: [`backward`](Self::backward) sends it no gradient.
+    // ponytail: per-row loops over the history, not `sgemm`; the host is the
+    // reference here, a device carry is what a long run wants.
+    pub(crate) fn forward_train_carried(
+        &self,
+        input: &Matrix,
+        layout: Layout<'_>,
+        states: &mut [&mut KvCache],
+    ) -> Result<(Matrix, AttentionCache), NetworkError> {
+        layout.check(input.rows)?;
+        let seq_len = layout.seq_len(input.rows);
+        if !self.causal || states.len() * seq_len != input.rows {
+            return Err(NetworkError::InvalidConfig(format!(
+                "a carried chunk needs a causal layer and one state per sequence, got {} for {}",
+                states.len(),
+                input.rows / seq_len.max(1)
+            )));
+        }
+        let width = self.num_kv_heads * self.head_dim;
+        let mut queries = Matrix::new(input.rows, self.num_heads * self.head_dim);
+        let mut merged = Matrix::new(input.rows, self.num_heads * self.head_dim);
+        let mut carried = Vec::with_capacity(states.len());
+        for (sequence, cache) in states.iter_mut().enumerate() {
+            let start = sequence * seq_len;
+            let rows = Matrix::from_vec(
+                seq_len,
+                input.cols,
+                input.data[start * input.cols..(start + seq_len) * input.cols].to_vec(),
+            );
+            let offset = cache.len();
+            let (part_queries, keys, values) = self.project(&rows, offset)?;
+            let invalid: Vec<usize> = (0..seq_len)
+                .filter(|&row| !layout.is_valid(start + row))
+                .collect();
+            cache.append_valid(&keys, &values, &invalid)?;
+            let mut part = Matrix::new(seq_len, merged.cols);
+            let mut probabilities = Vec::with_capacity(self.num_heads);
+            for head in 0..self.num_heads {
+                let mut scores = self.head_scores(
+                    &part_queries,
+                    cache.keys(),
+                    width,
+                    head,
+                    offset,
+                    cache.dropped(),
+                    cache.positions(),
+                )?;
+                for &row in &invalid {
+                    scores.row_mut(row).fill(0.0);
+                }
+                self.accumulate_head_output(&scores, cache.values(), width, head, &mut part);
+                probabilities.push(scores);
+            }
+            let kv = cache.stored();
+            carried.push(CarriedKeys {
+                offset,
+                own: (0..seq_len)
+                    .filter(|row| invalid.binary_search(row).is_err())
+                    .collect(),
+                keys: Matrix::from_vec(kv, width, cache.keys().to_vec()),
+                values: Matrix::from_vec(kv, width, cache.values().to_vec()),
+                probabilities,
+            });
+            if let Some(window) = self.window {
+                cache.keep_last(window - 1);
+            }
+            let span = start * merged.cols..(start + seq_len) * merged.cols;
+            queries.data[span.clone()].copy_from_slice(&part_queries.data);
+            merged.data[span].copy_from_slice(&part.data);
+        }
+
+        let output = self.output.forward(&merged);
+        Ok((
+            output,
+            AttentionCache {
+                input: input.clone(),
+                queries,
+                keys: Matrix::new(0, 0),
+                values: Matrix::new(0, 0),
+                probabilities: Vec::new(),
+                merged,
+                seq_len,
+                carried: Some(carried),
+            },
+        ))
+    }
+
+    /// [`backward`](Self::backward) of [`forward_train_carried`](Self::forward_train_carried).
+    fn backward_carried(
+        &mut self,
+        cache: &AttentionCache,
+        carried: &[CarriedKeys],
+        grad_output: &Matrix,
+    ) -> Result<Matrix, NetworkError> {
+        let (rows, seq_len, head_dim) = (cache.input.rows, cache.seq_len, self.head_dim);
+        let scale = self.scale();
+        let grad_merged = self.output.backward(&cache.merged, grad_output);
+        let mut grad_queries = Matrix::new(rows, self.num_heads * head_dim);
+        let mut grad_keys = Matrix::new(rows, self.num_kv_heads * head_dim);
+        let mut grad_values = Matrix::new(rows, self.num_kv_heads * head_dim);
+        for (sequence, part) in carried.iter().enumerate() {
+            let start = sequence * seq_len;
+            let kv = part.keys.rows;
+            // History rows before the chunk's own: constants, no gradient.
+            let history = kv - part.own.len();
+            for head in 0..self.num_heads {
+                let query_base = head * head_dim;
+                let kv_base = (head / self.group_size()) * head_dim;
+                for row in 0..seq_len {
+                    let weights = part.probabilities[head].row(row);
+                    let upstream = &grad_merged.row(start + row)[query_base..][..head_dim];
+                    let mut grad_scores: Vec<f32> = (0..kv)
+                        .map(|key| {
+                            crate::matrix::dot(
+                                upstream,
+                                &part.values.row(key)[kv_base..][..head_dim],
+                            )
+                        })
+                        .collect();
+                    let mean = crate::matrix::dot(weights, &grad_scores);
+                    for (slot, &weight) in grad_scores.iter_mut().zip(weights) {
+                        *slot = weight * (*slot - mean) * scale;
+                    }
+                    let query = cache.queries.row(start + row)[query_base..][..head_dim].to_vec();
+                    for (key, (&weight, &grad)) in weights.iter().zip(&grad_scores).enumerate() {
+                        if weight == 0.0 {
+                            continue;
+                        }
+                        let key_row = &part.keys.row(key)[kv_base..][..head_dim];
+                        for (g, &k) in grad_queries.row_mut(start + row)[query_base..][..head_dim]
+                            .iter_mut()
+                            .zip(key_row)
+                        {
+                            *g += grad * k;
+                        }
+                        if key >= history {
+                            let own = start + part.own[key - history];
+                            for (g, &q) in grad_keys.row_mut(own)[kv_base..][..head_dim]
+                                .iter_mut()
+                                .zip(&query)
+                            {
+                                *g += grad * q;
+                            }
+                            for (g, &u) in grad_values.row_mut(own)[kv_base..][..head_dim]
+                                .iter_mut()
+                                .zip(upstream)
+                            {
+                                *g += weight * u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.rope_enabled {
+            let offsets: Vec<usize> = carried.iter().map(|part| part.offset).collect();
+            self.rope
+                .apply_at(&mut grad_queries, self.num_heads, &offsets, -1.0)?;
+            self.rope
+                .apply_at(&mut grad_keys, self.num_kv_heads, &offsets, -1.0)?;
+        }
+        let mut grad_input = self.query.backward(&cache.input, &grad_queries);
+        let from_keys = self.key.backward(&cache.input, &grad_keys);
+        let from_values = self.value.backward(&cache.input, &grad_values);
+        for ((slot, k), v) in grad_input
+            .data
+            .iter_mut()
+            .zip(&from_keys.data)
+            .zip(&from_values.data)
+        {
+            *slot += k + v;
+        }
+        Ok(grad_input)
     }
 
     /// Incremental forward pass against a cache.
@@ -361,15 +728,33 @@ impl MultiHeadAttention {
                     .into(),
             ));
         }
+        if self.window.is_some() && input.rows > PREFILL_CHUNK {
+            let cols = input.cols;
+            let mut output = Vec::new();
+            for rows in input.data.chunks(PREFILL_CHUNK * cols) {
+                let part = Matrix::from_vec(rows.len() / cols, cols, rows.to_vec());
+                output.extend(self.forward_cached(&part, cache)?.data);
+            }
+            return Ok(Matrix::from_vec(
+                input.rows,
+                output.len() / input.rows,
+                output,
+            ));
+        }
         let position_offset = cache.len();
         let (queries, keys, values) = self.project(input, position_offset)?;
         cache.append(&keys, &values)?;
 
-        let history = cache.len();
         let width = keys.cols;
 
+        // The device kernel reads a whole dense history; a window or a
+        // routed layer's gaps take the host math below.
         #[cfg(feature = "cuda")]
-        if let Some(context) = self.gpu_context() {
+        if let Some(context) = self
+            .gpu_context()
+            .filter(|_| self.window.is_none() && cache.stored() == cache.len())
+        {
+            let history = cache.len();
             let cached_keys = Matrix::from_vec(history, width, cache.keys().to_vec());
             let cached_values = Matrix::from_vec(history, width, cache.values().to_vec());
             let (_, merged) = crate::gpu_transformer::attention_heads(
@@ -397,9 +782,13 @@ impl MultiHeadAttention {
                 width,
                 head,
                 position_offset,
-                history,
-            );
+                cache.dropped(),
+                cache.positions(),
+            )?;
             self.accumulate_head_output(&scores, cache.values(), width, head, &mut merged);
+        }
+        if let Some(window) = self.window {
+            cache.keep_last(window - 1);
         }
 
         Ok(self.output.forward(&merged))
@@ -414,6 +803,9 @@ impl MultiHeadAttention {
         cache: &AttentionCache,
         grad_output: &Matrix,
     ) -> Result<Matrix, NetworkError> {
+        if let Some(carried) = &cache.carried {
+            return self.backward_carried(cache, carried, grad_output);
+        }
         let rows = cache.input.rows;
         let seq_len = cache.seq_len;
         let head_dim = self.head_dim;
@@ -1003,6 +1395,7 @@ impl MultiHeadAttention {
         keys: &Matrix,
         head: usize,
         seq_len: usize,
+        valid: Option<&[bool]>,
     ) -> Matrix {
         let head_dim = self.head_dim;
         let query_base = head * head_dim;
@@ -1050,12 +1443,28 @@ impl MultiHeadAttention {
             .par_chunks_mut(seq_len)
             .enumerate()
             .for_each(|(row, weights)| {
-                let visible = if self.causal {
-                    row % seq_len + 1
-                } else {
-                    seq_len
-                };
-                softmax(&mut weights[..visible]);
+                let position = row % seq_len;
+                let is_valid = |row: usize| valid.is_none_or(|valid| valid[row]);
+                // An invalid row is no query: its weights, and so its output,
+                // are zero.
+                if !is_valid(row) {
+                    weights.fill(0.0);
+                    return;
+                }
+                let visible = if self.causal { position + 1 } else { seq_len };
+                let first = self.first_key(position);
+                // An invalid row is no key either. A valid query always reads
+                // itself, so the row keeps a finite maximum.
+                if valid.is_some() {
+                    let start = row - position;
+                    for (key, weight) in weights.iter_mut().enumerate().take(visible).skip(first) {
+                        if !is_valid(start + key) {
+                            *weight = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                softmax(&mut weights[first..visible]);
+                weights[..first].fill(0.0);
                 weights[visible..].fill(0.0);
             });
 
@@ -1110,13 +1519,15 @@ impl MultiHeadAttention {
         }
     }
 
-    /// Softmaxed attention weights for one head, `[queries, history]`.
+    /// Softmaxed attention weights for one head, `[queries, entries]`.
     ///
     /// Row `i` describes the query at absolute position
-    /// `position_offset + i`, which may attend to every key up to and including
-    /// its own position. Masked entries are left at zero rather than set to
-    /// `-inf` and exponentiated, so the causal structure is in the loop bounds
-    /// and cannot be softened by a numerical accident.
+    /// `position_offset + i`, which may attend to every entry from its
+    /// window's first position up to and including its own; `positions`
+    /// holds each entry's. Masked entries are left at zero rather than set
+    /// to `-inf` and exponentiated, so the causal structure is in the loop
+    /// bounds and cannot be softened by a numerical accident.
+    #[allow(clippy::too_many_arguments)]
     fn head_scores(
         &self,
         queries: &Matrix,
@@ -1124,29 +1535,38 @@ impl MultiHeadAttention {
         key_cols: usize,
         head: usize,
         position_offset: usize,
-        history: usize,
-    ) -> Matrix {
+        dropped: usize,
+        positions: &[usize],
+    ) -> Result<Matrix, NetworkError> {
         let head_dim = self.head_dim;
         let query_base = head * head_dim;
         let kv_base = (head / self.group_size()) * head_dim;
         let scale = self.scale();
 
-        let mut scores = Matrix::new(queries.rows, history);
+        let mut scores = Matrix::new(queries.rows, positions.len());
         for query in 0..queries.rows {
             let query_row = &queries.row(query)[query_base..query_base + head_dim];
-            let visible = position_offset + query + 1;
-            debug_assert!(visible <= history);
+            let position = position_offset + query;
+            let first = self.first_key(position);
+            if first < dropped {
+                return Err(NetworkError::InvalidConfig(format!(
+                    "a query at position {position} needs keys its window cache dropped \
+                     (the first {dropped})"
+                )));
+            }
+            let first = positions.partition_point(|&at| at < first);
+            let visible = positions.partition_point(|&at| at <= position);
 
             let row = scores.row_mut(query);
-            for (key, slot) in row.iter_mut().enumerate().take(visible) {
+            for (key, slot) in row.iter_mut().enumerate().take(visible).skip(first) {
                 let base = key * key_cols + kv_base;
                 let key_row = &keys[base..base + head_dim];
                 *slot = crate::matrix::dot(query_row, key_row) * scale;
             }
-            softmax(&mut row[..visible]);
+            softmax(&mut row[first..visible]);
         }
 
-        scores
+        Ok(scores)
     }
 
     /// `merged[:, head] += probabilities * V_head`.
@@ -1358,6 +1778,170 @@ mod tests {
                     "token {token}: {actual} vs {expected}"
                 );
             }
+        }
+    }
+
+    fn windowed(window: usize) -> MultiHeadAttention {
+        let mut layer = attention(4, 2);
+        layer.set_window(Some(window));
+        layer
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be cut")]
+    fn a_window_cache_that_dropped_positions_refuses_a_cut_into_its_history() {
+        // Window 3, five fed then two: seven positions, the last two kept.
+        let attention = windowed(3);
+        let mut cache = KvCache::new(2, 4);
+        for rows in [5, 2] {
+            let input = Matrix::from_vec(rows, 8, (0..rows * 8).map(|i| i as f32 * 0.1).collect());
+            attention.forward_cached(&input, &mut cache).unwrap();
+        }
+        assert!(cache.dropped() > 0);
+        assert!(!cache.can_truncate_to(6) && cache.can_truncate_to(7) && cache.can_truncate_to(0));
+        cache.truncate(6);
+    }
+
+    /// A cache trimmed for window 3 handed to a window-5 layer: the query
+    /// needs keys that are gone, which is an error, not a panic.
+    #[test]
+    fn a_wider_window_on_a_trimmed_cache_is_an_error() {
+        let mut cache = KvCache::new(2, 4);
+        let input = |rows: usize| Matrix::from_vec(rows, 8, vec![0.1; rows * 8]);
+        windowed(3).forward_cached(&input(5), &mut cache).unwrap();
+        assert!(cache.dropped() > 0);
+        let error = windowed(5)
+            .forward_cached(&input(1), &mut cache)
+            .unwrap_err();
+        assert!(error.to_string().contains("dropped"), "{error}");
+    }
+
+    #[test]
+    #[should_panic(expected = "causal")]
+    fn a_bidirectional_layer_takes_no_window() {
+        let mut attention = attention(4, 2);
+        attention.set_causal(false);
+        attention.set_window(Some(2));
+    }
+
+    #[test]
+    fn a_window_as_long_as_the_sequence_is_plain_attention() {
+        let plain = attention(4, 2);
+        let layer = windowed(6);
+        // Two sequences of 6, so the window also has to respect the boundary.
+        let input = inputs(12, 8);
+        let layout = Layout {
+            seq_len: Some(6),
+            valid: None,
+        };
+        let (expected, _) = plain.forward_train(&input, layout).unwrap();
+        let (actual, _) = layer.forward_train(&input, layout).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_token_outside_the_window_changes_nothing() {
+        let layer = windowed(3);
+        let input = inputs(6, 8);
+        let mut changed = input.clone();
+        changed.row_mut(0).iter_mut().for_each(|x| *x += 0.5);
+
+        let (before, cache) = layer.forward_train(&input, Layout::default()).unwrap();
+        let (after, _) = layer.forward_train(&changed, Layout::default()).unwrap();
+        // Position 2 still reads position 0; position 3 on is past it.
+        assert_ne!(before.row(2), after.row(2));
+        for row in 3..6 {
+            assert_eq!(before.row(row), after.row(row), "row {row}");
+        }
+        for head in &cache.probabilities {
+            for query in 0..6 {
+                for key in 0..6 {
+                    let inside = key <= query && query - key < 3;
+                    assert_eq!(head.row(query)[key] > 0.0, inside, "{query} {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_row_is_not_a_key() {
+        let layer = attention(4, 2);
+        let input = inputs(5, 8);
+        let mut changed = input.clone();
+        changed.row_mut(2).iter_mut().for_each(|x| *x -= 0.7);
+        let valid = [true, true, false, true, true];
+        let layout = Layout {
+            seq_len: None,
+            valid: Some(&valid),
+        };
+
+        let (before, cache) = layer.forward_train(&input, layout).unwrap();
+        let (after, _) = layer.forward_train(&changed, layout).unwrap();
+        assert!(before.row(2).iter().all(|&x| x == 0.0));
+        assert_eq!(before, after);
+        for head in &cache.probabilities {
+            for query in 0..5 {
+                assert_eq!(head.row(query)[2], 0.0, "query {query}");
+            }
+        }
+
+        // Nothing flows back into the invalid row either.
+        let mut layer = layer;
+        let grad = inputs(5, 8);
+        let grad_input = layer.backward(&cache, &grad).unwrap();
+        assert!(grad_input.row(2).iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn cached_window_attention_matches_the_batch_forward() {
+        let layer = windowed(3);
+        let sequence = inputs(9, 8);
+        let (expected, _) = layer.forward_train(&sequence, Layout::default()).unwrap();
+
+        // A prompt longer than the window, then one token at a time.
+        let mut cache = KvCache::new(2, 4);
+        let prompt = Matrix::from_vec(5, 8, sequence.data[..5 * 8].to_vec());
+        let output = layer.forward_cached(&prompt, &mut cache).unwrap();
+        let mut outputs = output.data;
+        assert!(cache.keys().len() <= 2 * cache.width);
+        for token in 5..sequence.rows {
+            let step = Matrix::from_vec(1, 8, sequence.row(token).to_vec());
+            outputs.extend(layer.forward_cached(&step, &mut cache).unwrap().data);
+            assert_eq!(cache.len(), token + 1);
+            assert!(cache.keys().len() <= 2 * cache.width);
+            assert!(cache.values().len() <= 2 * cache.width);
+        }
+        for (i, (actual, expected)) in outputs.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{i}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    /// A windowed prompt goes in chunks: the cache never holds more than
+    /// the window and one chunk, and the output is the batch forward's.
+    #[test]
+    fn a_long_windowed_prompt_prefills_in_chunks() {
+        let rope = Rope::new(4, 1024, 10000.0).unwrap();
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut layer = MultiHeadAttention::new(8, 4, 2, 4, rope, &mut rng).unwrap();
+        layer.set_window(Some(3));
+        let sequence = inputs(600, 8);
+        let (expected, _) = layer.forward_train(&sequence, Layout::default()).unwrap();
+        let mut cache = KvCache::new(2, 4);
+        PEAK_STORED.set(0);
+        let output = layer.forward_cached(&sequence, &mut cache).unwrap();
+        assert!(
+            PEAK_STORED.get() <= 2 + PREFILL_CHUNK,
+            "held {} entries",
+            PEAK_STORED.get()
+        );
+        for (i, (actual, expected)) in output.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{i}: {actual} vs {expected}"
+            );
         }
     }
 

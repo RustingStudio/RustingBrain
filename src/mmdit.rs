@@ -1257,7 +1257,7 @@ fn quantize_dense(layer: &mut Dense, grouped: bool) {
 /// stacked weight first, as a grouped one would.
 fn store(layer: &mut Dense, precision: Precision, grouped: bool) {
     match precision {
-        Precision::F32 => {}
+        Precision::F32 | Precision::Bf16 => {}
         Precision::Q8 => quantize_dense(layer, grouped),
         Precision::Fp8 if grouped => layer.quantize_fp8(),
         Precision::Fp8 => layer.quantize(),

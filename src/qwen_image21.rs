@@ -458,13 +458,9 @@ extern "C" __global__ void narrow_cols(void*out,const float*x,int rows,int strid
             let module = context
                 .stream
                 .context()
-                .load_module(
-                    compile_ptx(&format!("{SHARED}{KERNELS}")).map_err(|error| {
-                        NetworkError::Cuda(format!(
-                            "Qwen-Image 2.1 kernel compilation failed: {error}"
-                        ))
-                    })?,
-                )
+                .load_module(compile_ptx(&format!("{SHARED}{KERNELS}")).map_err(|error| {
+                    NetworkError::Cuda(format!("Qwen-Image 2.1 kernel compilation failed: {error}"))
+                })?)
                 .map_err(cuda_err("Qwen-Image 2.1 module loading"))?;
             let get = |name: &str| {
                 module
@@ -579,7 +575,16 @@ extern "C" __global__ void narrow_cols(void*out,const float*x,int rows,int strid
             let mut x = gpu.upload(&model.image_in.forward(latents)?.data)?;
             for (block, kept) in self.blocks.iter().zip(&prepared.kept) {
                 let kept = Some((kept, prepared.rows));
-                self.block(&gpu, block, &mut x, image_rows, &modulation, tables, kept, &[])?;
+                self.block(
+                    &gpu,
+                    block,
+                    &mut x,
+                    image_rows,
+                    &modulation,
+                    tables,
+                    kept,
+                    &[],
+                )?;
             }
             let hidden = gpu.download(&x)?;
             model.finish(Matrix::from_vec(image_rows, self.dim, hidden), &time)
@@ -884,6 +889,9 @@ mod tests {
         if let Some(out) = env("RB_QWEN_IMAGE_OUT") {
             crate::vae::save_png(&image, out).unwrap();
         }
-        assert!(spread.is_finite() && spread > 0.05, "a flat or broken picture");
+        assert!(
+            spread.is_finite() && spread > 0.05,
+            "a flat or broken picture"
+        );
     }
 }

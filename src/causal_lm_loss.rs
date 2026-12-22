@@ -28,12 +28,16 @@ impl CausalLmLoss {
 
 /// Language-modelling loss plus every MoE layer's auxiliary losses.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct TotalLoss {
     pub lm_loss: f32,
     /// Sum of the load-balancing and z-losses over all MoE layers, plus the
-    /// LM head's z-loss in a training step, each already weighted by its
-    /// configured coefficient.
+    /// LM head's z-loss and the weighted MTP loss in a training step, each
+    /// already weighted by its configured coefficient.
     pub auxiliary_loss: f32,
+    /// The MTP head's cross-entropy, unweighted, averaged over its depths.
+    /// 0 when the model has no head or the step skipped it.
+    pub mtp_loss: f32,
 }
 
 impl TotalLoss {
@@ -332,6 +336,7 @@ mod tests {
         let total = TotalLoss {
             lm_loss: 2.0,
             auxiliary_loss: 0.25,
+            mtp_loss: 0.0,
         };
         assert!((total.total() - 2.25).abs() < 1e-6);
     }

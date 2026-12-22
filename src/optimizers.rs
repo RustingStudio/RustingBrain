@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[non_exhaustive]
 pub enum Optimizer {
     Sgd {
         learning_rate: f32,
@@ -40,6 +41,30 @@ pub enum Optimizer {
         beta2: f32,
         /// Decoupled weight decay, as on [`Optimizer::Adam`].
         weight_decay: f32,
+    },
+    /// Muon on every [`Param`] flagged `hidden_matrix`, AdamW on the rest.
+    ///
+    /// A hidden matrix keeps one momentum buffer `B <- momentum * B + G`, takes
+    /// `G + momentum * B` (Nesterov) or `B`, orthogonalizes it with
+    /// [`newton_schulz`](crate::muon::newton_schulz) and moves by
+    /// `learning_rate * (0.2 * sqrt(max(rows, cols)) * X + weight_decay * W)`.
+    /// The `0.2 * sqrt(max)` factor matches the update RMS to AdamW's ("Muon is
+    /// Scalable for LLM Training"), so both groups share the learning rate,
+    /// the schedule and the weight decay. Every other parameter takes
+    /// [`Optimizer::Adam`] with `beta1`, `beta2`, `epsilon` and the same rate
+    /// and decay.
+    ///
+    /// A dense [`Network`](crate::network::Network) has no hidden-matrix flags
+    /// and takes the AdamW half everywhere.
+    Muon {
+        learning_rate: f32,
+        momentum: f32,
+        nesterov: bool,
+        ns_steps: usize,
+        weight_decay: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
     },
 }
 
@@ -104,6 +129,42 @@ impl Optimizer {
         }
     }
 
+    /// Muon with momentum 0.95, Nesterov, five Newton-Schulz steps, and an
+    /// AdamW half at betas 0.9 / 0.95 and epsilon 1e-8.
+    pub fn muon(learning_rate: f32, weight_decay: f32) -> Self {
+        Self::Muon {
+            learning_rate,
+            momentum: 0.95,
+            nesterov: true,
+            ns_steps: 5,
+            weight_decay,
+            beta1: 0.9,
+            beta2: 0.95,
+            epsilon: 1e-8,
+        }
+    }
+
+    /// The AdamW half of [`Optimizer::Muon`]; any other optimizer as it is.
+    pub(crate) fn adam_half(&self) -> Self {
+        match *self {
+            Self::Muon {
+                learning_rate,
+                weight_decay,
+                beta1,
+                beta2,
+                epsilon,
+                ..
+            } => Self::Adam {
+                learning_rate,
+                beta1,
+                beta2,
+                epsilon,
+                weight_decay,
+            },
+            _ => self.clone(),
+        }
+    }
+
     /// Replaces the learning rate and keeps everything else.
     ///
     /// This is what a schedule should assign. Building a fresh
@@ -113,14 +174,18 @@ impl Optimizer {
         match self {
             Self::Sgd { learning_rate }
             | Self::Adam { learning_rate, .. }
-            | Self::Lion { learning_rate, .. } => *learning_rate = rate,
+            | Self::Lion { learning_rate, .. }
+            | Self::Muon { learning_rate, .. } => *learning_rate = rate,
         }
     }
 
     /// The same optimizer with its weight decay set to zero.
     pub(crate) fn without_weight_decay(&self) -> Self {
         let mut optimizer = self.clone();
-        if let Self::Adam { weight_decay, .. } | Self::Lion { weight_decay, .. } = &mut optimizer {
+        if let Self::Adam { weight_decay, .. }
+        | Self::Lion { weight_decay, .. }
+        | Self::Muon { weight_decay, .. } = &mut optimizer
+        {
             *weight_decay = 0.0;
         }
         optimizer
@@ -131,7 +196,8 @@ impl Optimizer {
         match self {
             Self::Sgd { learning_rate }
             | Self::Adam { learning_rate, .. }
-            | Self::Lion { learning_rate, .. } => *learning_rate,
+            | Self::Lion { learning_rate, .. }
+            | Self::Muon { learning_rate, .. } => *learning_rate,
         }
     }
 }

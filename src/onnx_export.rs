@@ -570,7 +570,16 @@ pub fn export_transformer(
 
     for block in &model.blocks {
         let normed = rms_norm(&mut graph, &block.attention_norm, &hidden);
-        let attended = attention(&mut graph, &block.attention, seq_len, &normed);
+        let mixer = match &block.mixer {
+            crate::Mixer::Attention(mixer) => mixer,
+            other => {
+                return Err(NetworkError::InvalidConfig(format!(
+                    "a {:?} mixer has no ONNX export yet; only Attention layers export",
+                    other.kind()
+                )));
+            }
+        };
+        let attended = attention(&mut graph, mixer, seq_len, &normed);
         hidden = graph.op("Add", &[&hidden, &attended], "residual", &[]);
 
         let normed = rms_norm(&mut graph, &block.feed_forward_norm, &hidden);
@@ -731,6 +740,27 @@ mod tests {
         assert!(tiny_language_model(true).save_onnx(&path, 13).is_err());
     }
 
+    #[test]
+    fn an_mla_model_is_refused_naming_the_mixer() {
+        let model = TransformerLm::builder()
+            .vocab_size(16)
+            .d_model(8)
+            .n_layers(2)
+            .heads(4, 2, 4)
+            .d_ff(16)
+            .moe_layers([])
+            .mixers([crate::MixerKind::Attention, crate::MixerKind::Mla])
+            .mla(crate::MlaConfig::new(2, 4, 4, 8, 6))
+            .max_seq_len(12)
+            .seed(7)
+            .build()
+            .unwrap();
+        let path = std::env::temp_dir().join(format!("rb_mla_{}.onnx", std::process::id()));
+
+        let error = model.save_onnx(&path, 4).unwrap_err().to_string();
+        assert!(error.contains("Mla"), "{error}");
+    }
+
     /// The check that matters: another runtime reads the file and agrees with
     /// [`Network::predict`] to a float's worth of precision.
     #[cfg(feature = "onnx")]
@@ -784,7 +814,7 @@ mod tests {
                 // the forward pass have to agree without it.
                 let mut model = tiny_language_model(true);
                 for block in &mut model.blocks {
-                    block.attention.set_causal(false);
+                    block.attention_mut().set_causal(false);
                 }
                 model
             },

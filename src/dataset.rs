@@ -603,7 +603,7 @@ impl Dataset {
     /// A flipped photograph of a cat is still a photograph of a cat, so the
     /// mirrored copy keeps its target and the model sees twice the data for
     /// the price of one decode. Rows are the flat layout
-    /// [`from_image_folder`](Dataset::from_image_folder) produces — plane after
+    /// `from_image_folder` produces — plane after
     /// plane, each plane row-major of `width` pixels — so an RGB image flips
     /// correctly with the same `width` as a grayscale one.
     ///
@@ -1125,7 +1125,7 @@ impl BatchSource for DatasetStream<'_> {
 /// Random crops and rotations, drawn afresh for every batch of every epoch.
 ///
 /// Wraps any [`BatchSource`] of images in the flat layout
-/// [`from_image_folder`](Dataset::from_image_folder) produces — plane after
+/// `from_image_folder` produces — plane after
 /// plane, each plane row-major — and hands out a transformed copy of each
 /// batch. The targets pass through untouched.
 ///

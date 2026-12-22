@@ -1089,7 +1089,7 @@ impl State {
         encoder: &ComputeCommandEncoderRef,
         net: &mut Network,
     ) -> Result<(), NetworkError> {
-        let optimizer = net.optimizer.clone();
+        let optimizer = net.optimizer.adam_half();
         if matches!(optimizer, Optimizer::Adam { .. }) {
             net.adam_step += 1;
         }

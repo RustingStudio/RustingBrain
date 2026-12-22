@@ -70,6 +70,10 @@ const KERNELS: &str = r#"
 #define FA_D    64
 #define FA_ROW  72
 #define NEG_INF (-3.0e38f)
+// The log-sum-exp of a query row that `valid` marks as padding: every
+// probability rebuilt from it is `exp(score - DEAD_LSE) = 0`, so the backward
+// kernels need no other test for it.
+#define DEAD_LSE (3.0e38f)
 
 // BF16 is the top 16 bits of an FP32 under round-to-nearest-even. Doing the
 // rounding by hand keeps NVRTC away from <cuda_bf16.h> and the include path it
@@ -360,7 +364,8 @@ template<int D> __device__ __forceinline__ void flash_fwd(
     float* __restrict__ lse,
     int q_len, int kv_len, int q_width, int kv_width, int query_width,
     int key_base, int value_base, int group,
-    int lse_head_stride, float scale, int causal)
+    int lse_head_stride, float scale, int causal,
+    const int* __restrict__ valid, int window)
 {
   extern __shared__ unsigned short smem[];
   unsigned short* ks = smem;                      // [key][dim]
@@ -413,10 +418,22 @@ template<int D> __device__ __forceinline__ void flash_fwd(
   const int shift = causal ? causal - 1 : 0;
   const int key_tiles = ((kv_len + 63) >> 6) - 1;
   const int last = causal ? min((qt*64 + 63 + shift) >> 6, key_tiles) : key_tiles;
+  // A window of `window` keys, zero for none, ends query row r at key
+  // r + shift and starts it at r + shift - window + 1, so the tiles before
+  // the first row's start are skipped.
+  const int first = window ? max(qt*64 + shift - window + 1, 0) >> 6 : 0;
+  // Tiles that hold padding keys or cross a window's start are partly masked
+  // anywhere, not only on the diagonal.
+  const bool mask_all = window || valid;
+  // Whether query row `row` may not read key `key`.
+  auto dead = [&](int row, int key) {
+    return key >= kv_len || (causal && key > row + shift)
+        || (window && key <= row + shift - window) || (valid && !valid[kv_seq + key]);
+  };
   // The value tile streams in under the score matmul and the softmax, the
   // next key tile under the value matmul.
-  load_tile<D>(ks, kvp, kv_seq, kv_width, key_base + kv, 0, kv_len); cp_commit();
-  for (int kt=0; kt<=last; ++kt) {
+  load_tile<D>(ks, kvp, kv_seq, kv_width, key_base + kv, first, kv_len); cp_commit();
+  for (int kt=first; kt<=last; ++kt) {
     __syncthreads();                // every warp is done with the last value tile
     load_tile<D>(vs, kvp, kv_seq, kv_width, value_base + kv, kt, kv_len); cp_commit();
     cp_wait<1>(); __syncthreads();  // key tile kt has landed
@@ -443,15 +460,15 @@ template<int D> __device__ __forceinline__ void flash_fwd(
     // mask - the last one in training, up to two with a shift - and only the
     // last can hold keys past the end of a sequence whose length is not a
     // multiple of 64.
-    if (kt == last || (causal && kt*64 + 63 > qt*64 + shift)) {
-      const int see_a = causal ? row_a + shift : kv_len, see_b = causal ? row_b + shift : kv_len;
+    // A window or padding can mask keys in any tile.
+    if (mask_all || kt == last || (causal && kt*64 + 63 > qt*64 + shift)) {
       #pragma unroll
       for (int n=0;n<8;++n) {
         int key = kt*64 + n*8 + t*2;
-        if (key   > see_a || key   >= kv_len) s[n][0]=NEG_INF;
-        if (key+1 > see_a || key+1 >= kv_len) s[n][1]=NEG_INF;
-        if (key   > see_b || key   >= kv_len) s[n][2]=NEG_INF;
-        if (key+1 > see_b || key+1 >= kv_len) s[n][3]=NEG_INF;
+        if (dead(row_a, key))   s[n][0]=NEG_INF;
+        if (dead(row_a, key+1)) s[n][1]=NEG_INF;
+        if (dead(row_b, key))   s[n][2]=NEG_INF;
+        if (dead(row_b, key+1)) s[n][3]=NEG_INF;
       }
     }
 
@@ -515,8 +532,12 @@ template<int D> __device__ __forceinline__ void flash_fwd(
     }
   }
 
-  float inv_a = l_a>0.f ? 1.f/l_a : 0.f;
-  float inv_b = l_b>0.f ? 1.f/l_b : 0.f;
+  // A padding query reads nothing: its output is zero and its log-sum-exp
+  // zeroes every probability the backward pass rebuilds for it.
+  const bool pad_a = valid && row_a < q_len && !valid[seq_base + row_a];
+  const bool pad_b = valid && row_b < q_len && !valid[seq_base + row_b];
+  float inv_a = l_a>0.f && !pad_a ? 1.f/l_a : 0.f;
+  float inv_b = l_b>0.f && !pad_b ? 1.f/l_b : 0.f;
   // `out` is read by the output projection and by its weight-gradient GEMM and
   // by nothing else, so it is stored in whatever width those operands want.
   const size_t obase = seq_base*(size_t)query_width + h*D;
@@ -534,8 +555,8 @@ template<int D> __device__ __forceinline__ void flash_fwd(
   }
   if (t == 0) {
     float* p = lse + (size_t)h*lse_head_stride + seq_base;
-    if (row_a < q_len) p[row_a]=m_a+__logf(l_a);
-    if (row_b < q_len) p[row_b]=m_b+__logf(l_b);
+    if (row_a < q_len) p[row_a]=pad_a ? DEAD_LSE : m_a+__logf(l_a);
+    if (row_b < q_len) p[row_b]=pad_b ? DEAD_LSE : m_b+__logf(l_b);
   }
 }
 // Row dot product of the attention output with its gradient, which is the
@@ -576,7 +597,8 @@ template<int D> __device__ __forceinline__ void flash_dq(
     unsigned short* __restrict__ grad_q,
     int q_len, int kv_len, int q_width, int kv_width, int query_width,
     int key_base, int value_base, int group,
-    int lse_head_stride, float scale, int causal)
+    int lse_head_stride, float scale, int causal,
+    const int* __restrict__ valid, int window)
 {
   extern __shared__ unsigned short smem[];
   unsigned short* ks = smem;                        // [key][dim]
@@ -630,7 +652,14 @@ template<int D> __device__ __forceinline__ void flash_dq(
     for (int i=0;i<4;++i) acc[n][i]=0.f;
 
   const int last = causal ? qt : ((kv_len + 63) >> 6) - 1;
-  for (int ktile=0; ktile<=last; ++ktile) {
+  // As in the forward pass, with no shift: training only.
+  const int first = window ? max(qt*64 - window + 1, 0) >> 6 : 0;
+  const bool mask_all = window || valid;
+  auto dead = [&](int row, int key) {
+    return key >= kv_len || (causal && key > row)
+        || (window && key <= row - window) || (valid && !valid[kv_seq + key]);
+  };
+  for (int ktile=first; ktile<=last; ++ktile) {
     __syncthreads();
     for (int i = threadIdx.x*2; i < 64*D; i += 256) {
       int r = (unsigned)i / D, c = (unsigned)i % D;
@@ -665,14 +694,14 @@ template<int D> __device__ __forceinline__ void flash_dq(
       }
     }
 
-    if (ktile == last) {
+    if (mask_all || ktile == last) {
       #pragma unroll
       for (int n=0;n<8;++n) {
         int key = ktile*64 + n*8 + t*2;
-        if ((causal && key   > row_a) || key   >= kv_len) s[n][0]=NEG_INF;
-        if ((causal && key+1 > row_a) || key+1 >= kv_len) s[n][1]=NEG_INF;
-        if ((causal && key   > row_b) || key   >= kv_len) s[n][2]=NEG_INF;
-        if ((causal && key+1 > row_b) || key+1 >= kv_len) s[n][3]=NEG_INF;
+        if (dead(row_a, key))   s[n][0]=NEG_INF;
+        if (dead(row_a, key+1)) s[n][1]=NEG_INF;
+        if (dead(row_b, key))   s[n][2]=NEG_INF;
+        if (dead(row_b, key+1)) s[n][3]=NEG_INF;
       }
     }
 
@@ -733,7 +762,8 @@ template<int D> __device__ __forceinline__ void flash_dkv(
     unsigned short* __restrict__ grad_kv,
     int q_len, int kv_len, int q_width, int kv_width, int query_width,
     int key_base, int value_base, int group,
-    int lse_head_stride, float scale, int causal)
+    int lse_head_stride, float scale, int causal,
+    const int* __restrict__ valid, int window)
 {
   extern __shared__ unsigned short smem[];
   // Both tiles query-major; the products that want them dimension-major read
@@ -784,8 +814,16 @@ template<int D> __device__ __forceinline__ void flash_dkv(
     #pragma unroll
     for (int i=0;i<4;++i) { dk[n][i]=0.f; dv[n][i]=0.f; }
 
+  // Queries past the window of every key in the tile read none of it. A
+  // padding key is read by no query.
+  const int end = window ? min(tiles, ((jt*64 + 63 + window - 1) >> 6) + 1) : tiles;
+  const bool live_a = key_a < kv_len && (!valid || valid[kv_seq + key_a]);
+  const bool live_b = key_b < kv_len && (!valid || valid[kv_seq + key_b]);
+  auto sees = [&](int qi, int key, bool live) {
+    return live && qi < q_len && (!causal || qi >= key) && (!window || qi - key < window);
+  };
   for (int hq = kvh*group; hq < (kvh+1)*group; ++hq) {
-    for (int it = causal ? jt : 0; it < tiles; ++it) {
+    for (int it = causal ? jt : 0; it < end; ++it) {
       __syncthreads();
       for (int i = threadIdx.x*2; i < 64*D; i += 256) {
         int r = (unsigned)i / D, c = (unsigned)i % D;
@@ -842,10 +880,10 @@ template<int D> __device__ __forceinline__ void flash_dkv(
           int q0 = it*64 + col, q1 = q0 + 1;
           float l0 = lse_s[col], l1 = lse_s[col+1];
           float d0 = del_s[col], d1 = del_s[col+1];
-          float p0 = ((!causal || q0 >= key_a) && q0 < q_len) ? __expf(st[n][0]*scale-l0) : 0.f;
-          float p1 = ((!causal || q1 >= key_a) && q1 < q_len) ? __expf(st[n][1]*scale-l1) : 0.f;
-          float p2 = ((!causal || q0 >= key_b) && q0 < q_len) ? __expf(st[n][2]*scale-l0) : 0.f;
-          float p3 = ((!causal || q1 >= key_b) && q1 < q_len) ? __expf(st[n][3]*scale-l1) : 0.f;
+          float p0 = sees(q0, key_a, live_a) ? __expf(st[n][0]*scale-l0) : 0.f;
+          float p1 = sees(q1, key_a, live_a) ? __expf(st[n][1]*scale-l1) : 0.f;
+          float p2 = sees(q0, key_b, live_b) ? __expf(st[n][2]*scale-l0) : 0.f;
+          float p3 = sees(q1, key_b, live_b) ? __expf(st[n][3]*scale-l1) : 0.f;
           st[n][0]=p0; st[n][1]=p1; st[n][2]=p2; st[n][3]=p3;
           dpt[n][0]=p0*(dpt[n][0]-d0); dpt[n][1]=p1*(dpt[n][1]-d1);
           dpt[n][2]=p2*(dpt[n][2]-d0); dpt[n][3]=p3*(dpt[n][3]-d1);
@@ -902,13 +940,16 @@ template<int D> __device__ __forceinline__ void flash_dkv(
 // two blocks, and 25% slower, so the bound holds it there.
 // Queries come from `q` and keys and values from `kv`, `q_len` and `kv_len`
 // per sequence: self-attention passes one fused buffer as both, with equal
-// lengths, and cross-attention passes two.
+// lengths, and cross-attention passes two. `valid`, null for none, flags
+// sequence `b`'s padding rows at `b * len + row`, for self-attention only;
+// `window` limits each query to that many latest keys, zero for none.
 #define FLASH_ARGS \
     int q_len, int kv_len, int q_width, int kv_width, int query_width, \
-    int key_base, int value_base, int group, int lse_head_stride, float scale, int causal
+    int key_base, int value_base, int group, int lse_head_stride, float scale, int causal, \
+    const int* __restrict__ valid, int window
 #define FLASH_PASS \
     q_len, kv_len, q_width, kv_width, query_width, key_base, value_base, group, \
-    lse_head_stride, scale, causal
+    lse_head_stride, scale, causal, valid, window
 #define FLASH_WIDTH(W) \
 extern "C" __global__ __launch_bounds__(128) void flash_attention_fwd_##W( \
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ kv, \

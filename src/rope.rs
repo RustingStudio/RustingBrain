@@ -35,6 +35,7 @@ pub struct Rope {
 /// exhaustive, so a new kind waits for the next major version.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "rope_type", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RopeScaling {
     /// Every position divided by `factor`.
     Linear { factor: f32 },
@@ -213,6 +214,25 @@ impl Rope {
         seq_len: usize,
     ) -> Result<(), NetworkError> {
         self.rotate(tensor, heads, 0, seq_len, -1.0)
+    }
+
+    /// Rotates a packed batch of `offsets.len()` equal sequences, sequence `s`
+    /// starting at position `offsets[s]`; `sign` -1 is the backward pass.
+    pub(crate) fn apply_at(
+        &self,
+        tensor: &mut Matrix,
+        heads: usize,
+        offsets: &[usize],
+        sign: f32,
+    ) -> Result<(), NetworkError> {
+        let cols = tensor.cols;
+        let seq_len = tensor.rows / offsets.len().max(1);
+        for (data, &offset) in tensor.data.chunks_mut(seq_len * cols).zip(offsets) {
+            let mut part = Matrix::from_vec(seq_len, cols, data.to_vec());
+            self.rotate(&mut part, heads, offset, seq_len, sign)?;
+            data.copy_from_slice(&part.data);
+        }
+        Ok(())
     }
 
     /// The `cos` table, `[max_seq_len, head_dim / 2]`.

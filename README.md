@@ -3,8 +3,15 @@
 A deep-learning library in Rust, from a two-layer XOR network up to a
 300M-parameter transformer language model trained on one desktop GPU.
 
-No Python in the loop, no C++ build step, no framework runtime. The CUDA
+The CPU and CUDA paths need no Python or C++ build step. The CUDA
 kernels are compiled at startup by NVRTC and the rest is Rust.
+
+## New in 6.1
+
+Language models can combine Gated DeltaNet, multi-head latent attention
+and local attention in one decoder. The trainer also supports shared blocks
+with learned depth routing, n-gram memory and multi-token prediction.
+The experimental `xla` backend supports a subset of dense attention models.
 
 ## Speed
 
@@ -130,10 +137,16 @@ cargo run --release --features cuda --example bench_train_step -- 4 1024 cuda
 
 The rest are in [examples/](examples).
 
-## Scope
+## Roadmap and testing
 
-One machine, one GPU. Encoder-decoder models, multi-GPU and distributed
-training are not implemented and are not planned.
+Training currently runs on one machine with a CPU or a single accelerator.
+Multi-GPU and distributed training are planned. We develop on a single GPU
+and are looking for volunteers to test early builds on larger systems.
+If you can help, [open an issue](https://github.com/RustingStudio/RustingBrain/issues/new)
+with your GPU models, GPU count and whether you have access to multiple machines.
+
+The language model trainer currently supports decoder-only models.
+Encoder-decoder training is unavailable.
 
 ## License
 

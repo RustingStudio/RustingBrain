@@ -233,11 +233,11 @@ struct SingleTape {
 
 /// An adapter factor's device mirror.
 fn resident(param: &Param) -> Result<&DeviceParam, NetworkError> {
-    param.device.as_ref().ok_or_else(not_resident)
+    param.device.as_deref().ok_or_else(not_resident)
 }
 
 fn resident_mut(param: &mut Param) -> Result<&mut DeviceParam, NetworkError> {
-    param.device.as_mut().ok_or_else(not_resident)
+    param.device.as_deref_mut().ok_or_else(not_resident)
 }
 
 fn not_resident() -> NetworkError {

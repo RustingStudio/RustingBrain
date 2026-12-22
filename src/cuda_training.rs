@@ -59,6 +59,16 @@ extern "C" __global__ void cast_act(void*dst,const float*src,int n,int narrow){
   int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)store_act(dst,i,src[i],narrow);
 }
 
+// MLA's head layout shuffles: for every row and each of `groups` groups,
+// `len` values from `src` to `dst`, each side with its own row stride, start
+// and group stride. A source group stride of 0 broadcasts one slice into every
+// group; `add` accumulates instead of overwriting.
+extern "C" __global__ void strided_copy(void*dst,const void*src,int rows,int groups,int len,int ds,int doff,int dg,int ss,int soff,int sg,int dn,int sn,int add){
+  size_t i=(size_t)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(size_t)rows*groups*len)return;
+  int e=i%len;int g=(i/len)%groups;size_t r=i/((size_t)len*groups);
+  size_t d=r*ds+doff+(size_t)g*dg+e;float v=load_act(src,r*ss+soff+(size_t)g*sg+e,sn);
+  if(add)v+=load_act(dst,d,dn);store_act(dst,d,v,dn);
+}
 extern "C" __global__ void bias_act(float *x,const float*b,int rows,int cols,int act){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<rows*cols){float v=x[i]+b[i%cols];if(act==1)v=v>0?v:0;else if(act==2)v=1.f/(1.f+expf(-v));else if(act==3)v=tanhf(v);else if(act==4)v=v/(1.f+expf(-v));x[i]=v;}}
 // bias_act for SiLU or none, a float4 a thread: rows of `cols4` float4s.
 extern "C" __global__ void bias_act4(float4*x,const float4*b,int n4,int cols4,int act){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n4){float4 v=x[i],c=b[i%cols4];v.x+=c.x;v.y+=c.y;v.z+=c.z;v.w+=c.w;if(act==4){v.x/=1.f+expf(-v.x);v.y/=1.f+expf(-v.y);v.z/=1.f+expf(-v.z);v.w/=1.f+expf(-v.w);}x[i]=v;}}
@@ -533,6 +543,18 @@ extern "C" __global__ void mask_padding(float*s,const int*slots,int rows,int col
   int r=i/cols,j=i-(long)r*cols,q=r%queries,seq=(r/queries)%sequences;
   if(j!=offset+q&&slots[(long)j*sequences+seq]==0)s[i]=-3.0e38f;
 }
+// Window and padding for the softmax over scores `[heads, sequences, queries,
+// cols]`, query q of a block at position `offset + q`. Without `lse`, before
+// the softmax: a key past the query's `window` (zero for none) or a padding
+// key (`valid`, null for none, `seq * cols + key`) goes to -3e38. With `lse`,
+// after it: a padding query's row is zeroed and its log-sum-exp set so high
+// that the probabilities rebuilt from it are zero too.
+extern "C" __global__ void attention_mask(float*s,float*lse,const int*valid,int rows,int cols,int queries,int sequences,int offset,int window){
+  long i=(long)blockIdx.x*blockDim.x+threadIdx.x;if(i>=(long)rows*cols)return;
+  int r=i/cols,j=i-(long)r*cols,q=r%queries,seq=(r/queries)%sequences;
+  if(lse){if(valid&&!valid[(long)seq*queries+q]){s[i]=0.f;if(j==0)lse[r]=3.0e38f;}return;}
+  if((window&&j<=offset+q-window)||(valid&&!valid[(long)seq*cols+j]))s[i]=-3.0e38f;
+}
 extern "C" __global__ void attention_softmax_lse(float*s,float*lse,int rows,int cols,int causal,int queries,int offset){
   int lane=threadIdx.x%WARP,warps=blockDim.x/WARP;
   int stride=gridDim.x*warps;
@@ -581,13 +603,16 @@ extern "C" __global__ void attention_softmax_lse(float*s,float*lse,int rows,int 
 #define DECODE_CHUNK 64
 #define DECODE_GROUP 8
 #define DECODE_THREADS 256
-extern "C" __global__ void decode_attention(const float*q,const void*kv,float*partial,const int*slots,int history,int queries,int sequences,int q_width,int kv_width,int head_dim,int group,int key_base,int value_base,float scale,int narrow){
+// `window`, zero for none, limits each row to its `window` latest positions;
+// grid chunk z then reads chunk `skip + z`, `skip` the chunks before every
+// row's window.
+extern "C" __global__ void decode_attention(const float*q,const void*kv,float*partial,const int*slots,int history,int queries,int sequences,int q_width,int kv_width,int head_dim,int group,int key_base,int value_base,float scale,int narrow,int window,int skip){
   __shared__ float s[DECODE_GROUP][DECODE_CHUNK];
   __shared__ float red[DECODE_GROUP][2];
   __shared__ float part[DECODE_GROUP*DECODE_THREADS];
   int kvh=blockIdx.x,row=blockIdx.y,chunk=blockIdx.z,chunks=gridDim.z,heads=gridDim.x*group;
   int seq=row%sequences,seen=history-queries+row/sequences+1;
-  int first=chunk*DECODE_CHUNK,count=min(DECODE_CHUNK,seen-first);
+  int first=(skip+chunk)*DECODE_CHUNK,count=min(DECODE_CHUNK,seen-first);
   int lane=threadIdx.x%WARP,warp=threadIdx.x/WARP;
   long row_stride=(long)sequences*kv_width;
   q+=(long)row*q_width+kvh*group*head_dim;
@@ -602,7 +627,7 @@ extern "C" __global__ void decode_attention(const float*q,const void*kv,float*pa
       for(int i=sub;i<head_dim;i+=per){float key=load_act(kv,kp+i,narrow);
         #pragma unroll
         for(int g=0;g<DECODE_GROUP;g++)if(g<group)d[g]+=q[g*head_dim+i]*key;}}
-    bool live=p<count&&slots[(long)(first+p)*sequences+seq];
+    bool live=p<count&&slots[(long)(first+p)*sequences+seq]&&(!window||first+p>=seen-window);
     #pragma unroll
     for(int g=0;g<DECODE_GROUP;g++){float x=d[g];
       for(int o=per/2;o>0;o>>=1)x+=__shfl_xor_sync(0xffffffff,x,o);
@@ -653,6 +678,96 @@ extern "C" __global__ void decode_attention_merge(const float*partial,void*out,i
   float sum=0.f,acc=0.f;
   for(int c=0;c<chunks;c++){const float*p=in+c*(head_dim+2);float w=__expf(p[0]-m);sum+=w*p[1];acc+=w*p[2+t];}
   store_act(out,(size_t)seq*query_width+head*head_dim+t,acc/sum,narrow);
+}
+// Absorbed MLA decode, split over the history: block (head, chunk, row), 256
+// threads, chunk `c` the positions `[c * span, (c + 1) * span)` the row sees.
+// A cache row is the position's normed latent `C` (`rank`) then its rotated
+// `k_r` (`rope`), BF16 when `narrow`, rows position-major over `sequences`.
+// `q` rows are `[q_n; q_r]` a head, `q_r` rotated. Scores are
+// `(q_n W_UK) . C + q_r . k_r`, padding slots masked. A block walks its chunk
+// in tiles of MLA_TILE scores with a running maximum and leaves
+// `[max, sum, sum of p C]` (`rank + 2`) in `partial`; `mla_decode_merge`
+// combines the chunks and lifts the mix through `W_UV`. `absorbed_in` holds
+// `q_n W_UK` per (row, head) from `mla_absorb`; when null each block absorbs
+// the query itself, once a chunk, as 6.0 did.
+#define MLA_TILE 256
+// Block (head, row), 256 threads: `absorbed[row, head] = q_n W_UK`, once a
+// query for every chunk of `mla_decode`.
+extern "C" __global__ void mla_absorb(const float*q,const float*key_up,float*absorbed,int content,int rope,int rank,int q_width){
+  int h=blockIdx.x,heads=gridDim.x,row=blockIdx.y;
+  const float*qn=q+(long)row*q_width+h*(content+rope);
+  float*out=absorbed+(long)(row*heads+h)*rank;
+  for(int j=threadIdx.x;j<rank;j+=blockDim.x){float a=0.f;
+    for(int c=0;c<content;c++)a+=qn[c]*key_up[(long)(h*content+c)*rank+j];out[j]=a;}
+}
+extern "C" __global__ void mla_decode(const float*q,const float*key_up,const float*absorbed_in,const void*cache,const int*slots,float*partial,int history,int queries,int sequences,int content,int rope,int rank,int q_width,float scale,int span,int narrow){
+  extern __shared__ float sh[];
+  float*absorbed=sh,*mix=sh+rank,*s=sh+2*rank;
+  __shared__ float red[32];
+  int h=blockIdx.x,heads=gridDim.x,chunk=blockIdx.y,chunks=gridDim.y,row=blockIdx.z;
+  int seq=row%sequences,seen=history-queries+row/sequences+1;
+  int lane=threadIdx.x%WARP,warp=threadIdx.x/WARP,warps=blockDim.x/WARP,width=rank+rope;
+  int start=chunk*span,end=min(seen,start+span);
+  float*out=partial+((long)(row*heads+h)*chunks+chunk)*(rank+2);
+  if(start>=end){
+    for(int j=threadIdx.x;j<rank;j+=blockDim.x)out[2+j]=0.f;
+    if(threadIdx.x==0){out[0]=-3.0e38f;out[1]=0.f;}
+    return;
+  }
+  const float*qn=q+(long)row*q_width+h*(content+rope);const float*qr=qn+content;
+  if(absorbed_in){const float*in=absorbed_in+(long)(row*heads+h)*rank;
+    for(int j=threadIdx.x;j<rank;j+=blockDim.x){absorbed[j]=in[j];mix[j]=0.f;}}
+  else for(int j=threadIdx.x;j<rank;j+=blockDim.x){float a=0.f;
+    for(int c=0;c<content;c++)a+=qn[c]*key_up[(long)(h*content+c)*rank+j];absorbed[j]=a;mix[j]=0.f;}
+  __syncthreads();
+  float m_run=-3.0e38f,l_run=0.f;
+  for(int tile=start;tile<end;tile+=MLA_TILE){
+    int n=min(MLA_TILE,end-tile);
+    float m=-3.0e38f;
+    for(int i=warp;i<n;i+=warps){long r=(long)(tile+i)*sequences+seq;size_t base=(size_t)r*width;float d=0.f;
+      for(int j=lane;j<rank;j+=WARP)d+=absorbed[j]*load_act(cache,base+j,narrow);
+      for(int j=lane;j<rope;j+=WARP)d+=qr[j]*load_act(cache,base+rank+j,narrow);
+      d=warp_sum(d);d=slots[r]?d*scale:-3.0e38f;
+      if(lane==0)s[i]=d;m=fmaxf(m,d);}
+    if(lane==0)red[warp]=m;
+    __syncthreads();
+    m=m_run;for(int w=0;w<warps;w++)m=fmaxf(m,red[w]);
+    __syncthreads();
+    float sum=0.f;
+    // A masked slot (a hole of a routed pass, never written) weighs zero
+    // and is not read, even in a tile of nothing else.
+    for(int i=threadIdx.x;i<n;i+=blockDim.x){float e=s[i]<=-3.0e38f?0.f:__expf(s[i]-m);s[i]=e;sum+=e;}
+    sum=warp_sum(sum);
+    if(lane==0)red[warp]=sum;
+    __syncthreads();
+    sum=0.f;for(int w=0;w<warps;w++)sum+=red[w];
+    float correction=__expf(m_run-m);
+    for(int j=threadIdx.x;j<rank;j+=blockDim.x){float a=0.f;
+      for(int i=0;i<n;i++)if(s[i]!=0.f)a+=s[i]*load_act(cache,((size_t)(tile+i)*sequences+seq)*width+j,narrow);
+      mix[j]=mix[j]*correction+a;}
+    l_run=l_run*correction+sum;m_run=m;
+    __syncthreads();
+  }
+  for(int j=threadIdx.x;j<rank;j+=blockDim.x)out[2+j]=mix[j];
+  if(threadIdx.x==0){out[0]=m_run;out[1]=l_run;}
+}
+// Block (head, row), 256 threads: the chunks of `mla_decode` under one
+// maximum, divided by their sum, then `W_UV` per head into `out`.
+extern "C" __global__ void mla_decode_merge(const float*partial,const float*value_up,float*out,int chunks,int rank,int value_dim){
+  extern __shared__ float mix[];
+  int h=blockIdx.x,heads=gridDim.x,row=blockIdx.y;
+  int lane=threadIdx.x%WARP,warp=threadIdx.x/WARP,warps=blockDim.x/WARP;
+  const float*in=partial+(long)(row*heads+h)*chunks*(rank+2);
+  float m=-3.0e38f;for(int c=0;c<chunks;c++)m=fmaxf(m,in[(long)c*(rank+2)]);
+  float sum=0.f;for(int c=0;c<chunks;c++)sum+=__expf(in[(long)c*(rank+2)]-m)*in[(long)c*(rank+2)+1];
+  for(int j=threadIdx.x;j<rank;j+=blockDim.x){float a=0.f;
+    for(int c=0;c<chunks;c++){const float*p=in+(long)c*(rank+2);a+=__expf(p[0]-m)*p[2+j];}
+    // A padding row reads no key: zero, not 0/0.
+    mix[j]=sum>0.f?a/sum:0.f;}
+  __syncthreads();
+  for(int c=warp;c<value_dim;c+=warps){const float*w=value_up+(long)(h*value_dim+c)*rank;float a=0.f;
+    for(int j=lane;j<rank;j+=WARP)a+=w[j]*mix[j];a=warp_sum(a);
+    if(lane==0)out[(long)row*heads*value_dim+h*value_dim+c]=a;}
 }
 // Weight-only int8 for device decode, the scheme `src/quantized.rs` uses on
 // the host: per row, `scale = absmax / 127` and `round(w / scale)` as int8.
@@ -921,6 +1036,12 @@ extern "C" __global__ void router_grad_logits(float*gl,const float*gp,const floa
 extern "C" __global__ void add_inplace(float*a,const float*b,int off,int n,int keep){int i=blockIdx.x*blockDim.x+threadIdx.x;
  if(((n|off)&3)==0){int q=n>>2;if(i>=q)return;float4*d=(float4*)a;float4 y=((const float4*)(b+off))[i];if(keep){float4 x=d[i];y.x+=x.x;y.y+=x.y;y.z+=x.z;y.w+=x.w;}d[i]=y;return;}
  if(i<n)a[i]=keep?a[i]+b[off+i]:b[off+i];}
+// `dst = a*src + b*dst`, for a block whose residual scale is not one: `b = 1`
+// folds the scaled branch into the stream, `b = 0` writes the scaled upstream
+// gradient into a buffer nothing has set, so `dst` goes unread.
+extern "C" __global__ void axpby(float*dst,const float*src,int n,float a,float b){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dst[i]=b==0.f?a*src[i]:a*src[i]+b*dst[i];
+}
 
 // Cross-entropy over one chunk of logit rows, in place: the row comes in as
 // logits and leaves as dL/dlogits, so the largest tensor in a training step is
@@ -2036,10 +2157,12 @@ impl State {
         Ok(())
     }
     fn update(&mut self, net: &mut Network) -> Result<(), NetworkError> {
-        let (f, adam) = match net.optimizer.clone() {
+        let optimizer = net.optimizer.adam_half();
+        let (f, adam) = match optimizer {
             Optimizer::Sgd { .. } => (&self.kernels.sgd, false),
             Optimizer::Adam { .. } => (&self.kernels.adam, true),
             Optimizer::Lion { .. } => (&self.kernels.lion, false),
+            Optimizer::Muon { .. } => unreachable!("adam_half turns Muon into Adam"),
         };
         if adam {
             net.adam_step += 1;
@@ -2048,7 +2171,7 @@ impl State {
             let nw = l.w.len();
             let nb = l.b.len();
             unsafe {
-                if let Optimizer::Sgd { learning_rate } = net.optimizer {
+                if let Optimizer::Sgd { learning_rate } = optimizer {
                     self.stream
                         .launch_builder(f)
                         .arg(&mut l.w)
@@ -2071,7 +2194,7 @@ impl State {
                     beta2,
                     epsilon,
                     weight_decay,
-                } = net.optimizer
+                } = optimizer
                 {
                     let c1 = 1. - beta1.powi(net.adam_step as i32);
                     let c2 = 1. - beta2.powi(net.adam_step as i32);
@@ -2113,7 +2236,7 @@ impl State {
                     beta1,
                     beta2,
                     weight_decay,
-                } = net.optimizer
+                } = optimizer
                 {
                     // Lion keeps one moment, the one Adam calls `m`.
                     let no_decay = 0.0f32;

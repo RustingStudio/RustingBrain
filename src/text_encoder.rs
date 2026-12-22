@@ -135,8 +135,12 @@ impl TextEncoder {
         if let Some(position) = self.pad_position.filter(|position| *position < real) {
             let half = self.config.head_dim / 2;
             for row in real..tokens {
-                rotary.cos.copy_within(position * half..(position + 1) * half, row * half);
-                rotary.sin.copy_within(position * half..(position + 1) * half, row * half);
+                rotary
+                    .cos
+                    .copy_within(position * half..(position + 1) * half, row * half);
+                rotary
+                    .sin
+                    .copy_within(position * half..(position + 1) * half, row * half);
             }
         }
         rotary
@@ -422,7 +426,9 @@ impl TextEncoder {
             for (value, delta) in hidden.data.iter_mut().zip(&projected.data) {
                 *value += delta;
             }
-            if let Some(deep) = visual.and_then(|visual| Some((visual, visual.deepstack.get(index)?))) {
+            if let Some(deep) =
+                visual.and_then(|visual| Some((visual, visual.deepstack.get(index)?)))
+            {
                 scatter(&mut hidden, &deep.0.rows, deep.1, true);
             }
             after(index + 1, &hidden);
@@ -506,7 +512,8 @@ impl Visual {
 
     /// `count` tokens of text come next.
     pub fn text(&mut self, count: usize) {
-        self.positions.extend((self.next..self.next + count).map(|at| [at; 3]));
+        self.positions
+            .extend((self.next..self.next + count).map(|at| [at; 3]));
         self.next += count;
     }
 
@@ -516,7 +523,8 @@ impl Visual {
         for row in 0..rows {
             for column in 0..columns {
                 self.rows.push(self.positions.len());
-                self.positions.push([self.next, self.next + row, self.next + column]);
+                self.positions
+                    .push([self.next, self.next + row, self.next + column]);
             }
         }
         // A picture is as long in time as its longer side.

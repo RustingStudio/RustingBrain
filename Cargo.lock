@@ -1006,12 +1006,14 @@ dependencies = [
 
 [[package]]
 name = "rusting_brain"
-version = "5.0.0"
+version = "6.1.0"
 dependencies = [
  "cudarc",
  "half",
  "image",
+ "libloading",
  "matrixmultiply",
+ "memmap2",
  "metal",
  "rand",
  "rayon",

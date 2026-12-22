@@ -17,6 +17,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum NetworkError {
+    #[cfg(feature = "xla")]
+    #[error(transparent)]
+    Xla(#[from] crate::xla::pjrt::XlaError),
     #[error("network needs an input size and at least one dense layer")]
     EmptyArchitecture,
     #[error("input length {actual} does not match expected length {expected}")]
@@ -942,7 +945,7 @@ impl Network {
     /// on nine and useless on the tenth, and only this tells you which. Class
     /// order is the order of the output units, which is the order of the names
     /// [`Dataset::from_csv_labeled`](crate::Dataset::from_csv_labeled) and
-    /// [`from_image_folder`](crate::Dataset::from_image_folder) return.
+    /// `from_image_folder` return.
     ///
     /// A single output is a probability thresholded at 0.5, so the matrix is
     /// 2x2: row 0 is the negative class, and `matrix[0][1]` is the false
@@ -1255,7 +1258,7 @@ impl Network {
     }
 
     fn apply_gradients(&mut self, gradients: &Gradients) {
-        match self.optimizer.clone() {
+        match self.optimizer.adam_half() {
             Optimizer::Sgd { learning_rate } => {
                 for (layer, (weight_grad, bias_grad)) in self
                     .layers
@@ -1346,6 +1349,7 @@ impl Network {
                     );
                 }
             }
+            Optimizer::Muon { .. } => unreachable!("adam_half turns Muon into Adam"),
         }
     }
 

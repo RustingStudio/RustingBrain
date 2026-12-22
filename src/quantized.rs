@@ -208,20 +208,27 @@ impl Quantized {
         let cols = value.cols.max(1);
         let levels = codebook.levels();
         let row_bytes = cols.div_ceil(BLOCK) * BLOCK / 2;
+        let blocks = cols.div_ceil(BLOCK);
         let mut packed = vec![0u8; value.rows * row_bytes];
-        let mut scales = Vec::with_capacity(value.rows * cols.div_ceil(BLOCK));
-        for (row, target) in value.data.chunks(cols).zip(packed.chunks_mut(row_bytes)) {
-            for (block, values) in row.chunks(BLOCK).enumerate() {
-                let absmax = values.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
-                scales.push(absmax);
-                let inverse = if absmax > 0.0 { 1.0 / absmax } else { 0.0 };
-                for (offset, v) in values.iter().enumerate() {
-                    let k = block * BLOCK + offset;
-                    let index = Codebook::nearest(&levels, v * inverse);
-                    target[nibble_byte(k)] |= index << nibble_shift(k);
+        let mut scales = vec![0.0f32; value.rows * blocks];
+        // Rows are independent; a mixture of experts is billions of weights.
+        value
+            .data
+            .par_chunks(cols)
+            .zip(packed.par_chunks_mut(row_bytes))
+            .zip(scales.par_chunks_mut(blocks))
+            .for_each(|((row, target), scales)| {
+                for ((block, values), scale) in row.chunks(BLOCK).enumerate().zip(scales) {
+                    let absmax = values.iter().fold(0.0f32, |acc, v| acc.max(v.abs()));
+                    *scale = absmax;
+                    let inverse = if absmax > 0.0 { 1.0 / absmax } else { 0.0 };
+                    for (offset, v) in values.iter().enumerate() {
+                        let k = block * BLOCK + offset;
+                        let index = Codebook::nearest(&levels, v * inverse);
+                        target[nibble_byte(k)] |= index << nibble_shift(k);
+                    }
                 }
-            }
-        }
+            });
         Self {
             rows: value.rows,
             cols: value.cols,
@@ -442,6 +449,38 @@ impl Quantized {
             values: Values::Int8(data),
             scales,
             group,
+        })
+    }
+
+    /// The packed 4-bit indices (rows of `cols.div_ceil(BLOCK) * BLOCK / 2`
+    /// bytes), one scale per block and the codebook; `None` unless 4-bit.
+    #[cfg(test)]
+    pub(crate) fn four_bit(&self) -> Option<(&[u8], &[f32], Codebook)> {
+        match &self.values {
+            Values::Four { codebook, packed } => Some((packed, &self.scales, *codebook)),
+            _ => None,
+        }
+    }
+
+    /// The weight [`Quantized::four_bit`] took apart, or `None` if the parts
+    /// do not fit the shape.
+    #[cfg(test)]
+    pub(crate) fn from_four_bit(
+        rows: usize,
+        cols: usize,
+        codebook: Codebook,
+        packed: Vec<u8>,
+        scales: Vec<f32>,
+    ) -> Option<Self> {
+        let blocks = cols.div_ceil(BLOCK);
+        let fits = rows.checked_mul(blocks * BLOCK / 2) == Some(packed.len())
+            && rows.checked_mul(blocks) == Some(scales.len());
+        fits.then_some(Self {
+            rows,
+            cols,
+            values: Values::Four { codebook, packed },
+            scales,
+            group: BLOCK,
         })
     }
 
@@ -926,6 +965,18 @@ mod tests {
         let four = Quantized::from_matrix_4bit(&weights, Codebook::Nf4).bytes();
         assert_eq!(four, 8 * 256 + 8 * 8 * 4);
         assert!(four * 10 < Quantized::from_matrix(&weights).bytes() * 6);
+    }
+
+    #[test]
+    fn a_4bit_weight_taken_apart_goes_back_together() {
+        let weight =
+            Quantized::from_matrix_4bit(&Matrix::from_vec(4, 128, normal(512)), Codebook::Nf4);
+        let (packed, scales, codebook) = weight.four_bit().unwrap();
+        let back = Quantized::from_four_bit(4, 128, codebook, packed.to_vec(), scales.to_vec());
+        assert_eq!(back.as_ref(), Some(&weight));
+        assert!(
+            Quantized::from_four_bit(5, 128, codebook, packed.to_vec(), scales.to_vec()).is_none()
+        );
     }
 
     #[test]

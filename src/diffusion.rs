@@ -845,7 +845,9 @@ mod tests {
             scheduler.sigmas(4).unwrap()
         );
         assert_eq!(
-            Scheduler::flow_match(1.0).sigmas_from(&[1.0, 0.9, 0.4]).unwrap(),
+            Scheduler::flow_match(1.0)
+                .sigmas_from(&[1.0, 0.9, 0.4])
+                .unwrap(),
             [1.0, 0.9, 0.4, 0.0]
         );
     }

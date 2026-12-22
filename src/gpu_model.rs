@@ -26,17 +26,19 @@ use crate::batch::TokenBatch;
 use crate::cuda_training::{cfg, cuda_alloc_err, cuda_err};
 use crate::ffn::SwiGlu;
 use crate::gpu_transformer::{
-    DeviceParam, GpuContext, act_lhs_transposed, act_plain, act_rhs_transposed,
+    DeviceParam, GpuContext, GroupedProblem, act_lhs_transposed, act_plain, act_rhs_transposed,
     gemm_lhs_transposed, gemm_lhs_transposed_batched, gemm_plain, gemm_plain_batched,
-    gemm_rhs_transposed, gemm_rhs_transposed_batched,
+    gemm_rhs_transposed, gemm_rhs_transposed_batched, grouped_gemm,
 };
 use crate::matrix::Matrix;
+use crate::mixer::{Mixer, MixerState};
 use crate::moe::MoeLayer;
 use crate::network::NetworkError;
 use crate::param::{Linear, Lora, Param};
 use crate::rope::Rope;
 use crate::transformer::TransformerLm;
 use crate::transformer_block::{FeedForward, TransformerBlock};
+use cudarc::cublas::sys::cublasOperation_t;
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut,
     PushKernelArg,
@@ -55,8 +57,13 @@ pub(crate) struct ModelKernels {
     softmax_lse_rows: CudaFunction,
     decode_attention: CudaFunction,
     mask_padding: CudaFunction,
+    attention_mask: CudaFunction,
     decode_attention_merge: CudaFunction,
+    mla_absorb: CudaFunction,
+    mla_decode: CudaFunction,
+    mla_decode_merge: CudaFunction,
     store_rows: CudaFunction,
+    pub(crate) strided_copy: CudaFunction,
     quantize_q8: CudaFunction,
     quantize_groups_q8: CudaFunction,
     dequantize_groups_q8: CudaFunction,
@@ -86,10 +93,11 @@ pub(crate) struct ModelKernels {
     aux_grad: CudaFunction,
     grad_logits: CudaFunction,
     add: CudaFunction,
+    axpby: CudaFunction,
     cross_entropy: CudaFunction,
     cross_entropy_bf16: CudaFunction,
     pub(crate) to_bf16: CudaFunction,
-    from_bf16: CudaFunction,
+    pub(crate) from_bf16: CudaFunction,
     accumulate_bf16: CudaFunction,
     cast_act: CudaFunction,
 }
@@ -110,8 +118,13 @@ impl ModelKernels {
             softmax_lse_rows: get("attention_softmax_lse")?,
             decode_attention: get("decode_attention")?,
             mask_padding: get("mask_padding")?,
+            attention_mask: get("attention_mask")?,
             decode_attention_merge: get("decode_attention_merge")?,
+            mla_absorb: get("mla_absorb")?,
+            mla_decode: get("mla_decode")?,
+            mla_decode_merge: get("mla_decode_merge")?,
             store_rows: get("store_rows")?,
+            strided_copy: get("strided_copy")?,
             quantize_q8: get("quantize_rows_q8")?,
             quantize_groups_q8: get("quantize_groups_q8")?,
             dequantize_groups_q8: get("dequantize_groups_q8")?,
@@ -141,6 +154,7 @@ impl ModelKernels {
             aux_grad: get("moe_aux_grad")?,
             grad_logits: get("router_grad_logits")?,
             add: get("add_inplace")?,
+            axpby: get("axpby")?,
             cross_entropy: get("ce_loss_grad")?,
             cross_entropy_bf16: get("ce_loss_grad_bf16")?,
             to_bf16: get("to_bf16")?,
@@ -181,6 +195,39 @@ impl FlashShape {
     }
 }
 
+/// Which keys self-attention may not read, beyond the causal mask: padding
+/// rows, flagged zero in `valid` (row-major over the whole batch), and keys
+/// further back than `window` positions (zero for none). A padding row is no
+/// key and its own output is zero.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FlashMask<'a> {
+    pub(crate) valid: Option<&'a CudaSlice<i32>>,
+    pub(crate) window: usize,
+}
+
+impl FlashMask<'_> {
+    fn is_empty(&self) -> bool {
+        self.valid.is_none() && self.window == 0
+    }
+}
+
+/// A null device pointer, for a kernel's optional argument.
+const NULL: u64 = 0;
+
+/// Pushes `valid` (or null) and `window`, the last two flash kernel arguments.
+fn push_mask<'a>(
+    builder: &mut cudarc::driver::LaunchArgs<'a>,
+    mask: &FlashMask<'a>,
+    window: &'a i32,
+) {
+    use cudarc::driver::PushKernelArg;
+    match mask.valid {
+        Some(valid) => builder.arg(valid),
+        None => builder.arg(&NULL),
+    };
+    builder.arg(window);
+}
+
 /// RoPE's `cos` and `sin` tables on the device.
 ///
 /// Every layer is built from the same [`Rope`] configuration, so one upload
@@ -200,11 +247,522 @@ pub(crate) struct GpuStack {
     sequences: usize,
     valid_tokens: usize,
     valid: CudaSlice<i32>,
+    /// One entry per pass, and the block each pass ran: a looped block
+    /// (see [`crate::LoopConfig`]) appears once per repetition.
     blocks: Vec<Saved>,
-    /// Each routed layer's per-expert share of slots, taken in the forward
+    /// Per pass of a carried chunk, the mixer states it started from, which
+    /// a checkpointed pass reads again; `None` otherwise.
+    carried: Vec<Option<Vec<MixerState>>>,
+    schedule: Vec<usize>,
+    /// The loop pass of each schedule entry, which picks a MoE router matrix.
+    passes: Vec<usize>,
+    /// Per block, a routed layer's expert counts and valid tokens summed over
+    /// its passes, which its balance loss gradient reads; empty if dense.
+    pooled: Vec<(Vec<usize>, usize)>,
+    /// Each routed pass's per-expert share of slots, taken in the forward
     /// pass because a checkpointed layer drops the cache it is read from.
     loads: Vec<Vec<f32>>,
     auxiliary_loss: f32,
+    /// A routed loop pass's active rows, which its feed forwards run on alone;
+    /// its mixers mask the rest, and a Gated DeltaNet convolution skips them.
+    compact: Option<Compact>,
+    /// Per pass, the n-gram memory fusion that ran before its block.
+    fused: Vec<Option<FusionSaved>>,
+}
+
+/// The active rows of a routed loop pass: their indices into the batch, and
+/// one valid flag each for the feed forward that runs on them gathered.
+struct Compact {
+    rows_of: CudaSlice<u32>,
+    valid: CudaSlice<i32>,
+    /// The active rows, which the feed forwards run on.
+    count: usize,
+    /// Whether the mixers' valid rows leave holes in a sequence: the exited
+    /// rows under [`crate::ExitedRows::Hidden`].
+    holes: bool,
+    /// The read-only rows under [`crate::ExitedRows::Visible`].
+    frozen: Option<Frozen>,
+}
+
+/// A pass's read-only rows: every block reads their frozen stream, the pass
+/// input, and their gradient goes straight back to it.
+struct Frozen {
+    rows_of: CudaSlice<u32>,
+    /// `-1` a row, the scale that zeroes a row in place.
+    minus: CudaSlice<f32>,
+    count: usize,
+    /// The pass input's rows, gathered.
+    hidden: CudaSlice<f32>,
+}
+
+impl Frozen {
+    /// The `read_only` rows of `hidden`, `None` when there are none.
+    fn new(
+        gpu: &Gpu<'_>,
+        hidden: &CudaSlice<f32>,
+        read_only: &[bool],
+        width: usize,
+    ) -> Result<Option<Self>, NetworkError> {
+        let rows_of: Vec<u32> = (0..read_only.len() as u32)
+            .filter(|&row| read_only[row as usize])
+            .collect();
+        if rows_of.is_empty() {
+            return Ok(None);
+        }
+        let frozen_of = gpu.upload_indices(&rows_of)?;
+        let mut gathered = gpu.uninit(rows_of.len() * width)?;
+        gpu.gather(
+            &mut gathered.slice_mut(..),
+            &hidden.slice(..),
+            &frozen_of,
+            rows_of.len(),
+            width,
+        )?;
+        Ok(Some(Self {
+            rows_of: frozen_of,
+            minus: gpu.upload(&vec![-1.0; rows_of.len()])?,
+            count: rows_of.len(),
+            hidden: gathered,
+        }))
+    }
+
+    /// The rows of `data` gathered, and zeroed in `data`.
+    fn take(
+        &self,
+        gpu: &Gpu<'_>,
+        data: &mut CudaSlice<f32>,
+        width: usize,
+    ) -> Result<CudaSlice<f32>, NetworkError> {
+        let mut rows = gpu.uninit(self.count * width)?;
+        gpu.gather(
+            &mut rows.slice_mut(..),
+            &data.slice(..),
+            &self.rows_of,
+            self.count,
+            width,
+        )?;
+        gpu.scatter_scaled(data, &rows, &self.rows_of, &self.minus, self.count, width)?;
+        Ok(rows)
+    }
+
+    /// The rows of `data` set to the frozen stream.
+    fn overwrite(
+        &self,
+        gpu: &Gpu<'_>,
+        data: &mut CudaSlice<f32>,
+        width: usize,
+    ) -> Result<(), NetworkError> {
+        self.take(gpu, data, width)?;
+        gpu.scatter(data, &self.hidden, &self.rows_of, self.count, width)
+    }
+}
+
+/// A micro-batch's n-gram memory rows on the device, uploaded once with a
+/// column of ones appended, so each fusion's two projections carry their bias
+/// as a last weight column; and the model's fusions in that layout.
+struct DeviceMemory {
+    rows: CudaSlice<f32>,
+    count: usize,
+    /// `token_width + 1`.
+    width: usize,
+    d_model: usize,
+    /// `0..count`, the identity row map of the row kernels.
+    rows_of: CudaSlice<u32>,
+    /// The block each fusion sits before.
+    before: Vec<usize>,
+    fusions: Vec<FusionWeights>,
+}
+
+/// One fusion's weights: `[W_K | b_K]` and `[W_V | b_V]`, `[d_model, width]`,
+/// and the two norm scales with their epsilons.
+struct FusionWeights {
+    key: CudaSlice<f32>,
+    value: CudaSlice<f32>,
+    query_norm: CudaSlice<f32>,
+    key_norm: CudaSlice<f32>,
+    eps: (f32, f32),
+}
+
+/// `data`, `cols` wide, with `column` appended as one more column.
+fn with_column(data: &[f32], cols: usize, column: &[f32]) -> Vec<f32> {
+    data.chunks(cols)
+        .zip(column)
+        .flat_map(|(row, &last)| row.iter().copied().chain(std::iter::once(last)))
+        .collect()
+}
+
+impl DeviceMemory {
+    fn new(
+        gpu: &Gpu<'_>,
+        fusions: &[crate::ngram_memory::MemoryFusion],
+        before: &[usize],
+        memory: &Matrix,
+        d_model: usize,
+    ) -> Result<Self, NetworkError> {
+        let count = memory.rows;
+        let rows = with_column(&memory.data, memory.cols, &vec![1.0; count]);
+        let weight = |linear: &Linear, bias: &Param| {
+            gpu.upload(&with_column(
+                &linear.weight.value.data,
+                memory.cols,
+                &bias.value.data,
+            ))
+        };
+        let fusions = fusions
+            .iter()
+            .map(|fusion| {
+                Ok(FusionWeights {
+                    key: weight(&fusion.key, &fusion.key_bias)?,
+                    value: weight(&fusion.value, &fusion.value_bias)?,
+                    query_norm: gpu.upload(&fusion.query_norm.weight.value.data)?,
+                    key_norm: gpu.upload(&fusion.key_norm.weight.value.data)?,
+                    eps: (fusion.query_norm.eps, fusion.key_norm.eps),
+                })
+            })
+            .collect::<Result<_, NetworkError>>()?;
+        Ok(Self {
+            rows: gpu.upload(&rows)?,
+            count,
+            width: memory.cols + 1,
+            d_model,
+            rows_of: gpu.upload_indices(&(0..count as u32).collect::<Vec<_>>())?,
+            before: before.to_vec(),
+            fusions,
+        })
+    }
+}
+
+/// What a fusion's backward pass reads again.
+struct FusionSaved {
+    point: usize,
+    hidden: CudaSlice<f32>,
+    key: CudaSlice<f32>,
+    value: CudaSlice<f32>,
+    query_normed: CudaSlice<f32>,
+    query_inverse_rms: CudaSlice<f32>,
+    key_normed: CudaSlice<f32>,
+    key_inverse_rms: CudaSlice<f32>,
+    scores: Vec<f32>,
+    gates: Vec<f32>,
+    gates_device: CudaSlice<f32>,
+}
+
+/// `dL/dmemory` and each fusion's gradients, summed on the device over a
+/// backward pass and read back once by [`MemoryGrads::finish`].
+struct MemoryGrads<'m> {
+    memory: &'m DeviceMemory,
+    rows: CudaSlice<f32>,
+    /// Per fusion: key, value, query norm and key norm.
+    fusions: Vec<[CudaSlice<f32>; 4]>,
+}
+
+impl<'m> MemoryGrads<'m> {
+    fn new(gpu: &Gpu<'_>, memory: &'m DeviceMemory) -> Result<Self, NetworkError> {
+        let (d_model, width) = (memory.d_model, memory.width);
+        let fusions = (0..memory.fusions.len())
+            .map(|_| {
+                Ok([
+                    gpu.zeros(d_model * width)?,
+                    gpu.zeros(d_model * width)?,
+                    gpu.zeros(d_model)?,
+                    gpu.zeros(d_model)?,
+                ])
+            })
+            .collect::<Result<_, NetworkError>>()?;
+        Ok(Self {
+            memory,
+            rows: gpu.zeros(memory.count * width)?,
+            fusions,
+        })
+    }
+
+    /// Adds the fusion gradients to their host parameters and returns
+    /// `dL/dmemory`, the ones column dropped.
+    fn finish(
+        self,
+        gpu: &Gpu<'_>,
+        fusions: &mut [crate::ngram_memory::MemoryFusion],
+    ) -> Result<Matrix, NetworkError> {
+        let width = self.memory.width;
+        let strip = |values: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let weight = values
+                .chunks(width)
+                .flat_map(|row| &row[..width - 1])
+                .copied()
+                .collect();
+            let last = values.chunks(width).map(|row| row[width - 1]).collect();
+            (weight, last)
+        };
+        let add = |param: &mut Param, values: &[f32]| {
+            if !param.is_frozen() {
+                Gpu::accumulate_host_grad(param, values);
+            }
+        };
+        for (fusion, grads) in fusions.iter_mut().zip(&self.fusions) {
+            let (key, key_bias) = strip(&gpu.download(&grads[0])?);
+            let (value, value_bias) = strip(&gpu.download(&grads[1])?);
+            add(&mut fusion.key.weight, &key);
+            add(&mut fusion.key_bias, &key_bias);
+            add(&mut fusion.value.weight, &value);
+            add(&mut fusion.value_bias, &value_bias);
+            add(&mut fusion.query_norm.weight, &gpu.download(&grads[2])?);
+            add(&mut fusion.key_norm.weight, &gpu.download(&grads[3])?);
+        }
+        let (grad, _) = strip(&gpu.download(&self.rows)?);
+        Ok(Matrix::from_vec(self.memory.count, width - 1, grad))
+    }
+}
+
+/// `out[r] = <a[r], b[r]>` over `rows` rows `width` wide.
+fn row_dot(
+    gpu: &Gpu<'_>,
+    rows_of: &CudaSlice<u32>,
+    a: &CudaSlice<f32>,
+    b: &CudaSlice<f32>,
+    rows: usize,
+    width: usize,
+) -> Result<Vec<f32>, NetworkError> {
+    let mut out = gpu.zeros(rows)?;
+    unsafe {
+        gpu.context
+            .stream
+            .launch_builder(&gpu.context.model.row_dot)
+            .arg(&mut out)
+            .arg(rows_of)
+            .arg(a)
+            .arg(rows_of)
+            .arg(b)
+            .arg(&(rows as i32))
+            .arg(&(width as i32))
+            .launch(warp_per_row_grid(rows))
+            .map_err(cuda_err("row dot kernel"))?;
+    }
+    gpu.download(&out)
+}
+
+/// The host's `MemoryFusion::forward` on the device: `h + a * (W_V m + b_V)`
+/// with `a = gate(<norm_q(h), norm_k(W_K m + b_K)> / sqrt(d_model))`.
+fn fuse_forward(
+    gpu: &Gpu<'_>,
+    memory: &DeviceMemory,
+    point: usize,
+    hidden: CudaSlice<f32>,
+) -> Result<(CudaSlice<f32>, FusionSaved), NetworkError> {
+    let weights = &memory.fusions[point];
+    let (rows, d_model, width) = (memory.count, memory.d_model, memory.width);
+    let project = |weight: &CudaSlice<f32>| -> Result<CudaSlice<f32>, NetworkError> {
+        let mut out = gpu.uninit(rows * d_model)?;
+        gemm_rhs_transposed(
+            gpu.context,
+            &memory.rows,
+            width,
+            weight,
+            width,
+            &mut out,
+            d_model,
+            rows,
+            d_model,
+            width,
+            1.0f32,
+            0.0f32,
+        )?;
+        Ok(out)
+    };
+    let norm = |input: &CudaSlice<f32>, weight: &CudaSlice<f32>, eps: f32| {
+        let (normed, inverse, _) =
+            gpu.rmsnorm(input, &weight.as_view(), rows, d_model, eps, false, false)?;
+        let normed = gpu
+            .context
+            .stream
+            .clone_dtod(&normed.wide())
+            .map_err(cuda_err("device copy"))?;
+        Ok::<_, NetworkError>((normed, inverse))
+    };
+    let key = project(&weights.key)?;
+    let value = project(&weights.value)?;
+    let (query_normed, query_inverse_rms) = norm(&hidden, &weights.query_norm, weights.eps.0)?;
+    let (key_normed, key_inverse_rms) = norm(&key, &weights.key_norm, weights.eps.1)?;
+    // ponytail: the gate is a host function of one score a row, so a fusion
+    // reads back `rows` floats (and its backward as many); a device gate
+    // kernel drops the two syncs if a profile shows them.
+    let scale = 1.0 / (d_model as f32).sqrt();
+    let scores: Vec<f32> = row_dot(
+        gpu,
+        &memory.rows_of,
+        &query_normed,
+        &key_normed,
+        rows,
+        d_model,
+    )?
+    .into_iter()
+    .map(|dot| dot * scale)
+    .collect();
+    let gates: Vec<f32> = scores
+        .iter()
+        .map(|&score| crate::ngram_memory::gate(score))
+        .collect();
+    let gates_device = gpu.upload(&gates)?;
+    let mut output = gpu
+        .context
+        .stream
+        .clone_dtod(&hidden)
+        .map_err(cuda_err("device copy"))?;
+    gpu.scatter_scaled(
+        &mut output,
+        &value,
+        &memory.rows_of,
+        &gates_device,
+        rows,
+        d_model,
+    )?;
+    Ok((
+        output,
+        FusionSaved {
+            point,
+            hidden,
+            key,
+            value,
+            query_normed,
+            query_inverse_rms,
+            key_normed,
+            key_inverse_rms,
+            scores,
+            gates,
+            gates_device,
+        },
+    ))
+}
+
+/// The host's `MemoryFusion::backward` on the device: sums the fusion's
+/// gradients and `dL/dmemory` into `grads`, returns `dL/dhidden` and, when
+/// `operand` asks, its operand copy for the block below.
+fn fuse_backward(
+    gpu: &Gpu<'_>,
+    grads: &mut MemoryGrads<'_>,
+    saved: &FusionSaved,
+    grad_output: &CudaSlice<f32>,
+    operand: Option<bool>,
+) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
+    let MemoryGrads {
+        memory,
+        rows: grad_rows,
+        fusions,
+    } = grads;
+    let weights = &memory.fusions[saved.point];
+    let [
+        grad_key_weight,
+        grad_value_weight,
+        grad_query_norm,
+        grad_key_norm,
+    ] = &mut fusions[saved.point];
+    let (rows, d_model, width) = (memory.count, memory.d_model, memory.width);
+    let scale = 1.0 / (d_model as f32).sqrt();
+    let grad_scores: Vec<f32> = row_dot(
+        gpu,
+        &memory.rows_of,
+        grad_output,
+        &saved.value,
+        rows,
+        d_model,
+    )?
+    .iter()
+    .zip(saved.scores.iter().zip(&saved.gates))
+    .map(|(grad_gate, (&score, &gate))| {
+        grad_gate * crate::ngram_memory::gate_slope(score, gate) * scale
+    })
+    .collect();
+    let grad_scores = gpu.upload(&grad_scores)?;
+    let scaled = |source: &CudaSlice<f32>, by: &CudaSlice<f32>| {
+        let mut out = gpu.zeros(rows * d_model)?;
+        gpu.scatter_scaled(&mut out, source, &memory.rows_of, by, rows, d_model)?;
+        Ok::<_, NetworkError>(out)
+    };
+    let grad_value = scaled(grad_output, &saved.gates_device)?;
+    let grad_query_normed = scaled(&saved.key_normed, &grad_scores)?;
+    let grad_key_normed = scaled(&saved.query_normed, &grad_scores)?;
+    let (grad_hidden, grad_hidden_act) = gpu.rmsnorm_backward(
+        &saved.hidden,
+        &grad_query_normed,
+        &weights.query_norm,
+        &saved.query_inverse_rms,
+        &mut grad_query_norm.slice_mut(..),
+        grad_output,
+        true,
+        operand,
+        rows,
+        d_model,
+    )?;
+    let (grad_key, _) = gpu.rmsnorm_backward(
+        &saved.key,
+        &grad_key_normed,
+        &weights.key_norm,
+        &saved.key_inverse_rms,
+        &mut grad_key_norm.slice_mut(..),
+        &grad_key_normed,
+        false,
+        None,
+        rows,
+        d_model,
+    )?;
+    // `dW += dL/dout^T m` and `dL/dm += dL/dout W`, the bias in the last column.
+    for (grad, weight, grad_weight) in [
+        (&grad_value, &weights.value, grad_value_weight),
+        (&grad_key, &weights.key, grad_key_weight),
+    ] {
+        gemm_lhs_transposed(
+            gpu.context,
+            grad,
+            d_model,
+            &memory.rows,
+            width,
+            grad_weight,
+            width,
+            rows,
+            d_model,
+            width,
+            1.0f32,
+            1.0f32,
+        )?;
+        gemm_plain(
+            gpu.context,
+            grad,
+            d_model,
+            weight,
+            width,
+            grad_rows,
+            width,
+            rows,
+            width,
+            d_model,
+            1.0f32,
+            1.0f32,
+        )?;
+    }
+    Ok((grad_hidden, grad_hidden_act))
+}
+
+/// A depth-routed model's forward ahead of its coda, which is
+/// [`GpuCache::stack`].
+struct Routed {
+    prelude: GpuStack,
+    passes: Vec<DevicePass>,
+    /// `0..rows`, the identity row map of the gate kernels.
+    rows_of: CudaSlice<u32>,
+}
+
+/// One routed loop pass as the device forward ran it.
+struct DevicePass {
+    /// The loop blocks over the active rows; none when no token took it.
+    stack: Option<GpuStack>,
+    input: CudaSlice<f32>,
+    output: Option<CudaSlice<f32>>,
+    router: CudaSlice<f32>,
+    /// `g` on the active rows, zero elsewhere.
+    scale: CudaSlice<f32>,
+    active: Vec<bool>,
+    gates: Vec<f32>,
+    aux_grad: Vec<f32>,
+    quantile: Option<f32>,
 }
 
 /// What the forward pass keeps of a block: everything, or only the input it
@@ -234,6 +792,10 @@ pub(crate) struct GpuCache {
     final_inverse_rms: CudaSlice<f32>,
     final_weight: CudaSlice<f32>,
     final_output: Act,
+    routed: Option<Routed>,
+    /// Whether this forward trains depth routing, which moves the thresholds.
+    depth_training: bool,
+    memory: Option<DeviceMemory>,
 }
 
 impl std::fmt::Debug for GpuCache {
@@ -249,6 +811,22 @@ impl GpuCache {
 
     pub(crate) fn expert_loads(&self) -> Vec<Vec<f32>> {
         self.stack.loads.clone()
+    }
+
+    /// The tokens that took each routed loop pass, as the host's
+    /// `TransformerCache::depth_active`.
+    pub(crate) fn depth_active(&self) -> Vec<&[bool]> {
+        self.routed
+            .iter()
+            .flat_map(|routed| &routed.passes)
+            .map(|pass| pass.active.as_slice())
+            .collect()
+    }
+
+    /// Each routed pass's batch quantile when this forward trains them.
+    pub(crate) fn depth_quantiles(&self) -> Option<Vec<Option<f32>>> {
+        let routed = self.routed.as_ref().filter(|_| self.depth_training)?;
+        Some(routed.passes.iter().map(|pass| pass.quantile).collect())
     }
 }
 
@@ -345,6 +923,42 @@ struct BlockCache {
     attention_weight: CudaSlice<f32>,
     attention_inverse_rms: CudaSlice<f32>,
     attention_normed: Act,
+    mixer: MixerCache,
+    residual: CudaSlice<f32>,
+    feed_forward_weight: CudaSlice<f32>,
+    feed_forward_inverse_rms: CudaSlice<f32>,
+    feed_forward_normed: Act,
+    feed_forward: FfnCache,
+}
+
+/// What a mixer's backward pass reads again, one variant per mixer kind.
+/// Attention stays unboxed for the reason [`FfnCache`] gives.
+#[allow(clippy::large_enum_variant)]
+enum MixerCache {
+    Attention(AttentionCache),
+    GatedDelta(Box<GatedDeltaCache>),
+    Mla(Box<crate::gpu_mla::MlaDeviceCache>),
+}
+
+impl MixerCache {
+    /// Whether the gradient this mixer's backward pass reads is narrow.
+    fn grad_narrow(&self) -> bool {
+        match self {
+            Self::Attention(cache) => cache.merged.is_narrow(),
+            Self::GatedDelta(_) => false,
+            Self::Mla(cache) => cache.merged.is_narrow(),
+        }
+    }
+}
+
+/// A Gated DeltaNet layer's input, FP32, and its forward activations. The
+/// weights are packed again from the parameters in the backward pass.
+struct GatedDeltaCache {
+    input: CudaSlice<f32>,
+    acts: crate::gpu_gated_delta::GatedDeltaActivations,
+}
+
+struct AttentionCache {
     /// Query, key and value in one buffer, three slices of every row, because
     /// they are produced by one GEMM against the three weights packed together.
     /// Narrow whenever the fused attention kernels run, because they are the
@@ -359,11 +973,9 @@ struct BlockCache {
     merged: Act,
     /// The attention output projection, narrowed to match `merged`.
     output_weight: Arc<Act>,
-    residual: CudaSlice<f32>,
-    feed_forward_weight: CudaSlice<f32>,
-    feed_forward_inverse_rms: CudaSlice<f32>,
-    feed_forward_normed: Act,
-    feed_forward: FfnCache,
+    /// Set on a carried chunk, whose `qkv` and `log_sum_exp` then cover the
+    /// joined rows and `merged` the chunk's own.
+    joined: Option<Joined>,
 }
 
 /// The three buffers a SwiGLU backward pass cannot recover from its output.
@@ -408,6 +1020,10 @@ struct MoeGpuCache {
     offsets: Vec<usize>,
     counts: Vec<usize>,
     routed: usize,
+    /// The loop pass, and the router probability summed over valid tokens
+    /// per expert, which the pooled balance loss reads.
+    pass: usize,
+    mass: Vec<f32>,
     input: Act,
     expert: SwiGluCache,
     output: CudaSlice<f32>,
@@ -435,6 +1051,10 @@ impl Gpu<'_> {
     /// `zeros` does is a full-bandwidth pass over the buffer, which on the
     /// chunked LM head alone cost more than every memcpy in a step combined.
     pub(crate) fn uninit(&self, len: usize) -> Result<CudaSlice<f32>, NetworkError> {
+        #[cfg(test)]
+        if POISON_UNINIT.get() {
+            return self.upload(&vec![f32::NAN; len.max(1)]);
+        }
         unsafe { self.context.stream.alloc::<f32>(len.max(1)) }
             .map_err(cuda_alloc_err("device allocation", len.max(1) * 4))
     }
@@ -524,6 +1144,30 @@ impl Gpu<'_> {
                 .map_err(cuda_err("BF16 cast kernel"))?;
         }
         Ok(())
+    }
+
+    /// An FP32 copy of `act`'s first `len` elements, widened if it is
+    /// narrow, for the FP32-only Gated DeltaNet kernels.
+    pub(crate) fn widened(&self, act: &Act, len: usize) -> Result<CudaSlice<f32>, NetworkError> {
+        if !act.is_narrow() {
+            return self
+                .context
+                .stream
+                .clone_dtod(&act.wide())
+                .map_err(cuda_err("device copy"));
+        }
+        let mut out = self.uninit(len)?;
+        unsafe {
+            self.context
+                .stream
+                .launch_builder(&self.context.model.from_bf16)
+                .arg(&mut out)
+                .arg(&act.all())
+                .arg(&(len as i32))
+                .launch(cfg(len))
+                .map_err(cuda_err("BF16 widening kernel"))?;
+        }
+        Ok(out)
     }
 
     /// `dst[..n] = f32(src[..n])`, which is exact.
@@ -871,15 +1515,39 @@ impl Gpu<'_> {
         width: usize,
         offset: usize,
     ) -> Result<(), NetworkError> {
+        self.rope_from(
+            tensor, tables, rows, heads, head_dim, seq_len, direction, width, offset, 0,
+        )
+    }
+
+    /// [`Gpu::rope`] with every sequence's first row at position `start`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rope_from(
+        &self,
+        tensor: &mut Act,
+        tables: &DeviceRope,
+        rows: usize,
+        heads: usize,
+        head_dim: usize,
+        seq_len: usize,
+        direction: f32,
+        width: usize,
+        offset: usize,
+        start: usize,
+    ) -> Result<(), NetworkError> {
         let elements = rows * heads * head_dim / 2;
         let narrow = tensor.flag();
+        let (cos, sin) = (
+            tables.cos.slice(start * head_dim / 2..),
+            tables.sin.slice(start * head_dim / 2..),
+        );
         unsafe {
             self.context
                 .stream
                 .launch_builder(&self.context.model.rope)
                 .arg(tensor.destination())
-                .arg(&tables.cos)
-                .arg(&tables.sin)
+                .arg(&cos)
+                .arg(&sin)
                 .arg(&(rows as i32))
                 .arg(&(heads as i32))
                 .arg(&(head_dim as i32))
@@ -979,6 +1647,31 @@ impl Gpu<'_> {
         shape: FlashShape,
         scale: f32,
     ) -> Result<(), NetworkError> {
+        self.flash_attention_masked(
+            flash,
+            qkv,
+            kv,
+            merged,
+            log_sum_exp,
+            shape,
+            scale,
+            FlashMask::default(),
+        )
+    }
+
+    /// [`Gpu::flash_attention`] under a [`FlashMask`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flash_attention_masked(
+        &self,
+        flash: &crate::cuda_flash::FlashKernels,
+        qkv: &Act,
+        kv: &Act,
+        merged: &mut Act,
+        log_sum_exp: &mut CudaSlice<f32>,
+        shape: FlashShape,
+        scale: f32,
+        mask: FlashMask<'_>,
+    ) -> Result<(), NetworkError> {
         debug_assert!(qkv.is_narrow() && kv.is_narrow() && merged.is_narrow());
         let config = cudarc::driver::LaunchConfig {
             grid_dim: (
@@ -990,28 +1683,29 @@ impl Gpu<'_> {
             shared_mem_bytes: crate::cuda_flash::forward_shared_bytes(shape.head_dim()),
         };
         let flash = flash.width(shape.head_dim());
-        unsafe {
-            self.context
-                .stream
-                .launch_builder(&flash.forward)
-                .arg(&qkv.all())
-                .arg(&kv.all())
-                .arg(merged.destination())
-                .arg(log_sum_exp)
-                .arg(&(shape.seq_len as i32))
-                .arg(&(shape.kv_len as i32))
-                .arg(&(shape.qkv_width as i32))
-                .arg(&(shape.kv_width as i32))
-                .arg(&(shape.query_width as i32))
-                .arg(&(shape.key_base as i32))
-                .arg(&(shape.value_base as i32))
-                .arg(&(shape.group as i32))
-                .arg(&(shape.rows as i32))
-                .arg(&scale)
-                .arg(&i32::from(shape.causal))
-                .launch(config)
-                .map_err(cuda_err("fused attention kernel"))?;
+        let (queries, keys) = (qkv.all(), kv.all());
+        let out = merged.destination();
+        let ints = [
+            shape.seq_len,
+            shape.kv_len,
+            shape.qkv_width,
+            shape.kv_width,
+            shape.query_width,
+            shape.key_base,
+            shape.value_base,
+            shape.group,
+            shape.rows,
+        ]
+        .map(|value| value as i32);
+        let (causal, window) = (i32::from(shape.causal), mask.window as i32);
+        let mut builder = self.context.stream.launch_builder(&flash.forward);
+        builder.arg(&queries).arg(&keys).arg(out).arg(log_sum_exp);
+        for value in &ints {
+            builder.arg(value);
         }
+        builder.arg(&scale).arg(&causal);
+        push_mask(&mut builder, &mask, &window);
+        unsafe { builder.launch(config) }.map_err(cuda_err("fused attention kernel"))?;
         Ok(())
     }
 
@@ -1039,6 +1733,40 @@ impl Gpu<'_> {
         shape: FlashShape,
         scale: f32,
     ) -> Result<(), NetworkError> {
+        self.flash_attention_backward_masked(
+            flash,
+            qkv,
+            kv,
+            merged,
+            grad_merged,
+            log_sum_exp,
+            delta,
+            grad_qkv,
+            grad_kv,
+            shape,
+            scale,
+            FlashMask::default(),
+        )
+    }
+
+    /// [`Gpu::flash_attention_backward`] under the [`FlashMask`] the forward
+    /// pass used.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flash_attention_backward_masked(
+        &self,
+        flash: &crate::cuda_flash::FlashKernels,
+        qkv: &Act,
+        kv: &Act,
+        merged: &Act,
+        grad_merged: &Act,
+        log_sum_exp: &CudaSlice<f32>,
+        delta: &mut CudaSlice<f32>,
+        grad_qkv: &Act,
+        grad_kv: &Act,
+        shape: FlashShape,
+        scale: f32,
+        mask: FlashMask<'_>,
+    ) -> Result<(), NetworkError> {
         let head_dim = shape.head_dim();
         let flash = flash.width(head_dim);
         let warps = shape.heads * shape.rows;
@@ -1065,6 +1793,7 @@ impl Gpu<'_> {
         debug_assert!(grad_qkv.is_narrow() && grad_kv.is_narrow());
         let qkv = qkv.all();
         let kv = kv.all();
+        let window = mask.window as i32;
         let launch = |function, tiles: usize, grid_y, grad: &Act, shared_mem_bytes| {
             let config = cudarc::driver::LaunchConfig {
                 grid_dim: (
@@ -1075,30 +1804,34 @@ impl Gpu<'_> {
                 block_dim: (crate::cuda_flash::THREADS, 1, 1),
                 shared_mem_bytes,
             };
-            unsafe {
-                self.context
-                    .stream
-                    .launch_builder(function)
-                    .arg(&qkv)
-                    .arg(&kv)
-                    .arg(&grad_merged_view)
-                    .arg(log_sum_exp)
-                    .arg(&*delta)
-                    .arg(&grad.all())
-                    .arg(&(shape.seq_len as i32))
-                    .arg(&(shape.kv_len as i32))
-                    .arg(&(shape.qkv_width as i32))
-                    .arg(&(shape.kv_width as i32))
-                    .arg(&(shape.query_width as i32))
-                    .arg(&(shape.key_base as i32))
-                    .arg(&(shape.value_base as i32))
-                    .arg(&(shape.group as i32))
-                    .arg(&(shape.rows as i32))
-                    .arg(&scale)
-                    .arg(&i32::from(shape.causal))
-                    .launch(config)
-                    .map_err(cuda_err("fused attention backward kernel"))
+            let grad = grad.all();
+            let ints = [
+                shape.seq_len,
+                shape.kv_len,
+                shape.qkv_width,
+                shape.kv_width,
+                shape.query_width,
+                shape.key_base,
+                shape.value_base,
+                shape.group,
+                shape.rows,
+            ]
+            .map(|value| value as i32);
+            let causal = i32::from(shape.causal);
+            let mut builder = self.context.stream.launch_builder(function);
+            builder
+                .arg(&qkv)
+                .arg(&kv)
+                .arg(&grad_merged_view)
+                .arg(log_sum_exp)
+                .arg(delta)
+                .arg(&grad);
+            for value in &ints {
+                builder.arg(value);
             }
+            builder.arg(&scale).arg(&causal);
+            push_mask(&mut builder, &mask, &window);
+            unsafe { builder.launch(config) }.map_err(cuda_err("fused attention backward kernel"))
         };
         launch(
             &flash.grad_query,
@@ -1142,6 +1875,48 @@ impl Gpu<'_> {
         Ok(())
     }
 
+    /// Applies a [`FlashMask`] to scores `[heads, sequences, queries, cols]`,
+    /// query `q` at position `offset + q`. Without `lse`, before the softmax:
+    /// keys it may not read go to -3e38. With `lse`, after it: a padding
+    /// query's probabilities are zeroed and its log-sum-exp set so that
+    /// [`Gpu::probs_from_lse`] rebuilds zeros for it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention_mask(
+        &self,
+        scores: &mut CudaSlice<f32>,
+        lse: Option<&mut CudaSlice<f32>>,
+        mask: FlashMask<'_>,
+        rows: usize,
+        cols: usize,
+        queries: usize,
+        sequences: usize,
+        offset: usize,
+    ) -> Result<(), NetworkError> {
+        use cudarc::driver::PushKernelArg;
+        if mask.is_empty() || (lse.is_some() && mask.valid.is_none()) {
+            return Ok(());
+        }
+        let ints = [rows, cols, queries, sequences, offset, mask.window].map(|value| value as i32);
+        let mut builder = self
+            .context
+            .stream
+            .launch_builder(&self.context.model.attention_mask);
+        builder.arg(scores);
+        match lse {
+            Some(lse) => builder.arg(lse),
+            None => builder.arg(&NULL),
+        };
+        match mask.valid {
+            Some(valid) => builder.arg(valid),
+            None => builder.arg(&NULL),
+        };
+        for value in &ints {
+            builder.arg(value);
+        }
+        unsafe { builder.launch(cfg(rows * cols)) }.map_err(cuda_err("attention mask kernel"))?;
+        Ok(())
+    }
+
     /// `target += source[offset..offset + len]`, the offset being what lets one
     /// fused weight-gradient buffer be split back into two parameters.
     /// `keep` adds into `target`; without it `target` is overwritten, which is
@@ -1163,7 +1938,7 @@ impl Gpu<'_> {
                 .arg(&(offset as i32))
                 .arg(&(len as i32))
                 .arg(&i32::from(keep))
-                .launch(cfg(if (len | offset) % 4 == 0 {
+                .launch(cfg(if (len | offset).is_multiple_of(4) {
                     len / 4
                 } else {
                     len
@@ -1171,6 +1946,79 @@ impl Gpu<'_> {
                 .map_err(cuda_err("addition kernel"))?;
         }
         Ok(())
+    }
+
+    /// `dst[..n] = a * src[..n] + b * dst[..n]`, `dst` going unread at `b = 0`.
+    pub(crate) fn axpby(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        n: usize,
+        a: f32,
+        b: f32,
+    ) -> Result<(), NetworkError> {
+        unsafe {
+            self.context
+                .stream
+                .launch_builder(&self.context.model.axpby)
+                .arg(dst)
+                .arg(src)
+                .arg(&(n as i32))
+                .arg(&a)
+                .arg(&b)
+                .launch(cfg(n))
+                .map_err(cuda_err("scaled addition kernel"))?;
+        }
+        Ok(())
+    }
+
+    /// Where a residual branch accumulates when its block's residual scale is
+    /// not one: a zeroed buffer of its own, which [`Gpu::join`] folds into the
+    /// stream scaled. At one there is none, and the branch adds straight into
+    /// the stream through its last GEMM's `beta` as it always has.
+    // ponytail: two extra kernels a branch while a layer warms up, none after.
+    // Thread the factor into that GEMM's alpha if a profile of the warmup
+    // steps ever shows these.
+    pub(crate) fn branch(
+        &self,
+        scale: f32,
+        len: usize,
+    ) -> Result<Option<CudaSlice<f32>>, NetworkError> {
+        if scale == 1.0 {
+            Ok(None)
+        } else {
+            self.zeros(len).map(Some)
+        }
+    }
+
+    /// `stream += scale * branch`, for a branch [`Gpu::branch`] set aside.
+    pub(crate) fn join(
+        &self,
+        stream: &mut CudaSlice<f32>,
+        branch: Option<CudaSlice<f32>>,
+        scale: f32,
+        len: usize,
+    ) -> Result<(), NetworkError> {
+        match branch {
+            Some(branch) => self.axpby(stream, &branch, len, scale, 1.0),
+            None => Ok(()),
+        }
+    }
+
+    /// `scale * grad`, the upstream gradient a scaled residual branch reads
+    /// in the backward pass; none at a scale of one, where it reads `grad`.
+    pub(crate) fn scaled(
+        &self,
+        grad: &CudaSlice<f32>,
+        len: usize,
+        scale: f32,
+    ) -> Result<Option<CudaSlice<f32>>, NetworkError> {
+        if scale == 1.0 {
+            return Ok(None);
+        }
+        let mut scaled = self.uninit(len)?;
+        self.axpby(&mut scaled, grad, len, scale, 0.0)?;
+        Ok(Some(scaled))
     }
 
     pub(crate) fn gather(
@@ -1257,6 +2105,7 @@ impl Gpu<'_> {
         Ok(())
     }
 
+    /// Adds row `i` of `source` onto row `rows_of[i]` of `out`.
     pub(crate) fn scatter(
         &self,
         out: &mut CudaSlice<f32>,
@@ -1335,7 +2184,7 @@ impl Gpu<'_> {
                 .arg(&(width as i32))
                 .arg(&i32::from(narrow))
                 .arg(&i32::from(gelu))
-                .launch(cfg(if width % 4 == 0 {
+                .launch(cfg(if width.is_multiple_of(4) {
                     rows * width / 4
                 } else {
                     rows * width
@@ -1366,7 +2215,7 @@ impl Gpu<'_> {
                 .arg(&(rows as i32))
                 .arg(&(width as i32))
                 .arg(&i32::from(narrow))
-                .launch(cfg(if width % 4 == 0 {
+                .launch(cfg(if width.is_multiple_of(4) {
                     rows * width / 4
                 } else {
                     rows * width
@@ -1380,7 +2229,7 @@ impl Gpu<'_> {
     ///
     /// `triple` is `[sequences, 3 * cols]` — shift, scale and gate in that
     /// order, one row per sequence, which is where
-    /// [`AdaLayerNorm`](crate::adaln::AdaLayerNorm) puts them. `rows` is
+    /// `AdaLayerNorm` puts them. `rows` is
     /// `sequences * seq_len`.
     pub(crate) fn adaln_modulate(
         &self,
@@ -1942,7 +2791,7 @@ impl Gpu<'_> {
             return self.linear_packed(&wide.all(), units, inner, x, narrow, out, rows, beta);
         }
         let scales = scales.slice(first..);
-        if rows > Q8_GEMV_ROWS || inner % 16 != 0 {
+        if rows > Q8_GEMV_ROWS || !inner.is_multiple_of(16) {
             let mut wide = self.act(units * inner, narrow)?;
             unsafe {
                 self.context
@@ -1963,7 +2812,7 @@ impl Gpu<'_> {
             .context
             .flash
             .as_ref()
-            .filter(|_| narrow && inner % 32 == 0 && rows >= Q8_MMA_ROWS);
+            .filter(|_| narrow && inner.is_multiple_of(32) && rows >= Q8_MMA_ROWS);
         if let Some(flash) = mma {
             unsafe {
                 self.context
@@ -2489,17 +3338,24 @@ impl Gpu<'_> {
 }
 
 /// The device mirror of a LoRA matrix, or an error naming what is missing.
+fn unsupported_mixer(mixer: &Mixer) -> NetworkError {
+    NetworkError::InvalidConfig(format!(
+        "the device path does not support {:?} mixers yet",
+        mixer.kind()
+    ))
+}
+
 fn device_param(param: &Param) -> Result<&DeviceParam, NetworkError> {
     param
         .device
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| NetworkError::Cuda("a LoRA adapter is not resident on the device".into()))
 }
 
 fn device_param_mut(param: &mut Param) -> Result<&mut DeviceParam, NetworkError> {
     param
         .device
-        .as_mut()
+        .as_deref_mut()
         .ok_or_else(|| NetworkError::Cuda("a LoRA adapter is not resident on the device".into()))
 }
 
@@ -2510,7 +3366,7 @@ fn device_param_mut(param: &mut Param) -> Result<&mut DeviceParam, NetworkError>
 fn head_of(model: &TransformerLm) -> Result<&DeviceParam, NetworkError> {
     match &model.lm_head {
         Some(head) => device_of(head),
-        None => model.embedding.weight.device.as_ref().ok_or_else(|| {
+        None => model.embedding.weight.device.as_deref().ok_or_else(|| {
             NetworkError::Cuda("the embedding table is not resident on the device".into())
         }),
     }
@@ -2519,7 +3375,7 @@ fn head_of(model: &TransformerLm) -> Result<&DeviceParam, NetworkError> {
 fn head_of_mut(model: &mut TransformerLm) -> Result<&mut DeviceParam, NetworkError> {
     match &mut model.lm_head {
         Some(head) => device_of_mut(head),
-        None => model.embedding.weight.device.as_mut().ok_or_else(|| {
+        None => model.embedding.weight.device.as_deref_mut().ok_or_else(|| {
             NetworkError::Cuda("the embedding table is not resident on the device".into())
         }),
     }
@@ -2529,7 +3385,7 @@ pub(crate) fn device_of(linear: &Linear) -> Result<&DeviceParam, NetworkError> {
     linear
         .weight
         .device
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| NetworkError::Cuda("a projection is not resident on the device".into()))
 }
 
@@ -2537,7 +3393,7 @@ pub(crate) fn device_of_mut(linear: &mut Linear) -> Result<&mut DeviceParam, Net
     linear
         .weight
         .device
-        .as_mut()
+        .as_deref_mut()
         .ok_or_else(|| NetworkError::Cuda("a projection is not resident on the device".into()))
 }
 
@@ -2560,8 +3416,11 @@ pub(crate) fn forward(
     model: &TransformerLm,
     context: &Arc<GpuContext>,
     batch: &TokenBatch,
+    memory: Option<&Matrix>,
+    training: bool,
+    carry: Option<&mut [Vec<MixerState>]>,
 ) -> Result<(Matrix, GpuCache), NetworkError> {
-    let cache = forward_hidden(model, context, batch)?;
+    let cache = forward_hidden(model, context, batch, memory, training, carry)?;
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
     let logits = gpu.linear(head_of(model)?, &cache.final_output.wide(), rows)?;
@@ -2575,6 +3434,9 @@ fn forward_hidden(
     model: &TransformerLm,
     context: &Arc<GpuContext>,
     batch: &TokenBatch,
+    memory: Option<&Matrix>,
+    training: bool,
+    mut carry: Option<&mut [Vec<MixerState>]>,
 ) -> Result<GpuCache, NetworkError> {
     let gpu = Gpu { context };
     let rows = batch.rows();
@@ -2612,17 +3474,55 @@ fn forward_hidden(
         d_model,
     )?;
 
-    let (hidden, stack) = forward_stack(
-        &gpu,
-        &model.blocks,
-        &model.checkpoint,
-        hidden,
-        valid,
-        valid_tokens,
+    let fusing = match (&model.config.ngram_memory, memory) {
+        (Some(config), Some(memory)) => Some(DeviceMemory::new(
+            &gpu,
+            &model.memory_fusions,
+            &config.fuse_before,
+            memory,
+            d_model,
+        )?),
+        _ => None,
+    };
+    let shape = Shape {
         rows,
         seq_len,
         sequences,
-    )?;
+    };
+    let (hidden, stack, routed) = match (&model.config.mor, model.config.looping) {
+        (Some(_), Some(_)) => {
+            let (hidden, stack, routed) = forward_routed(
+                model,
+                &gpu,
+                hidden,
+                &flags,
+                shape,
+                fusing.as_ref(),
+                training,
+                carry.as_deref_mut(),
+            )?;
+            (hidden, stack, Some(routed))
+        }
+        _ => {
+            let (hidden, mut stack, mass) = run_stack(
+                &gpu,
+                &model.blocks,
+                model.config.schedule(),
+                model.config.schedule_passes(),
+                &model.checkpoint,
+                hidden,
+                valid,
+                valid_tokens,
+                None,
+                shape,
+                carry,
+                0,
+                fusing.as_ref(),
+            )?;
+            pool_balance(&model.blocks, &mut [&mut stack], &[mass], 0.0);
+            (hidden, stack, None)
+        }
+    };
 
     let final_weight = gpu.upload(&model.final_norm.weight.value.data)?;
     // The head narrows its own operands, so the last norm stays FP32.
@@ -2637,54 +3537,475 @@ fn forward_hidden(
     )?;
 
     Ok(GpuCache {
+        depth_training: training && routed.is_some(),
         stack,
         ids,
         final_input: hidden,
         final_inverse_rms,
         final_weight,
         final_output,
+        routed,
+        memory: fusing,
     })
 }
 
-/// Every block in order over `hidden`, returning the last block's output.
+/// A batch's rows, rows per sequence and sequences.
+#[derive(Clone, Copy)]
+struct Shape {
+    rows: usize,
+    seq_len: usize,
+    sequences: usize,
+}
+
+/// The depth-routed forward, as the host's `forward_batch_core`: the
+/// prelude, each loop pass over the tokens its router keeps, gated into the
+/// residual, then the coda. Returns the coda's stack, which carries the
+/// whole forward's auxiliary loss and expert loads.
+#[allow(clippy::too_many_arguments)]
+fn forward_routed(
+    model: &TransformerLm,
+    gpu: &Gpu<'_>,
+    hidden: CudaSlice<f32>,
+    flags: &[i32],
+    shape: Shape,
+    fusing: Option<&DeviceMemory>,
+    training: bool,
+    mut carry: Option<&mut [Vec<MixerState>]>,
+) -> Result<(CudaSlice<f32>, GpuStack, Routed), NetworkError> {
+    let mor = model.config.mor.as_ref().expect("depth routing");
+    let looping = model.config.looping.expect("depth routing needs a loop");
+    let Shape { rows, seq_len, .. } = shape;
+    let d_model = model.config.d_model;
+    let loop_end = looping.start + looping.len;
+    let checkpoint = &model.checkpoint;
+    let valid_tokens = flags.iter().filter(|&&flag| flag != 0).count();
+    // Each sequence's absolute first position, which depth routing reads.
+    let offsets: Vec<usize> = match carry.as_deref() {
+        Some(carry) => carry
+            .iter()
+            .map(|states| states.first().map_or(0, MixerState::len))
+            .collect(),
+        None => vec![0; shape.sequences],
+    };
+    let positions: Vec<usize> = (0..rows)
+        .map(|row| offsets[row / seq_len] + row % seq_len)
+        .collect();
+    let mut masses = Vec::with_capacity(looping.count + 2);
+    let (mut hidden, mut prelude, mass) = run_stack(
+        gpu,
+        &model.blocks,
+        (0..looping.start).collect(),
+        vec![0; looping.start],
+        checkpoint,
+        hidden,
+        gpu.upload_flags(flags)?,
+        valid_tokens,
+        None,
+        shape,
+        carry.as_deref_mut(),
+        0,
+        fusing,
+    )?;
+    masses.push(mass);
+
+    let rows_of = gpu.upload_indices(&(0..rows as u32).collect::<Vec<_>>())?;
+    let mut candidates: Vec<bool> = flags.iter().map(|&flag| flag != 0).collect();
+    let mut passes = Vec::with_capacity(looping.count);
+    let mut depth_loss = 0.0;
+    for pass in 0..looping.count {
+        // The router's GEMV on the device, its sigmoid and the selection on
+        // the host: one read-back of `rows` logits a pass.
+        let router = gpu.upload(&model.depth_routers[pass].weight.value.data)?;
+        let mut logits = gpu.zeros(rows)?;
+        gemm_rhs_transposed(
+            gpu.context,
+            &hidden,
+            d_model,
+            &router,
+            d_model,
+            &mut logits,
+            1,
+            rows,
+            1,
+            d_model,
+            1.0f32,
+            0.0f32,
+        )?;
+        let logits = gpu.download(&logits)?;
+        let gates: Vec<f32> = logits
+            .iter()
+            .zip(&candidates)
+            .map(|(&logit, &candidate)| {
+                if candidate {
+                    mor.alpha * crate::gated_delta::sigmoid(logit)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let selection = model.select_depth(
+            pass,
+            &candidates,
+            &gates,
+            &logits,
+            &positions,
+            seq_len,
+            training,
+        )?;
+        depth_loss += selection.aux_loss;
+        let first_state = looping.start + pass * looping.len;
+        let scale: Vec<f32> = selection
+            .active
+            .iter()
+            .zip(&gates)
+            .map(|(&active, &gate)| if active { gate - selection.shift } else { 0.0 })
+            .collect();
+        let read_only = crate::transformer::read_only_rows(
+            mor.exited,
+            flags.iter().map(|&flag| flag != 0),
+            &selection.active,
+        );
+        let scale = gpu.upload(&scale)?;
+        let input = gpu
+            .context
+            .stream
+            .clone_dtod(&hidden)
+            .map_err(cuda_err("device copy"))?;
+        let (stack, output) = if selection.active.contains(&true) {
+            let active: Vec<i32> = selection.active.iter().map(|&a| i32::from(a)).collect();
+            let count = active.iter().filter(|&&a| a != 0).count();
+            // The mixers see the active rows and the read-only ones.
+            let seen: Vec<i32> = if read_only.is_empty() {
+                active.clone()
+            } else {
+                flags.to_vec()
+            };
+            let seen_count = seen.iter().filter(|&&a| a != 0).count();
+            // The feed forwards run on the active rows gathered.
+            // ponytail: the mixers mask the inactive rows instead of compacting
+            // them; compact GDN and window rows too if probe 1 shows the masked
+            // rows cost more than 5% of the step.
+            let compact = if active != flags {
+                let rows_of: Vec<u32> = (0..rows as u32)
+                    .filter(|&row| selection.active[row as usize])
+                    .collect();
+                let frozen = Frozen::new(gpu, &hidden, &read_only, d_model)?;
+                Some(Compact {
+                    rows_of: gpu.upload_indices(&rows_of)?,
+                    valid: gpu.upload_flags(&vec![1; count])?,
+                    count,
+                    holes: seen != flags,
+                    frozen,
+                })
+            } else {
+                None
+            };
+            let (output, stack, mass) = run_stack(
+                gpu,
+                &model.blocks,
+                (looping.start..loop_end).collect(),
+                vec![pass; looping.len],
+                checkpoint,
+                gpu.context
+                    .stream
+                    .clone_dtod(&hidden)
+                    .map_err(cuda_err("device copy"))?,
+                gpu.upload_flags(&seen)?,
+                seen_count,
+                compact,
+                shape,
+                carry.as_deref_mut(),
+                first_state,
+                fusing,
+            )?;
+            masses.push(mass);
+            // `hidden += g * output` on the active rows; `g` is zero elsewhere.
+            gpu.scatter_scaled(&mut hidden, &output, &rows_of, &scale, rows, d_model)?;
+            (Some(stack), Some(output))
+        } else if read_only.is_empty() {
+            // No token takes the pass: its states skip the chunk.
+            for states in carry.iter_mut().flat_map(|carry| carry.iter_mut()) {
+                for state in &mut states[first_state..first_state + looping.len] {
+                    state.skip(seq_len);
+                }
+            }
+            (None, None)
+        } else {
+            // Read-only rows still write into a carried state, each block
+            // from their frozen stream; the outputs are dropped.
+            // ponytail: runs each whole block for its mixer's writes; a
+            // mixer-only write if a pass without active rows shows in a profile.
+            if let Some(carry) = carry.as_deref_mut() {
+                for (offset, index) in (looping.start..loop_end).enumerate() {
+                    run_stack(
+                        gpu,
+                        &model.blocks,
+                        vec![index],
+                        vec![pass],
+                        &[],
+                        gpu.context
+                            .stream
+                            .clone_dtod(&hidden)
+                            .map_err(cuda_err("device copy"))?,
+                        gpu.upload_flags(flags)?,
+                        valid_tokens,
+                        None,
+                        shape,
+                        Some(&mut *carry),
+                        first_state + offset,
+                        None,
+                    )?;
+                }
+            }
+            (None, None)
+        };
+        candidates = selection.active.clone();
+        passes.push(DevicePass {
+            stack,
+            input,
+            output,
+            router,
+            scale,
+            active: selection.active,
+            gates,
+            aux_grad: selection.aux_grad,
+            quantile: selection.quantile,
+        });
+    }
+
+    let coda = model.config.n_layers - loop_end;
+    let (hidden, mut stack, mass) = run_stack(
+        gpu,
+        &model.blocks,
+        (loop_end..model.config.n_layers).collect(),
+        vec![0; coda],
+        checkpoint,
+        hidden,
+        gpu.upload_flags(flags)?,
+        valid_tokens,
+        None,
+        shape,
+        carry,
+        loop_end + (looping.count - 1) * looping.len,
+        fusing,
+    )?;
+    masses.push(mass);
+    {
+        let mut stacks: Vec<&mut GpuStack> = std::iter::once(&mut prelude)
+            .chain(passes.iter_mut().filter_map(|pass| pass.stack.as_mut()))
+            .chain(std::iter::once(&mut stack))
+            .collect();
+        pool_balance(&model.blocks, &mut stacks, &masses, depth_loss);
+    }
+    stack.loads = std::iter::once(&prelude)
+        .chain(passes.iter().filter_map(|pass| pass.stack.as_ref()))
+        .chain(std::iter::once(&stack))
+        .flat_map(|stack| stack.loads.clone())
+        .collect();
+    Ok((
+        hidden,
+        stack,
+        Routed {
+            prelude,
+            passes,
+            rows_of,
+        },
+    ))
+}
+
+/// The blocks `schedule` names, in its order, over `hidden`, returning the
+/// last one's output.
 #[allow(clippy::too_many_arguments)]
 fn forward_stack(
     gpu: &Gpu<'_>,
     blocks: &[TransformerBlock],
+    schedule: Vec<usize>,
+    passes: Vec<usize>,
     checkpoint: &[bool],
-    mut hidden: CudaSlice<f32>,
+    hidden: CudaSlice<f32>,
     valid: CudaSlice<i32>,
     valid_tokens: usize,
     rows: usize,
     seq_len: usize,
     sequences: usize,
+    carry: Option<&mut [Vec<MixerState>]>,
 ) -> Result<(CudaSlice<f32>, GpuStack), NetworkError> {
-    let mut caches = Vec::with_capacity(blocks.len());
+    let shape = Shape {
+        rows,
+        seq_len,
+        sequences,
+    };
+    let (hidden, mut stack, mass) = run_stack(
+        gpu,
+        blocks,
+        schedule,
+        passes,
+        checkpoint,
+        hidden,
+        valid,
+        valid_tokens,
+        None,
+        shape,
+        carry,
+        0,
+        None,
+    )?;
+    pool_balance(blocks, &mut [&mut stack], &[mass], 0.0);
+    Ok((hidden, stack))
+}
+
+/// The balance loss of each routed block over its load in every stack, the
+/// host's MoeLayer::pool_passes, added with `extra` to the last stack's
+/// auxiliary loss, which then holds them all; every stack's `pooled` becomes
+/// the totals its balance gradient reads.
+fn pool_balance(
+    blocks: &[TransformerBlock],
+    stacks: &mut [&mut GpuStack],
+    masses: &[Vec<Vec<f32>>],
+    extra: f32,
+) {
+    let mut auxiliary_loss = stacks.iter().map(|stack| stack.auxiliary_loss).sum::<f32>() + extra;
+    let mut pooled = vec![(Vec::new(), 0, Vec::new()); blocks.len()];
+    for (stack, mass) in stacks.iter().zip(masses) {
+        for (index, ((counts, tokens), mass)) in stack.pooled.iter().zip(mass).enumerate() {
+            let (sum_counts, sum_tokens, sum_mass): &mut (Vec<usize>, usize, Vec<f32>) =
+                &mut pooled[index];
+            // A stack without this block reports empty sums; never shrink.
+            sum_counts.resize(sum_counts.len().max(counts.len()), 0);
+            sum_mass.resize(sum_mass.len().max(mass.len()), 0.0);
+            sum_counts
+                .iter_mut()
+                .zip(counts)
+                .for_each(|(sum, n)| *sum += n);
+            sum_mass.iter_mut().zip(mass).for_each(|(sum, m)| *sum += m);
+            *sum_tokens += tokens;
+        }
+    }
+    for (block, (counts, tokens, mass)) in blocks.iter().zip(&pooled) {
+        if let FeedForward::Moe(moe) = &block.feed_forward
+            && *tokens > 0
+        {
+            let slots = (tokens * moe.config.experts_per_token) as f32;
+            let balance: f32 = counts
+                .iter()
+                .zip(mass)
+                .map(|(&count, &mass)| (count as f32 / slots) * (mass / *tokens as f32))
+                .sum();
+            auxiliary_loss += moe.config.num_experts as f32 * moe.config.aux_loss_weight * balance;
+        }
+    }
+    let totals: Vec<(Vec<usize>, usize)> = pooled
+        .into_iter()
+        .map(|(counts, tokens, _)| (counts, tokens))
+        .collect();
+    let last = stacks.len() - 1;
+    for (at, stack) in stacks.iter_mut().enumerate() {
+        stack.pooled = totals.clone();
+        stack.auxiliary_loss = if at == last { auxiliary_loss } else { 0.0 };
+    }
+}
+
+/// [`forward_stack`] before the balance loss ([`pool_balance`]): returns
+/// each block's pooled probability mass beside the stack. A pass reads and
+/// advances carried state `first_state` plus its position, and a block an
+/// n-gram fusion sits before takes it first.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_stack(
+    gpu: &Gpu<'_>,
+    blocks: &[TransformerBlock],
+    schedule: Vec<usize>,
+    passes: Vec<usize>,
+    checkpoint: &[bool],
+    mut hidden: CudaSlice<f32>,
+    valid: CudaSlice<i32>,
+    valid_tokens: usize,
+    compact: Option<Compact>,
+    shape: Shape,
+    mut carry: Option<&mut [Vec<MixerState>]>,
+    first_state: usize,
+    fusing: Option<&DeviceMemory>,
+) -> Result<(CudaSlice<f32>, GpuStack, Vec<Vec<f32>>), NetworkError> {
+    let Shape {
+        rows,
+        seq_len,
+        sequences,
+    } = shape;
+    let mut caches = Vec::with_capacity(schedule.len());
+    let mut carried = Vec::with_capacity(schedule.len());
+    let mut fused = Vec::with_capacity(schedule.len());
     let mut loads = Vec::new();
     let mut auxiliary_loss = 0.0;
-    for (index, block) in blocks.iter().enumerate() {
+    // Per block: pooled expert counts, valid tokens and probability mass.
+    let mut pooled = vec![(Vec::new(), 0, Vec::new()); blocks.len()];
+    for (position, (&index, &pass)) in schedule.iter().zip(&passes).enumerate() {
+        let state = first_state + position;
+        let mut states: Option<Vec<MixerState>> = carry
+            .as_deref()
+            .map(|carry| carry.iter().map(|stream| stream[state].clone()).collect());
+        let checkpointed = checkpoint.get(index) == Some(&true);
+        carried.push(states.clone().filter(|_| checkpointed));
+        let point = fusing.and_then(|memory| {
+            let point = memory.before.iter().position(|&before| before == index)?;
+            Some((point, memory))
+        });
+        fused.push(match point {
+            Some((point, memory)) => {
+                let (output, saved) = fuse_forward(gpu, memory, point, hidden)?;
+                hidden = output;
+                Some(saved)
+            }
+            None => None,
+        });
+        if let Some(frozen) = compact.as_ref().and_then(|compact| compact.frozen.as_ref()) {
+            frozen.overwrite(gpu, &mut hidden, blocks[index].d_model())?;
+        }
         let (output, cache) = forward_block(
             gpu,
-            block,
+            &blocks[index],
             hidden,
             &valid,
             valid_tokens,
             rows,
             seq_len,
             sequences,
+            pass,
             &mut auxiliary_loss,
+            states.as_deref_mut(),
+            compact.as_ref(),
         )?;
+        if let (Some(carry), Some(states)) = (carry.as_deref_mut(), states) {
+            for (stream, value) in carry.iter_mut().zip(states) {
+                stream[state] = value;
+            }
+        }
         if let FfnCache::Moe(moe) = &cache.feed_forward {
             let slots = moe.routed.max(1) as f32;
             loads.push(moe.counts.iter().map(|&n| n as f32 / slots).collect());
+            let (counts, tokens, mass) = &mut pooled[index];
+            counts.resize(moe.counts.len(), 0);
+            mass.resize(moe.mass.len(), 0.0);
+            counts
+                .iter_mut()
+                .zip(&moe.counts)
+                .for_each(|(sum, n)| *sum += n);
+            mass.iter_mut()
+                .zip(&moe.mass)
+                .for_each(|(sum, m)| *sum += m);
+            *tokens += compact
+                .as_ref()
+                .map_or(valid_tokens, |compact| compact.count);
         }
-        caches.push(if checkpoint.get(index) == Some(&true) {
+        caches.push(if checkpointed {
             Saved::Input(cache.input)
         } else {
             Saved::Cache(cache)
         });
         hidden = output;
     }
+    let (pooled, mass): (Vec<_>, Vec<_>) = pooled
+        .into_iter()
+        .map(|(counts, tokens, mass)| ((counts, tokens), mass))
+        .unzip();
     Ok((
         hidden,
         GpuStack {
@@ -2694,9 +4015,16 @@ fn forward_stack(
             valid_tokens,
             valid,
             blocks: caches,
+            carried,
+            schedule,
+            passes,
+            pooled,
             loads,
             auxiliary_loss,
+            compact,
+            fused,
         },
+        mass,
     ))
 }
 
@@ -2718,6 +4046,8 @@ pub(crate) fn stack_forward(
     let (hidden, stack) = forward_stack(
         &gpu,
         blocks,
+        (0..blocks.len()).collect(),
+        vec![0; blocks.len()],
         &[],
         hidden,
         valid,
@@ -2725,6 +4055,7 @@ pub(crate) fn stack_forward(
         rows,
         seq_len,
         rows / seq_len,
+        None,
     )?;
     Ok((gpu.matrix(&hidden, rows, input.cols)?, stack))
 }
@@ -2755,7 +4086,7 @@ pub(crate) fn stack_backward(
     };
     // Slot 0 is the final norm's, which this stack does not have.
     let mut grad_norms = gpu.zeros(norm_slots(blocks.len()) * d_model)?;
-    let grad = backward_stack(&gpu, blocks, stack, grad, grad_act, &mut grad_norms)?;
+    let grad = backward_stack(&gpu, blocks, stack, grad, grad_act, &mut grad_norms, None)?;
     let values = gpu.download(&grad_norms)?;
     accumulate_block_norms(blocks, &values, d_model);
     gpu.matrix(&grad, rows, d_model)
@@ -2773,6 +4104,7 @@ fn stack_operand(gpu: &Gpu<'_>, blocks: &[TransformerBlock], index: Option<usize
 }
 
 /// Every block from the top down, returning `dL/dinput` of the bottom one.
+#[allow(clippy::too_many_arguments)]
 fn backward_stack(
     gpu: &Gpu<'_>,
     blocks: &mut [TransformerBlock],
@@ -2780,15 +4112,40 @@ fn backward_stack(
     mut grad_hidden: CudaSlice<f32>,
     mut grad_hidden_act: Option<Act>,
     grad_norms: &mut CudaSlice<f32>,
+    mut memory: Option<&mut MemoryGrads<'_>>,
 ) -> Result<CudaSlice<f32>, NetworkError> {
-    let operands: Vec<_> = (0..blocks.len())
-        .map(|index| stack_operand(gpu, blocks, index.checked_sub(1)))
+    // Each pass hands its input gradient to the pass below it, which is not
+    // the block below it once blocks loop.
+    let schedule = &stack.schedule;
+    let Some(&top) = schedule.last() else {
+        return Ok(grad_hidden);
+    };
+    let d_model = blocks[top].d_model();
+    let len = stack.rows * d_model;
+    // A stack that starts below a routed pass or a fusion makes the top
+    // block's operand copy itself.
+    if grad_hidden_act.is_none()
+        && let Some(narrow) = stack_operand(gpu, blocks, Some(top))
+    {
+        grad_hidden_act = Some(gpu.narrowed(&grad_hidden.slice(..), len, narrow)?);
+    }
+    let operands: Vec<_> = (0..schedule.len())
+        .map(|pass| {
+            stack_operand(
+                gpu,
+                blocks,
+                pass.checked_sub(1).map(|below| schedule[below]),
+            )
+        })
         .collect();
-    for (index, (block, saved)) in blocks.iter_mut().zip(&stack.blocks).enumerate().rev() {
+    let mut frozen_grad: Option<CudaSlice<f32>> = None;
+    for (position, (&index, saved)) in schedule.iter().zip(&stack.blocks).enumerate().rev() {
+        let block = &mut blocks[index];
         let recomputed;
         let block_cache = match saved {
             Saved::Cache(cache) => cache,
             Saved::Input(input) => {
+                let mut states = stack.carried[position].clone();
                 // The auxiliary loss was counted on the first pass.
                 recomputed = forward_block(
                     gpu,
@@ -2799,7 +4156,10 @@ fn backward_stack(
                     stack.rows,
                     stack.seq_len,
                     stack.sequences,
+                    stack.passes[position],
                     &mut 0.0,
+                    states.as_deref_mut(),
+                    stack.compact.as_ref(),
                 )?
                 .1;
                 &recomputed
@@ -2811,10 +4171,49 @@ fn backward_stack(
             block_cache,
             &grad_hidden,
             grad_hidden_act.as_ref(),
-            operands[index],
+            operands[position],
             stack,
             grad_norms,
             index,
+        )?;
+        // A read-only row's input gradient skips the fusion and the blocks
+        // below: its input was the frozen stream.
+        if let Some(frozen) = stack
+            .compact
+            .as_ref()
+            .and_then(|compact| compact.frozen.as_ref())
+        {
+            let rows = frozen.take(gpu, &mut grad_hidden, d_model)?;
+            match &mut frozen_grad {
+                Some(sum) => gpu.axpby(sum, &rows, frozen.count * d_model, 1.0, 1.0)?,
+                None => frozen_grad = Some(rows),
+            }
+            if let Some(act) = &grad_hidden_act {
+                grad_hidden_act =
+                    Some(gpu.narrowed(&grad_hidden.slice(..), len, act.is_narrow())?);
+            }
+        }
+        if let Some(Some(saved)) = stack.fused.get(position) {
+            let grads = memory
+                .as_deref_mut()
+                .expect("a fused stack's backward is handed the memory gradients");
+            (grad_hidden, grad_hidden_act) =
+                fuse_backward(gpu, grads, saved, &grad_hidden, operands[position])?;
+        }
+    }
+    if let (Some(frozen), Some(sum)) = (
+        stack
+            .compact
+            .as_ref()
+            .and_then(|compact| compact.frozen.as_ref()),
+        frozen_grad,
+    ) {
+        gpu.scatter(
+            &mut grad_hidden,
+            &sum,
+            &frozen.rows_of,
+            frozen.count,
+            d_model,
         )?;
     }
     Ok(grad_hidden)
@@ -2844,17 +4243,14 @@ fn forward_block(
     rows: usize,
     seq_len: usize,
     sequences: usize,
+    pass: usize,
     auxiliary_loss: &mut f32,
+    carry: Option<&mut [MixerState]>,
+    compact: Option<&Compact>,
 ) -> Result<(CudaSlice<f32>, BlockCache), NetworkError> {
-    let attention = &block.attention;
-    let d_model = attention.d_model();
-    let heads = attention.num_heads();
-    let kv_heads = attention.num_kv_heads();
-    let head_dim = attention.head_dim();
-    let causal = attention.is_causal();
-    let scale = (head_dim as f32).sqrt().recip();
-    let query_width = heads * head_dim;
-
+    let d_model = block.d_model();
+    let holes = compact.is_some_and(|compact| compact.holes);
+    let ffn_tokens = compact.map_or(valid_tokens, |compact| compact.count);
     // Every activation here is a GEMM operand or a gather source, so all of
     // them follow the context flag.
     let narrow = gpu.context.mixed_precision;
@@ -2872,6 +4268,428 @@ fn forward_block(
         true,
     )?;
     let mut residual = residual.expect("a norm asked for a duplicate returns one");
+
+    let mixer = forward_mixer(
+        gpu,
+        block,
+        &attention_normed,
+        &mut residual,
+        valid,
+        valid_tokens,
+        rows,
+        seq_len,
+        sequences,
+        carry,
+        holes,
+    )?;
+    let residual_scale = block.residual_scale;
+
+    let feed_forward_weight = gpu.upload(&block.feed_forward_norm.weight.value.data)?;
+    let (feed_forward_normed, feed_forward_inverse_rms, output) = gpu.rmsnorm(
+        &residual,
+        &feed_forward_weight.as_view(),
+        rows,
+        d_model,
+        block.feed_forward_norm.eps,
+        ffn_narrow,
+        true,
+    )?;
+    let mut output = output.expect("a norm asked for a duplicate returns one");
+    // A routed loop pass runs its feed forward on the active rows gathered,
+    // and the cache keeps them gathered; the other rows keep their residual.
+    let (feed_forward_normed, ffn_rows, ffn_valid, mut gathered) = match compact {
+        Some(compact) => {
+            let mut normed = gpu.act(ffn_tokens * d_model, ffn_narrow)?;
+            // The scale goes unread at `scaled = false`.
+            gpu.gather_scaled(
+                &mut normed,
+                &feed_forward_normed.all(),
+                ffn_narrow,
+                &compact.rows_of,
+                &feed_forward_inverse_rms,
+                false,
+                ffn_tokens,
+                d_model,
+            )?;
+            let out = gpu.zeros(ffn_tokens * d_model)?;
+            (normed, ffn_tokens, &compact.valid, Some(out))
+        }
+        None => (feed_forward_normed, rows, valid, None),
+    };
+    let mut branch = match gathered {
+        Some(_) => None,
+        None => gpu.branch(residual_scale, rows * d_model)?,
+    };
+    let target = gathered.as_mut().or(branch.as_mut()).unwrap_or(&mut output);
+    let feed_forward = match &block.feed_forward {
+        FeedForward::SwiGlu(ffn) => FfnCache::Dense(forward_swiglu(
+            gpu,
+            ffn,
+            &feed_forward_normed,
+            target,
+            ffn_rows,
+        )?),
+        FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
+        FeedForward::Moe(moe) => {
+            // The balance loss waits for the pooled load; see forward_stack.
+            let (cache, z_loss) = forward_moe(
+                gpu,
+                moe,
+                &feed_forward_normed,
+                target,
+                ffn_valid,
+                ffn_tokens,
+                ffn_rows,
+                pass,
+            )?;
+            *auxiliary_loss += z_loss;
+            FfnCache::Moe(Box::new(cache))
+        }
+    };
+    gpu.join(&mut output, branch, residual_scale, rows * d_model)?;
+    if let (Some(compact), Some(gathered)) = (compact, gathered) {
+        let len = ffn_rows * d_model;
+        let scaled = gpu.scaled(&gathered, len, residual_scale)?;
+        let branch = scaled.as_ref().unwrap_or(&gathered);
+        gpu.scatter(&mut output, branch, &compact.rows_of, ffn_rows, d_model)?;
+    }
+
+    Ok((
+        output,
+        BlockCache {
+            input,
+            attention_weight,
+            attention_inverse_rms,
+            attention_normed,
+            mixer,
+            residual,
+            feed_forward_weight,
+            feed_forward_inverse_rms,
+            feed_forward_normed,
+            feed_forward,
+        },
+    ))
+}
+
+/// A gated delta layer's carried chunk: it starts from `states` and leaves
+/// each sequence's final recurrent state and convolution tail in them, as
+/// `GatedDeltaNet::forward_train_carried` does.
+// ponytail: the initial and final states (about 0.75 MiB a sequence at the
+// Kaze shape) and the conv tail rows still cross PCIe once per layer and
+// chunk; keep them on the device if a profile shows it.
+fn gated_delta_carried(
+    gdn: &crate::gpu_gated_delta::Gdn<'_>,
+    weights: &crate::gpu_gated_delta::DeviceGatedDelta,
+    input: &CudaSlice<f32>,
+    states: &mut [MixerState],
+    valid: CudaSlice<i32>,
+    seq_len: usize,
+    holes: bool,
+) -> Result<crate::gpu_gated_delta::GatedDeltaActivations, NetworkError> {
+    let config = &weights.config;
+    let (heads, dk, dv) = (config.n_heads, config.key_dim, config.value_dim);
+    let width = heads * (2 * dk + dv);
+    let sequences = states.len();
+    let mut carried = states
+        .iter_mut()
+        .map(|state| match state {
+            MixerState::GatedDelta(state) => Ok(state),
+            _ => Err(state_mismatch()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let initial: Vec<f32> = carried
+        .iter()
+        .flat_map(|state| {
+            state
+                .heads
+                .iter()
+                .flat_map(|head| head.data.iter().copied())
+        })
+        .collect();
+    let tail: Vec<f32> = carried
+        .iter()
+        .flat_map(|state| state.conv_tail.data.iter().copied())
+        .collect();
+    let gpu = &gdn.gpu;
+    let acts = gdn.forward_carried(
+        weights,
+        input,
+        sequences * seq_len,
+        seq_len,
+        valid,
+        Some(crate::gpu_gated_delta::Carried {
+            heads: &initial,
+            tail: &tail,
+        }),
+        holes,
+    )?;
+
+    // Only the final state slots and the last valid conv rows come back.
+    let stream = &gpu.context.stream;
+    let fetch = |source: &CudaSlice<f32>, start: usize, target: &mut [f32]| {
+        stream
+            .memcpy_dtoh(&source.slice(start..start + target.len()), target)
+            .map_err(cuda_err("device to host copy"))
+    };
+    let flags = gpu.download_signed(&acts.valid)?;
+    let (chunks, size) = (seq_len.div_ceil(config.chunk.max(1)), dv * dk);
+    for (sequence, state) in carried.iter_mut().enumerate() {
+        for (head, matrix) in state.heads.iter_mut().enumerate() {
+            let pair = sequence * heads + head;
+            fetch(
+                &acts.states,
+                (pair * (chunks + 1) + chunks) * size,
+                &mut matrix.data,
+            )?;
+        }
+        let keep = state.conv_tail.data.len();
+        let valid_rows: Vec<usize> = (0..seq_len)
+            .filter(|row| flags[sequence * seq_len + row] != 0)
+            .collect();
+        let mut joined = std::mem::take(&mut state.conv_tail.data);
+        for &row in &valid_rows[valid_rows.len().saturating_sub(keep / width)..] {
+            let start = joined.len();
+            joined.resize(start + width, 0.0);
+            fetch(
+                &acts.pre,
+                (sequence * seq_len + row) * width,
+                &mut joined[start..],
+            )?;
+        }
+        state.conv_tail.data = joined.split_off(joined.len() - keep);
+        state.len += seq_len;
+    }
+    Ok(acts)
+}
+
+/// The mixer half of [`forward_block`]: from the normed input to the branch
+/// added onto `residual`, returning what the backward pass reads again.
+#[allow(clippy::too_many_arguments)]
+fn forward_mixer(
+    gpu: &Gpu<'_>,
+    block: &TransformerBlock,
+    attention_normed: &Act,
+    residual: &mut CudaSlice<f32>,
+    valid: &CudaSlice<i32>,
+    valid_tokens: usize,
+    rows: usize,
+    seq_len: usize,
+    sequences: usize,
+    carry: Option<&mut [MixerState]>,
+    holes: bool,
+) -> Result<MixerCache, NetworkError> {
+    match &block.mixer {
+        Mixer::Attention(attention) => forward_attention(
+            gpu,
+            attention,
+            block.residual_scale,
+            attention_normed,
+            residual,
+            padding(valid, valid_tokens, rows),
+            rows,
+            seq_len,
+            sequences,
+            carry.map(|states| (states, valid)),
+        )
+        .map(MixerCache::Attention),
+        Mixer::GatedDelta(layer) => {
+            let gdn = gated_delta_gpu(gpu)?;
+            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
+            // ponytail: one FP32 copy of the normed input per layer, widened
+            // from BF16 under mixed precision, because the layer's kernels
+            // are FP32 only; BF16 kernels if a profile ever shows the casts.
+            let input = gpu.widened(attention_normed, rows * weights.d_model)?;
+            let valid = gpu
+                .context
+                .stream
+                .clone_dtod(valid)
+                .map_err(cuda_err("device copy"))?;
+            let acts = match carry {
+                Some(states) => {
+                    gated_delta_carried(&gdn, &weights, &input, states, valid, seq_len, holes)?
+                }
+                None => gdn.forward_carried(&weights, &input, rows, seq_len, valid, None, holes)?,
+            };
+            gpu.axpby(
+                residual,
+                &acts.output,
+                rows * weights.d_model,
+                block.residual_scale,
+                1.0,
+            )?;
+            Ok(MixerCache::GatedDelta(Box::new(GatedDeltaCache {
+                input,
+                acts,
+            })))
+        }
+        Mixer::Mla(mla) => crate::gpu_mla::forward(
+            gpu,
+            mla,
+            attention_normed,
+            residual,
+            padding(valid, valid_tokens, rows),
+            rows,
+            seq_len,
+            sequences,
+            block.residual_scale,
+            carry,
+        )
+        .map(|cache| MixerCache::Mla(Box::new(cache))),
+    }
+}
+
+/// A carried chunk's attention core runs over every sequence's history rows,
+/// then its own chunk rows: `before` rows ahead of each chunk, zero-padded at
+/// the front where a sequence has fewer. The history is a constant.
+pub(crate) struct Joined {
+    pub(crate) before: usize,
+    /// Each sequence's position of its first chunk row.
+    pub(crate) offsets: Vec<usize>,
+    /// One flag a joined row: zero on the front padding and on holes.
+    pub(crate) valid: CudaSlice<i32>,
+    /// The attention output over the joined rows, which the backward reads.
+    pub(crate) merged: Act,
+}
+
+/// Per sequence, `before` rows of `history` (`[sequences, before,
+/// history_width]` on the host, landing at `column`), then the `seq_len`
+/// rows of `chunk`: `[sequences, before + seq_len, width]`, zero elsewhere.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn join_rows(
+    gpu: &Gpu<'_>,
+    chunk: &Act,
+    history: &[f32],
+    before: usize,
+    seq_len: usize,
+    sequences: usize,
+    width: usize,
+    column: usize,
+    history_width: usize,
+) -> Result<Act, NetworkError> {
+    let joined_len = before + seq_len;
+    let mut joined = gpu.act(sequences * joined_len * width, chunk.is_narrow())?;
+    gpu.context
+        .stream
+        .memset_zeros(joined.destination())
+        .map_err(cuda_err("joined rows clear"))?;
+    if before > 0 && history_width > 0 {
+        let history = gpu.narrowed(&gpu.upload(history)?.as_view(), history.len(), false)?;
+        gpu.strided_copy(
+            &mut joined,
+            (joined_len * width, column, width),
+            &history,
+            (before * history_width, 0, history_width),
+            sequences,
+            before,
+            history_width,
+            false,
+        )?;
+    }
+    gpu.strided_copy(
+        &mut joined,
+        (joined_len * width, before * width, width),
+        chunk,
+        (seq_len * width, 0, width),
+        sequences,
+        seq_len,
+        width,
+        false,
+    )?;
+    Ok(joined)
+}
+
+/// The chunk rows of a [`join_rows`] buffer.
+pub(crate) fn chunk_rows(
+    gpu: &Gpu<'_>,
+    joined: &Act,
+    before: usize,
+    seq_len: usize,
+    sequences: usize,
+    width: usize,
+) -> Result<Act, NetworkError> {
+    let mut chunk = gpu.act(sequences * seq_len * width, joined.is_narrow())?;
+    gpu.strided_copy(
+        &mut chunk,
+        (seq_len * width, 0, width),
+        joined,
+        ((before + seq_len) * width, before * width, width),
+        sequences,
+        seq_len,
+        width,
+        false,
+    )?;
+    Ok(chunk)
+}
+
+/// [`Gpu::rope`] over sequences of `seq_len` rows, each from its own first
+/// position in `offsets`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rope_at(
+    gpu: &Gpu<'_>,
+    tensor: &mut Act,
+    tables: &DeviceRope,
+    offsets: &[usize],
+    seq_len: usize,
+    heads: usize,
+    head_dim: usize,
+    direction: f32,
+    width: usize,
+    column: usize,
+) -> Result<(), NetworkError> {
+    for (sequence, &start) in offsets.iter().enumerate() {
+        gpu.rope_from(
+            tensor,
+            tables,
+            seq_len,
+            heads,
+            head_dim,
+            seq_len,
+            direction,
+            width,
+            sequence * seq_len * width + column,
+            start,
+        )?;
+    }
+    Ok(())
+}
+
+fn state_mismatch() -> NetworkError {
+    NetworkError::InvalidConfig("a carried state does not match its layer's mixer".into())
+}
+
+/// `valid` when it flags any padding: a batch without any skips the masking.
+fn padding(valid: &CudaSlice<i32>, valid_tokens: usize, rows: usize) -> Option<&CudaSlice<i32>> {
+    (valid_tokens < rows).then_some(valid)
+}
+
+/// The Gated DeltaNet kernels. They run in FP32 only, so under mixed
+/// precision the callers widen the BF16 input and the gradient stays FP32
+/// ([`MixerCache::grad_narrow`]).
+fn gated_delta_gpu<'a>(gpu: &Gpu<'a>) -> Result<crate::gpu_gated_delta::Gdn<'a>, NetworkError> {
+    crate::gpu_gated_delta::Gdn::new(gpu.context)
+}
+
+/// [`forward_mixer`] for attention.
+#[allow(clippy::too_many_arguments)]
+fn forward_attention(
+    gpu: &Gpu<'_>,
+    attention: &crate::attention::MultiHeadAttention,
+    residual_scale: f32,
+    attention_normed: &Act,
+    residual: &mut CudaSlice<f32>,
+    padding: Option<&CudaSlice<i32>>,
+    rows: usize,
+    seq_len: usize,
+    sequences: usize,
+    carry: Option<(&mut [MixerState], &CudaSlice<i32>)>,
+) -> Result<AttentionCache, NetworkError> {
+    let d_model = attention.d_model();
+    let heads = attention.num_heads();
+    let kv_heads = attention.num_kv_heads();
+    let head_dim = attention.head_dim();
+    let causal = attention.is_causal();
+    let query_width = heads * head_dim;
+    let narrow = gpu.context.mixed_precision;
 
     // Query, key and value read the same input and differ only in width, so
     // they are one GEMM against their three weight matrices packed end to end.
@@ -2903,7 +4721,6 @@ fn forward_block(
         rows,
     )?;
     let key_base = query_width;
-    let value_base = query_width + kv_width;
 
     let tables = gpu.rope_tables(&attention.rope)?;
     if seq_len > tables.max_seq_len {
@@ -2912,19 +4729,219 @@ fn forward_block(
             max_seq_len: tables.max_seq_len,
         });
     }
-    gpu.rope(
-        &mut qkv, &tables, rows, heads, head_dim, seq_len, 1.0, qkv_width, 0,
-    )?;
-    gpu.rope(
-        &mut qkv, &tables, rows, kv_heads, head_dim, seq_len, 1.0, qkv_width, key_base,
-    )?;
+    let (qkv, log_sum_exp, merged, joined) = match carry {
+        Some((states, valid)) => attend_carried(
+            gpu, attention, fused, qkv, &tables, states, valid, seq_len, sequences,
+        )?,
+        None => {
+            gpu.rope(
+                &mut qkv, &tables, rows, heads, head_dim, seq_len, 1.0, qkv_width, 0,
+            )?;
+            gpu.rope(
+                &mut qkv, &tables, rows, kv_heads, head_dim, seq_len, 1.0, qkv_width, key_base,
+            )?;
+            let mask = FlashMask {
+                valid: padding,
+                window: attention.window().unwrap_or(0),
+            };
+            let (log_sum_exp, merged) = attend(
+                gpu, fused, &qkv, rows, seq_len, sequences, heads, kv_heads, head_dim, causal,
+                narrow, mask,
+            )?;
+            (qkv, log_sum_exp, merged, None)
+        }
+    };
 
+    // The residual add is the output projection's GEMM with beta = 1 over the
+    // duplicate the norm above left behind, so it costs no extra kernel.
+    let output_weight = gpu.pack(&[&attention.output], merged.is_narrow())?;
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
+    gpu.linear_packed(
+        &output_weight.all(),
+        d_model,
+        query_width,
+        &merged.all(),
+        merged.is_narrow(),
+        branch.as_mut().unwrap_or(&mut *residual),
+        rows,
+        1.0,
+    )?;
+    gpu.join(&mut *residual, branch, residual_scale, rows * d_model)?;
+    Ok(AttentionCache {
+        qkv,
+        qkv_weights,
+        log_sum_exp,
+        merged,
+        output_weight,
+        joined,
+    })
+}
+
+/// The attention core of a carried chunk: RoPE from each sequence's own
+/// position, then causal attention over its history (the [`KvCache`] of
+/// `states`, keys and values on the host) joined ahead of the chunk, and the
+/// chunk's keys and values appended to `states`. Returns the joined `qkv`,
+/// its log-sum-exp, the chunk's merged heads and the joined layout.
+///
+/// [`KvCache`]: crate::attention::KvCache
+// ponytail: the history goes up and the chunk's keys come down once per
+// layer and chunk; keep the caches on the device if a profile shows it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn attend_carried(
+    gpu: &Gpu<'_>,
+    attention: &crate::attention::MultiHeadAttention,
+    fused: Option<&crate::cuda_flash::FlashKernels>,
+    mut qkv: Act,
+    tables: &DeviceRope,
+    states: &mut [MixerState],
+    valid: &CudaSlice<i32>,
+    seq_len: usize,
+    sequences: usize,
+) -> Result<(Act, CudaSlice<f32>, Act, Option<Joined>), NetworkError> {
+    let (heads, kv_heads, head_dim) = (
+        attention.num_heads(),
+        attention.num_kv_heads(),
+        attention.head_dim(),
+    );
+    let (query_width, kv_width) = (heads * head_dim, kv_heads * head_dim);
+    let qkv_width = query_width + 2 * kv_width;
+    let caches = states
+        .iter_mut()
+        .map(|state| match state {
+            MixerState::Attention(cache) => Ok(cache),
+            _ => Err(state_mismatch()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if caches.len() != sequences || !attention.is_causal() {
+        return Err(NetworkError::InvalidConfig(
+            "a carried chunk needs a causal layer and one state per sequence".into(),
+        ));
+    }
+    let offsets: Vec<usize> = caches.iter().map(|cache| cache.len()).collect();
+    for (column, heads) in [(0, heads), (query_width, kv_heads)] {
+        rope_at(
+            gpu, &mut qkv, tables, &offsets, seq_len, heads, head_dim, 1.0, qkv_width, column,
+        )?;
+    }
+
+    let flags = gpu.download_signed(valid)?;
+    // One joined row per position since the window's cut, so the window
+    // mask counts positions; a position without an entry is masked.
+    let kept = |cache: &crate::attention::KvCache| cache.len() - cache.dropped();
+    let before = caches.iter().map(|cache| kept(cache)).max().unwrap_or(0);
+    let joined_len = before + seq_len;
+    let mut history = vec![0.0; sequences * before * 2 * kv_width];
+    let mut joined_flags = vec![0; sequences * joined_len];
+    for (sequence, cache) in caches.iter().enumerate() {
+        let pad = before - kept(cache);
+        for (entry, &position) in cache.positions().iter().enumerate() {
+            let row = pad + position - cache.dropped();
+            let at = (sequence * before + row) * 2 * kv_width;
+            history[at..at + kv_width]
+                .copy_from_slice(&cache.keys()[entry * kv_width..][..kv_width]);
+            history[at + kv_width..at + 2 * kv_width]
+                .copy_from_slice(&cache.values()[entry * kv_width..][..kv_width]);
+            joined_flags[sequence * joined_len + row] = 1;
+        }
+        joined_flags[sequence * joined_len + before..][..seq_len]
+            .copy_from_slice(&flags[sequence * seq_len..][..seq_len]);
+    }
+    let joined_qkv = join_rows(
+        gpu,
+        &qkv,
+        &history,
+        before,
+        seq_len,
+        sequences,
+        qkv_width,
+        query_width,
+        2 * kv_width,
+    )?;
+    let joined_valid = gpu.upload_flags(&joined_flags)?;
+    let mask = FlashMask {
+        valid: Some(&joined_valid),
+        window: attention.window().unwrap_or(0),
+    };
+    let (log_sum_exp, joined_merged) = attend(
+        gpu,
+        fused,
+        &joined_qkv,
+        sequences * joined_len,
+        joined_len,
+        sequences,
+        heads,
+        kv_heads,
+        head_dim,
+        true,
+        gpu.context.mixed_precision,
+        mask,
+    )?;
+    let merged = chunk_rows(gpu, &joined_merged, before, seq_len, sequences, query_width)?;
+
+    let rows = gpu.download(&gpu.widened(&qkv, sequences * seq_len * qkv_width)?)?;
+    for (sequence, cache) in caches.into_iter().enumerate() {
+        let part = |column: usize| {
+            let data = (0..seq_len)
+                .flat_map(|row| {
+                    &rows[((sequence * seq_len + row) * qkv_width + column)..][..kv_width]
+                })
+                .copied()
+                .collect();
+            Matrix::from_vec(seq_len, kv_width, data)
+        };
+        let invalid: Vec<usize> = (0..seq_len)
+            .filter(|&row| flags[sequence * seq_len + row] == 0)
+            .collect();
+        cache.append_chunk(
+            &part(query_width),
+            &part(query_width + kv_width),
+            &invalid,
+            attention.window(),
+        )?;
+    }
+    Ok((
+        joined_qkv,
+        log_sum_exp,
+        merged,
+        Some(Joined {
+            before,
+            offsets,
+            valid: joined_valid,
+            merged: joined_merged,
+        }),
+    ))
+}
+
+/// The attention core over a `[Q | K | V]` buffer of `rows` rows, RoPE already
+/// applied: the per-query log-sum-exp and the merged heads. `fused` decides the
+/// path, and `qkv` must be narrow exactly when it is `Some` under `narrow`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend(
+    gpu: &Gpu<'_>,
+    fused: Option<&crate::cuda_flash::FlashKernels>,
+    qkv: &Act,
+    rows: usize,
+    seq_len: usize,
+    sequences: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    causal: bool,
+    narrow: bool,
+    mask: FlashMask<'_>,
+) -> Result<(CudaSlice<f32>, Act), NetworkError> {
     // Attention, one of two ways. The fused kernel keeps the scores in
     // registers and never writes the `[seq_len, seq_len]` matrix at all; the
     // three-kernel path below writes it, reads it back for the softmax and
     // reads it a third time for the value matmul, which profiling put at 21.3%
     // of GPU time. Both produce the same `merged` and `log_sum_exp`.
     let group = heads / kv_heads;
+    let query_width = heads * head_dim;
+    let kv_width = kv_heads * head_dim;
+    let qkv_width = query_width + 2 * kv_width;
+    let key_base = query_width;
+    let value_base = query_width + kv_width;
+    let scale = (head_dim as f32).sqrt().recip();
     let shape = FlashShape {
         rows,
         seq_len,
@@ -2944,14 +4961,15 @@ fn forward_block(
     // GEMM the fallback path ends with produces FP32.
     let mut merged = gpu.act(rows * query_width, narrow && fused.is_some())?;
     if let Some(flash) = fused {
-        gpu.flash_attention(
+        gpu.flash_attention_masked(
             flash,
-            &qkv,
-            &qkv,
+            qkv,
+            qkv,
             &mut merged,
             &mut log_sum_exp,
             shape,
             scale,
+            mask,
         )?;
     } else {
         let mut wide_merged = merged.wide_mut();
@@ -2982,12 +5000,33 @@ fn forward_block(
                 block_size,
             )?;
         }
+        let score_rows = heads * sequences * seq_len;
+        gpu.attention_mask(
+            &mut probabilities,
+            None,
+            mask,
+            score_rows,
+            seq_len,
+            seq_len,
+            sequences,
+            0,
+        )?;
         gpu.softmax_lse(
             &mut probabilities,
             &mut log_sum_exp,
-            heads * sequences * seq_len,
+            score_rows,
             seq_len,
             causal,
+        )?;
+        gpu.attention_mask(
+            &mut probabilities,
+            Some(&mut log_sum_exp),
+            mask,
+            score_rows,
+            seq_len,
+            seq_len,
+            sequences,
+            0,
         )?;
         for head in 0..heads {
             let kv_base = (head / group) * head_dim;
@@ -3015,74 +5054,7 @@ fn forward_block(
         }
     }
 
-    // The residual add is the output projection's GEMM with beta = 1 over the
-    // duplicate the norm above left behind, so it costs no extra kernel.
-    let output_weight = gpu.pack(&[&attention.output], merged.is_narrow())?;
-    gpu.linear_packed(
-        &output_weight.all(),
-        d_model,
-        query_width,
-        &merged.all(),
-        merged.is_narrow(),
-        &mut residual,
-        rows,
-        1.0,
-    )?;
-
-    let feed_forward_weight = gpu.upload(&block.feed_forward_norm.weight.value.data)?;
-    let (feed_forward_normed, feed_forward_inverse_rms, output) = gpu.rmsnorm(
-        &residual,
-        &feed_forward_weight.as_view(),
-        rows,
-        d_model,
-        block.feed_forward_norm.eps,
-        ffn_narrow,
-        true,
-    )?;
-    let mut output = output.expect("a norm asked for a duplicate returns one");
-    let feed_forward = match &block.feed_forward {
-        FeedForward::SwiGlu(ffn) => FfnCache::Dense(forward_swiglu(
-            gpu,
-            ffn,
-            &feed_forward_normed,
-            &mut output,
-            rows,
-        )?),
-        FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
-        FeedForward::Moe(moe) => {
-            let (cache, losses) = forward_moe(
-                gpu,
-                moe,
-                &feed_forward_normed,
-                &mut output,
-                valid,
-                valid_tokens,
-                rows,
-            )?;
-            *auxiliary_loss += losses;
-            FfnCache::Moe(Box::new(cache))
-        }
-    };
-
-    Ok((
-        output,
-        BlockCache {
-            input,
-            attention_weight,
-            attention_inverse_rms,
-            attention_normed,
-            qkv,
-            qkv_weights,
-            log_sum_exp,
-            merged,
-            output_weight,
-            residual,
-            feed_forward_weight,
-            feed_forward_inverse_rms,
-            feed_forward_normed,
-            feed_forward,
-        },
-    ))
+    Ok((log_sum_exp, merged))
 }
 
 /// `out += down(silu(gate(x)) * up(x))`.
@@ -3139,6 +5111,7 @@ fn route(
     input: &Act,
     valid: &CudaSlice<i32>,
     rows: usize,
+    pass: usize,
 ) -> Result<
     (
         CudaSlice<f32>,
@@ -3152,7 +5125,7 @@ fn route(
     let top_k = moe.config.experts_per_token;
     let d_model = moe.d_model();
     let narrow = input.is_narrow();
-    let router = gpu.decode_pack(&[&moe.router.projection], narrow)?;
+    let router = gpu.decode_pack(&[moe.router.pass(pass)], narrow)?;
     let mut logits = gpu.uninit(rows * experts)?;
     gpu.project(
         &router,
@@ -3219,12 +5192,13 @@ fn decode_moe(
     out: &mut CudaSlice<f32>,
     valid: &CudaSlice<i32>,
     rows: usize,
+    pass: usize,
 ) -> Result<(), NetworkError> {
     let top_k = moe.config.experts_per_token;
     let d_model = moe.d_model();
     let width = moe.config.d_ff;
     let narrow = input.is_narrow();
-    let (_, _, expert_of, gate_of) = route(gpu, moe, input, valid, rows)?;
+    let (_, _, expert_of, gate_of) = route(gpu, moe, input, valid, rows, pass)?;
     let slots = rows * top_k;
 
     let gate_up_weights = gpu.pack_gate_up(moe.experts.iter(), narrow)?;
@@ -3301,6 +5275,89 @@ fn decode_moe(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run the routed experts one GEMM per expert, the path
+    /// the grouped one is checked against. Per thread, as tests run in
+    /// parallel.
+    pub(crate) static PER_EXPERT_GEMMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// How many routed layer passes took the grouped GEMMs on this thread, so
+    /// a test can tell they ran without counting other tests' passes.
+    pub(crate) static GROUPED_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a routed layer runs each projection as one grouped GEMM over all
+/// its experts instead of one GEMM per expert: BF16 operands with an FP32
+/// accumulator (what the grouped entry point takes), plain packed weights
+/// and no adapters, and few rows per expert. Anything else keeps the
+/// per-expert GEMMs.
+///
+/// ponytail: the row limit is two `bench_kaze` points on the 3060
+/// (`docs/baseline.md`): grouped wins 3% at 256 rows an expert (1 x 1024)
+/// and loses 3% at 2048 (4 x 2048), where launches are cheap next to the
+/// GEMMs and the BF16 result's extra widening pass shows. Re-measure on a
+/// faster card, where launch gaps weigh more.
+fn grouped_experts(
+    gpu: &Gpu<'_>,
+    moe: &MoeLayer,
+    narrow: bool,
+    routed: usize,
+    weights: &[&Act],
+) -> bool {
+    #[cfg(test)]
+    if PER_EXPERT_GEMMS.get() {
+        return false;
+    }
+    let grouped = narrow
+        && routed <= GROUPED_ROWS_PER_EXPERT * moe.experts.len()
+        && !gpu.context.half_accumulate
+        && weights.iter().all(|weight| weight.scales.is_none())
+        && moe.experts.iter().all(|expert| {
+            expert.gate.lora.is_none() && expert.up.lora.is_none() && expert.down.lora.is_none()
+        });
+    #[cfg(test)]
+    if grouped {
+        GROUPED_PASSES.set(GROUPED_PASSES.get() + 1);
+    }
+    grouped
+}
+
+/// Mean routed rows an expert at or under which the grouped GEMMs run.
+const GROUPED_ROWS_PER_EXPERT: usize = 512;
+
+/// One grouped-GEMM problem per expert that has tokens, from
+/// `problem(expert, first_row, rows)`.
+fn expert_problems(
+    counts: &[usize],
+    offsets: &[usize],
+    problem: impl Fn(usize, usize, usize) -> GroupedProblem,
+) -> Vec<GroupedProblem> {
+    (0..counts.len())
+        .filter(|&expert| counts[expert] > 0)
+        .map(|expert| problem(expert, offsets[expert], counts[expert]))
+        .collect()
+}
+
+fn bf16_bytes(elements: usize) -> u64 {
+    (elements * 2) as u64
+}
+
+/// The FP32 copy of a `len`-element BF16 result that the problems
+/// `problems(c)` write at device address `c`, in one grouped launch.
+fn grouped_widened(
+    gpu: &Gpu<'_>,
+    len: usize,
+    problems: impl FnOnce(u64) -> Vec<GroupedProblem>,
+) -> Result<CudaSlice<f32>, NetworkError> {
+    let mut out = gpu.act(len, true)?;
+    {
+        let (c, _c) = out.bytes.device_ptr_mut(&gpu.context.stream);
+        unsafe { grouped_gemm(gpu.context, &problems(c))? };
+    }
+    gpu.widened(&out, len)
+}
+
 /// The routed feed-forward.
 ///
 /// The router's softmax, top-k and gate renormalization are one kernel each.
@@ -3317,6 +5374,7 @@ fn forward_moe(
     valid: &CudaSlice<i32>,
     valid_tokens: usize,
     rows: usize,
+    pass: usize,
 ) -> Result<(MoeGpuCache, f32), NetworkError> {
     let experts = moe.config.num_experts;
     let top_k = moe.config.experts_per_token;
@@ -3324,10 +5382,14 @@ fn forward_moe(
     let width = moe.config.d_ff;
 
     let narrow = input.is_narrow();
-    let (probabilities, log_sum_exp, expert_of, gate_of) = route(gpu, moe, input, valid, rows)?;
+    let (probabilities, log_sum_exp, expert_of, gate_of) =
+        route(gpu, moe, input, valid, rows, pass)?;
 
     // The one deliberate round trip: cuBLAS needs each expert's token count on
-    // the host to shape its GEMM.
+    // the host to shape its GEMM, grouped or not.
+    // ponytail: one download per routed layer stays; a device-side tile list
+    // and a hand-written grouped GEMM (RustingStrata's prefill) would drop it
+    // if the profile shows the sync matters on a faster card.
     let assigned = gpu.download_signed(&expert_of)?;
     let gates_host = gpu.download(&gate_of)?;
 
@@ -3382,8 +5444,31 @@ fn forward_moe(
     }
 
     let expert_weights = gpu.pack_gate_up(moe.experts.iter(), narrow)?;
-    let mut gate_up = gpu.uninit(routed * 2 * width)?;
-    for (expert, _) in moe.experts.iter().enumerate() {
+    let down_weights = gpu.pack_down(moe.experts.iter(), narrow)?;
+    let grouped = grouped_experts(gpu, moe, narrow, routed, &[&expert_weights, &down_weights]);
+    let mut gate_up = if grouped {
+        let stream = &gpu.context.stream;
+        let (w, _w) = expert_weights.bytes.device_ptr(stream);
+        let (x, _x) = gathered.bytes.device_ptr(stream);
+        grouped_widened(gpu, routed * 2 * width, |c| {
+            expert_problems(&counts, &offsets, |expert, offset, count| GroupedProblem {
+                transa: cublasOperation_t::CUBLAS_OP_T,
+                transb: cublasOperation_t::CUBLAS_OP_N,
+                m: 2 * width,
+                n: count,
+                k: d_model,
+                a: w + bf16_bytes(expert * 2 * width * d_model),
+                lda: d_model,
+                b: x + bf16_bytes(offset * d_model),
+                ldb: d_model,
+                c: c + bf16_bytes(offset * 2 * width),
+                ldc: 2 * width,
+            })
+        })?
+    } else {
+        gpu.uninit(routed * 2 * width)?
+    };
+    for (expert, _) in moe.experts.iter().enumerate().filter(|_| !grouped) {
         let count = counts[expert];
         if count == 0 {
             continue;
@@ -3404,9 +5489,29 @@ fn forward_moe(
     }
     let hidden = gpu.swiglu(&gate_up, routed, width, narrow)?;
 
-    let down_weights = gpu.pack_down(moe.experts.iter(), narrow)?;
-    let mut expert_output = gpu.uninit(routed * d_model)?;
-    for (expert, _) in moe.experts.iter().enumerate() {
+    let mut expert_output = if grouped {
+        let stream = &gpu.context.stream;
+        let (w, _w) = down_weights.bytes.device_ptr(stream);
+        let (x, _x) = hidden.bytes.device_ptr(stream);
+        grouped_widened(gpu, routed * d_model, |c| {
+            expert_problems(&counts, &offsets, |expert, offset, count| GroupedProblem {
+                transa: cublasOperation_t::CUBLAS_OP_T,
+                transb: cublasOperation_t::CUBLAS_OP_N,
+                m: d_model,
+                n: count,
+                k: width,
+                a: w + bf16_bytes(expert * d_model * width),
+                lda: width,
+                b: x + bf16_bytes(offset * width),
+                ldb: width,
+                c: c + bf16_bytes(offset * d_model),
+                ldc: d_model,
+            })
+        })?
+    } else {
+        gpu.uninit(routed * d_model)?
+    };
+    for (expert, _) in moe.experts.iter().enumerate().filter(|_| !grouped) {
         let count = counts[expert];
         if count == 0 {
             continue;
@@ -3452,15 +5557,13 @@ fn forward_moe(
     }
     let sums = gpu.download(&sums)?;
 
-    let mut auxiliary = 0.0;
-    if valid_tokens > 0 {
-        let slots = (valid_tokens * top_k) as f32;
-        let balance: f32 = (0..experts)
-            .map(|expert| (counts[expert] as f32 / slots) * (sums[expert] / valid_tokens as f32))
-            .sum();
-        auxiliary += experts as f32 * moe.config.aux_loss_weight * balance;
-        auxiliary += moe.config.router_z_loss_weight * sums[experts] / valid_tokens as f32;
-    }
+    // The z-loss is per pass; the balance loss pools the passes' load, so the
+    // caller adds it from `counts` and `mass`.
+    let z_loss = if valid_tokens > 0 {
+        moe.config.router_z_loss_weight * sums[experts] / valid_tokens as f32
+    } else {
+        0.0
+    };
 
     Ok((
         MoeGpuCache {
@@ -3473,6 +5576,8 @@ fn forward_moe(
             offsets,
             counts,
             routed,
+            pass,
+            mass: sums[..experts].to_vec(),
             input: gathered,
             expert: SwiGluCache {
                 gate_up,
@@ -3483,7 +5588,7 @@ fn forward_moe(
             output: expert_output,
             shared,
         },
-        auxiliary,
+        z_loss,
     ))
 }
 
@@ -3497,7 +5602,7 @@ pub(crate) fn backward(
     context: &Arc<GpuContext>,
     cache: &GpuCache,
     grad_logits: &Matrix,
-) -> Result<(), NetworkError> {
+) -> Result<Matrix, NetworkError> {
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
     let d_model = model.config.d_model;
@@ -3519,7 +5624,7 @@ pub(crate) fn backward(
         gpu.accumulate_weight_grad(head, &upstream, &cache.final_output.wide(), rows)?;
     }
 
-    backward_from_final(model, context, cache, &grad_final)
+    backward_from_final(model, context, cache, &grad_final, None)
 }
 
 /// Forward, loss and backward with the logits never leaving the device.
@@ -3544,7 +5649,10 @@ pub(crate) fn train_step(
     model: &mut TransformerLm,
     context: &Arc<GpuContext>,
     batch: &TokenBatch,
-) -> Result<(f32, f32), NetworkError> {
+    mtp: bool,
+    memory: Option<&Matrix>,
+    carry: Option<&mut [Vec<MixerState>]>,
+) -> Result<(f32, f32, f32, Matrix), NetworkError> {
     let vocab = model.embedding.vocab_size();
     let predicted = batch.predicted();
     if predicted == 0 {
@@ -3563,41 +5671,124 @@ pub(crate) fn train_step(
     }
     let targets = causal_targets(batch, vocab)?;
 
-    let cache = forward_hidden(model, context, batch)?;
+    let cache = forward_hidden(model, context, batch, memory, true, carry)?;
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
-    let d_model = model.config.d_model;
+    let pass = if mtp {
+        mtp_forward(model, &gpu, batch, &cache)?
+    } else {
+        None
+    };
 
     let targets = gpu.upload_signed(&targets)?;
     // [cross-entropy, z-loss], both summed over the predicted rows.
     let mut loss = gpu.zeros(2)?;
-    let mut grad_final = gpu.zeros(rows * d_model)?;
-    let inverse_predicted = 1.0 / predicted as f32;
-    let z_loss = model.z_loss;
+    // One per MTP depth, whose z-loss slot stays 0: the host head has none.
+    let mut mtp_losses = Vec::new();
     let logit_bytes = if gpu.context.mixed_precision { 2 } else { 4 };
     let chunk = head_chunk_rows(rows, vocab, logit_bytes);
 
-    {
+    let (grad_final, grad_depths) = {
+        let z_loss = model.z_loss;
         let head = head_of_mut(model)?;
         let mut reduced = gpu
             .context
             .mixed_precision
             .then(|| HeadBf16::new(&gpu, head, chunk))
             .transpose()?;
-        let final_output = cache.final_output.wide();
+        let mut heads = HeadPass {
+            gpu: &gpu,
+            head,
+            reduced: &mut reduced,
+            rows,
+            chunk,
+        };
+        let grad_final = heads.run(
+            &cache.final_output,
+            &targets,
+            &mut loss,
+            1.0 / predicted as f32,
+            z_loss,
+        )?;
+        let mut grad_depths = Vec::new();
+        if let Some(pass) = &pass {
+            for depth in &pass.depths {
+                let mut depth_loss = gpu.zeros(2)?;
+                grad_depths.push(heads.run(
+                    &depth.final_output,
+                    &depth.targets,
+                    &mut depth_loss,
+                    pass.scale / depth.predicted as f32,
+                    0.0,
+                )?);
+                mtp_losses.push(depth_loss);
+            }
+        }
+        (grad_final, grad_depths)
+    };
+
+    let grad_trunk = match &pass {
+        Some(pass) => mtp_backward(model, &gpu, &cache, pass, &grad_depths)?,
+        None => None,
+    };
+    // After the backward pass, not before: this download drains the stream,
+    // and the backward pass does not need the value.
+    let grad_memory =
+        backward_from_final(model, context, &cache, &grad_final, grad_trunk.as_ref())?;
+    let loss = gpu.download(&loss)?;
+    let lm_loss = loss[0] / predicted as f32;
+    let mut auxiliary_loss = cache.stack.auxiliary_loss + loss[1] / predicted as f32;
+    let mut mtp_loss = 0.0;
+    if let Some(pass) = &pass {
+        let mut total = 0.0;
+        for (depth, sums) in pass.depths.iter().zip(&mtp_losses) {
+            total += gpu.download(sums)?[0] / depth.predicted as f32;
+        }
+        mtp_loss = total / pass.depth as f32;
+        auxiliary_loss += pass.weight * mtp_loss;
+    }
+    Ok((lm_loss, auxiliary_loss, mtp_loss, grad_memory))
+}
+
+/// The LM head and its loss over one set of rows, chunk by chunk: the trunk's
+/// final hidden state, then each MTP depth's, through the same head.
+struct HeadPass<'a, 'g> {
+    gpu: &'a Gpu<'g>,
+    head: &'a mut DeviceParam,
+    reduced: &'a mut Option<HeadBf16>,
+    rows: usize,
+    chunk: usize,
+}
+
+impl HeadPass<'_, '_> {
+    /// Accumulates the head's gradient and `[cross-entropy, z-loss]` sums
+    /// into `loss`, and returns `dL/dinput` with every row scaled by
+    /// `inverse_predicted`.
+    fn run(
+        &mut self,
+        input: &Act,
+        targets: &CudaSlice<i32>,
+        loss: &mut CudaSlice<f32>,
+        inverse_predicted: f32,
+        z_loss: f32,
+    ) -> Result<CudaSlice<f32>, NetworkError> {
+        let gpu = self.gpu;
+        let (rows, vocab, d_model) = (self.rows, self.head.rows(), self.head.cols());
+        let mut grad = gpu.zeros(rows * d_model)?;
+        let input = input.wide();
         let mut start = 0;
         while start < rows {
-            let count = chunk.min(rows - start);
-            let input = final_output.slice(start * d_model..(start + count) * d_model);
+            let count = self.chunk.min(rows - start);
+            let input = input.slice(start * d_model..(start + count) * d_model);
             let targets = targets.slice(start..start + count);
-            let mut out = grad_final.slice_mut(start * d_model..(start + count) * d_model);
-            if let Some(reduced) = reduced.as_mut() {
+            let mut out = grad.slice_mut(start * d_model..(start + count) * d_model);
+            if let Some(reduced) = self.reduced.as_mut() {
                 reduced.chunk(
-                    &gpu,
-                    head,
+                    gpu,
+                    self.head,
                     &input,
                     &targets,
-                    &mut loss,
+                    &mut *loss,
                     &mut out,
                     count,
                     inverse_predicted,
@@ -3606,13 +5797,13 @@ pub(crate) fn train_step(
                 start += count;
                 continue;
             }
-            let mut logits = gpu.linear(head, &input, count)?;
+            let mut logits = gpu.linear(self.head, &input, count)?;
             unsafe {
                 gpu.context
                     .stream
                     .launch_builder(&gpu.context.model.cross_entropy)
                     .arg(&mut logits)
-                    .arg(&mut loss)
+                    .arg(&mut *loss)
                     .arg(&targets)
                     .arg(&(count as i32))
                     .arg(&(vocab as i32))
@@ -3622,21 +5813,311 @@ pub(crate) fn train_step(
                     .map_err(cuda_err("cross-entropy kernel"))?;
             }
             // `logits` now holds dL/dlogits for this chunk.
-            gpu.linear_backward_input(head, &logits, &mut out, count, 0.0)?;
-            gpu.accumulate_weight_grad(head, &logits, &input, count)?;
+            gpu.linear_backward_input(self.head, &logits, &mut out, count, 0.0)?;
+            gpu.accumulate_weight_grad(self.head, &logits, &input, count)?;
             start += count;
         }
+        Ok(grad)
+    }
+}
+
+/// What the MTP head's backward needs from its forward, every depth's.
+struct MtpPass {
+    depths: Vec<MtpDepth>,
+    hidden_weight: CudaSlice<f32>,
+    embedding_weight: CudaSlice<f32>,
+    /// `lambda / D`, the factor on every depth's `dL/dlogits`.
+    scale: f32,
+    weight: f32,
+    depth: usize,
+}
+
+struct MtpDepth {
+    ids: CudaSlice<u32>,
+    targets: CudaSlice<i32>,
+    predicted: usize,
+    hidden_normed: Act,
+    hidden_inverse_rms: CudaSlice<f32>,
+    embedded: CudaSlice<f32>,
+    embedded_normed: Act,
+    embedded_inverse_rms: CudaSlice<f32>,
+    stack: GpuStack,
+    /// `h^k`, the block's output and the next depth's input.
+    output: CudaSlice<f32>,
+    final_inverse_rms: CudaSlice<f32>,
+    final_output: Act,
+}
+
+/// The device twin of `TransformerLm::mtp_forward`, up to the logits: every
+/// depth's `final_norm(h^k)`, which the shared head then scores. `None`
+/// without a head.
+fn mtp_forward(
+    model: &TransformerLm,
+    gpu: &Gpu<'_>,
+    batch: &TokenBatch,
+    trunk: &GpuCache,
+) -> Result<Option<MtpPass>, NetworkError> {
+    let (Some(head), Some(config)) = (&model.mtp, &model.config.mtp) else {
+        return Ok(None);
+    };
+    let (rows, seq_len, sequences) = (batch.rows(), batch.seq_len(), batch.batch());
+    let d_model = model.config.d_model;
+    let embedding = model.embedding.weight.device.as_ref().ok_or_else(|| {
+        NetworkError::Cuda("the embedding table is not resident on the device".into())
+    })?;
+    let projection = device_of(&head.projection)?;
+    let hidden_weight = gpu.upload(&head.hidden_norm.weight.value.data)?;
+    let embedding_weight = gpu.upload(&head.embedding_norm.weight.value.data)?;
+    let layout = batch.layout();
+    let flags: Vec<i32> = (0..rows)
+        .map(|row| i32::from(layout.is_valid(row)))
+        .collect();
+    let valid_tokens = flags.iter().filter(|&&flag| flag != 0).count();
+
+    let mut depths: Vec<MtpDepth> = Vec::new();
+    for depth in 1..=config.depth {
+        let targets = crate::mtp::targets(batch, depth);
+        let predicted = targets.iter().flatten().count();
+        // Each depth's targets are a subset of the one before it.
+        if predicted == 0 {
+            break;
+        }
+        let targets: Vec<i32> = targets
+            .iter()
+            .map(|target| target.map_or(-1, |id| id as i32))
+            .collect();
+        let ids = gpu.upload_indices(&crate::mtp::inputs(batch, depth))?;
+        let mut embedded = gpu.uninit(rows * d_model)?;
+        gpu.gather(
+            &mut embedded.slice_mut(..),
+            &embedding.value().slice(..),
+            &ids,
+            rows,
+            d_model,
+        )?;
+        let hidden = depths
+            .last()
+            .map_or(&trunk.final_input, |last| &last.output);
+        let (hidden_normed, hidden_inverse_rms, _) = gpu.rmsnorm(
+            hidden,
+            &hidden_weight.as_view(),
+            rows,
+            d_model,
+            head.hidden_norm.eps,
+            false,
+            false,
+        )?;
+        let (embedded_normed, embedded_inverse_rms, _) = gpu.rmsnorm(
+            &embedded,
+            &embedding_weight.as_view(),
+            rows,
+            d_model,
+            head.embedding_norm.eps,
+            false,
+            false,
+        )?;
+        // `W_p [a; b]` as `W_p[:, :d] a + W_p[:, d:] b`, which needs no
+        // joined copy of the two halves.
+        let mut projected = gpu.uninit(rows * d_model)?;
+        for (offset, beta, half) in [(0, 0.0, &hidden_normed), (d_model, 1.0, &embedded_normed)] {
+            gemm_rhs_transposed(
+                gpu.context,
+                &half.wide(),
+                d_model,
+                &projection.value().slice(offset..),
+                2 * d_model,
+                &mut projected,
+                d_model,
+                rows,
+                d_model,
+                d_model,
+                1.0,
+                beta,
+            )?;
+        }
+        let (output, stack) = forward_stack(
+            gpu,
+            std::slice::from_ref(&head.block),
+            vec![0],
+            vec![0],
+            &[],
+            projected,
+            gpu.upload_flags(&flags)?,
+            valid_tokens,
+            rows,
+            seq_len,
+            sequences,
+            None,
+        )?;
+        let (final_output, final_inverse_rms, _) = gpu.rmsnorm(
+            &output,
+            &trunk.final_weight.as_view(),
+            rows,
+            d_model,
+            model.final_norm.eps,
+            false,
+            false,
+        )?;
+        depths.push(MtpDepth {
+            ids,
+            targets: gpu.upload_signed(&targets)?,
+            predicted,
+            hidden_normed,
+            hidden_inverse_rms,
+            embedded,
+            embedded_normed,
+            embedded_inverse_rms,
+            stack,
+            output,
+            final_inverse_rms,
+            final_output,
+        });
+    }
+    Ok(Some(MtpPass {
+        depths,
+        hidden_weight,
+        embedding_weight,
+        scale: config.loss_weight / config.depth as f32,
+        weight: config.loss_weight,
+        depth: config.depth,
+    }))
+}
+
+/// The device twin of `TransformerLm::mtp_backward`: every depth, last first,
+/// from the `dL/d final_norm(h^k)` the head handed back. Returns the gradient
+/// on the trunk's last block output, `None` if no depth ran.
+fn mtp_backward(
+    model: &mut TransformerLm,
+    gpu: &Gpu<'_>,
+    trunk: &GpuCache,
+    pass: &MtpPass,
+    grads: &[CudaSlice<f32>],
+) -> Result<Option<CudaSlice<f32>>, NetworkError> {
+    let rows = trunk.stack.rows;
+    let d_model = model.config.d_model;
+    let head = model.mtp.as_mut().expect("a pass implies a head");
+    // Slot 0 is the shared final norm, 1 and 2 the block's, then the hidden
+    // and embedding norms; every depth adds into the same five.
+    let mut grad_norms = gpu.zeros(5 * d_model)?;
+    let slot = |index: usize| index * d_model..(index + 1) * d_model;
+    let mut carry: Option<CudaSlice<f32>> = None;
+    for (index, depth) in pass.depths.iter().enumerate().rev() {
+        let grad = &grads[index];
+        let blocks = std::slice::from_mut(&mut head.block);
+        let (grad_output, grad_output_act) = gpu.rmsnorm_backward(
+            &depth.output,
+            grad,
+            &trunk.final_weight,
+            &depth.final_inverse_rms,
+            &mut grad_norms.slice_mut(slot(0)),
+            carry.as_ref().unwrap_or(grad),
+            carry.is_some(),
+            stack_operand(gpu, blocks, Some(0)),
+            rows,
+            d_model,
+        )?;
+        let grad_projected = backward_stack(
+            gpu,
+            blocks,
+            &depth.stack,
+            grad_output,
+            grad_output_act,
+            &mut grad_norms,
+            None,
+        )?;
+
+        let projection = device_of_mut(&mut head.projection)?;
+        let mut grad_halves = Vec::with_capacity(2);
+        for (offset, normed) in [(0, &depth.hidden_normed), (d_model, &depth.embedded_normed)] {
+            let mut grad_half = gpu.uninit(rows * d_model)?;
+            gemm_plain(
+                gpu.context,
+                &grad_projected,
+                d_model,
+                &projection.value().slice(offset..),
+                2 * d_model,
+                &mut grad_half,
+                d_model,
+                rows,
+                d_model,
+                d_model,
+                1.0,
+                0.0,
+            )?;
+            grad_halves.push(grad_half);
+            if projection.is_frozen() {
+                continue;
+            }
+            // Each half writes its own columns, so the buffer is zeroed once
+            // and both accumulate onto it.
+            projection.clear_grad()?;
+            gemm_lhs_transposed(
+                gpu.context,
+                &grad_projected,
+                d_model,
+                &normed.wide(),
+                d_model,
+                &mut projection.negated_grad_mut().slice_mut(offset..),
+                2 * d_model,
+                rows,
+                d_model,
+                d_model,
+                -1.0,
+                1.0,
+            )?;
+        }
+        let hidden = match index {
+            0 => &trunk.final_input,
+            _ => &pass.depths[index - 1].output,
+        };
+        let (grad_hidden, _) = gpu.rmsnorm_backward(
+            hidden,
+            &grad_halves[0],
+            &pass.hidden_weight,
+            &depth.hidden_inverse_rms,
+            &mut grad_norms.slice_mut(slot(3)),
+            &grad_halves[0],
+            false,
+            None,
+            rows,
+            d_model,
+        )?;
+        let (grad_embedded, _) = gpu.rmsnorm_backward(
+            &depth.embedded,
+            &grad_halves[1],
+            &pass.embedding_weight,
+            &depth.embedded_inverse_rms,
+            &mut grad_norms.slice_mut(slot(4)),
+            &grad_halves[1],
+            false,
+            None,
+            rows,
+            d_model,
+        )?;
+        let embedding = model.embedding.weight.device.as_mut().ok_or_else(|| {
+            NetworkError::Cuda("the embedding table is not resident on the device".into())
+        })?;
+        if !embedding.is_frozen() {
+            // Zeroes only if nothing wrote this step's gradient yet; the
+            // trunk's own scatter then adds on top.
+            embedding.clear_grad()?;
+            gpu.scatter_negated(
+                embedding.negated_grad_mut(),
+                &grad_embedded,
+                &depth.ids,
+                rows,
+                d_model,
+            )?;
+        }
+        carry = Some(grad_hidden);
     }
 
-    // After the backward pass, not before: this download drains the stream,
-    // and the backward pass does not need the value.
-    backward_from_final(model, context, &cache, &grad_final)?;
-    let loss = gpu.download(&loss)?;
-    let lm_loss = loss[0] / predicted as f32;
-    Ok((
-        lm_loss,
-        cache.stack.auxiliary_loss + loss[1] / predicted as f32,
-    ))
+    let values = gpu.download(&grad_norms)?;
+    Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[slot(0)]);
+    accumulate_block_norms(std::slice::from_mut(&mut head.block), &values, d_model);
+    Gpu::accumulate_host_grad(&mut head.hidden_norm.weight, &values[slot(3)]);
+    Gpu::accumulate_host_grad(&mut head.embedding_norm.weight, &values[slot(4)]);
+    Ok(carry)
 }
 
 /// The LM head run in BF16, behind [`crate::TransformerBuilder::mixed_precision`].
@@ -3822,17 +6303,33 @@ fn head_chunk_rows(rows: usize, vocab: usize, logit_bytes: usize) -> usize {
 /// `position * sequences + sequence`, so one decode step's new rows are
 /// contiguous and the projection still writes them in place.
 pub(crate) struct DeviceKv {
-    /// A narrow cache's rows are BF16 pairs in `f32` slots.
+    /// A narrow cache's rows are BF16 pairs in `f32` slots. Empty for a
+    /// layer that is not attention.
     layers: Vec<CudaSlice<f32>>,
+    /// A Gated DeltaNet layer's recurrent state, `None` for attention.
+    recurrent: Vec<Option<crate::gpu_gated_delta::DecodeState>>,
     /// Each layer's row width in `f32` slots: `(heads + 2 * kv_heads) *
     /// head_dim`, or `kv_heads * head_dim` (keys and values in BF16) when
     /// `narrow`.
     widths: Vec<usize>,
     narrow: bool,
+    /// Whether an MLA layer keeps `[C | k_r]` in BF16, two to an `f32` slot:
+    /// under mixed precision, when every MLA layer's `kv_rank` is even.
+    narrow_latent: bool,
     length: usize,
-    /// Positions the buffers hold room for; they grow on demand, doubling,
+    /// Positions the row flags hold room for; they grow on demand, doubling,
     /// up to `max_seq_len`.
     capacity: usize,
+    /// Per layer, the first position its buffer holds: past zero only for a
+    /// window layer, which drops positions no later query can see.
+    bases: Vec<usize>,
+    /// Per layer, the positions its buffer holds room for from `bases` on.
+    caps: Vec<usize>,
+    /// Per layer, its attention window, zero for none.
+    windows: Vec<usize>,
+    /// Positions a window layer keeps past its window, so that a cut of up to
+    /// that many, such as a rejected speculative draft, stays in the cache.
+    slack: usize,
     sequences: usize,
     /// One flag per cached row, zero where the row is padding a shorter
     /// sequence of a batch out to the longest. Attention skips those keys.
@@ -3840,6 +6337,10 @@ pub(crate) struct DeviceKv {
     /// Whether any slot so far is padding; until then the prompt path skips
     /// its mask kernel.
     padded: bool,
+    /// Per layer, row flags of its own in place of `slots`: a looped
+    /// attention layer under depth routing, zero where a token skipped the
+    /// pass.
+    routed: Vec<Option<CudaSlice<i32>>>,
     /// Each sequence's padding positions, all at its start, set by the first
     /// feed, the only one that may be uneven.
     lead: Vec<usize>,
@@ -3854,6 +6355,9 @@ pub(crate) struct DeviceKv {
     /// Set from [`TransformerLm::set_int8_decode`] when the decoder is made:
     /// every projection and the head run as int8 weights.
     int8: bool,
+    /// `Some` asks every [`decode`] to leave the trunk output of all its rows
+    /// here, before the final norm: what an MTP head drafts from.
+    pub(crate) hidden: Option<Matrix>,
 }
 
 /// Packed weights by first weight's address, part count and precision.
@@ -3865,19 +6369,63 @@ impl DeviceKv {
         context: &Arc<GpuContext>,
         sequences: usize,
     ) -> Result<Self, NetworkError> {
+        // One cache per pass: a looped block reads different rows each time.
+        let passes: Vec<_> = model
+            .config
+            .schedule()
+            .iter()
+            .map(|&index| &model.blocks[index])
+            .collect();
+        let mut kv = Self::of_blocks(&passes, model.int8_decode, context, sequences)?;
+        // Under depth routing a looped attention layer has an entry only for
+        // the tokens that took its pass, so it keeps its own row flags.
+        if let (Some(_), Some(looping)) = (&model.config.mor, model.config.looping) {
+            let gpu = Gpu { context };
+            for layer in looping.start..looping.start + looping.len * looping.count {
+                if kv.widths[layer] > 0 {
+                    kv.routed[layer] = Some(gpu.upload_flags(&[1])?);
+                }
+            }
+        }
+        Ok(kv)
+    }
+
+    /// [`new`](Self::new) for any stack of blocks, such as an MTP head's.
+    pub(crate) fn of_blocks(
+        blocks: &[&TransformerBlock],
+        int8: bool,
+        context: &Arc<GpuContext>,
+        sequences: usize,
+    ) -> Result<Self, NetworkError> {
         let gpu = Gpu { context };
         let narrow = context.mixed_precision
             && context.flash.is_some()
-            && model.blocks.iter().all(|block| {
-                let attention = &block.attention;
-                crate::cuda_flash::eligible(true, attention.head_dim())
-                    && attention.num_heads() / attention.num_kv_heads() <= DECODE_GROUP
+            && blocks.iter().all(|block| match &block.mixer {
+                Mixer::Attention(attention) => {
+                    crate::cuda_flash::eligible(true, attention.head_dim())
+                        && attention.num_heads() / attention.num_kv_heads() <= DECODE_GROUP
+                }
+                // Other mixers keep their own caches, so a hybrid's window
+                // layers still take BF16 keys and values.
+                _ => true,
             });
-        let widths: Vec<usize> = model
-            .blocks
+        let narrow_latent = context.mixed_precision
+            && blocks.iter().all(|block| match &block.mixer {
+                Mixer::Mla(mla) => mla.config().kv_rank.is_multiple_of(2),
+                _ => true,
+            });
+        let widths: Vec<usize> = blocks
             .iter()
             .map(|block| {
-                let attention = &block.attention;
+                if let Mixer::Mla(mla) = &block.mixer {
+                    // The normed latent `C` and the rotated `k_r`, BF16 pairs
+                    // when `narrow_latent`.
+                    let width = mla.config().kv_rank + mla.config().rope_dim;
+                    return if narrow_latent { width / 2 } else { width };
+                }
+                let Mixer::Attention(attention) = &block.mixer else {
+                    return 0;
+                };
                 let kv_width = attention.num_kv_heads() * attention.head_dim();
                 if narrow {
                     kv_width
@@ -3886,22 +6434,47 @@ impl DeviceKv {
                 }
             })
             .collect();
+        let windows = blocks
+            .iter()
+            .map(|block| match &block.mixer {
+                Mixer::Attention(attention) => attention.window().unwrap_or(0),
+                _ => 0,
+            })
+            .collect();
+        let recurrent = blocks
+            .iter()
+            .map(|block| match &block.mixer {
+                Mixer::GatedDelta(layer) => {
+                    crate::gpu_gated_delta::DecodeState::new(&gpu, &layer.config, sequences)
+                        .map(Some)
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             layers: widths
                 .iter()
                 .map(|_| gpu.uninit(0))
                 .collect::<Result<_, _>>()?,
+            recurrent,
             widths,
             narrow,
+            narrow_latent,
             length: 0,
             capacity: 0,
+            bases: vec![0; blocks.len()],
+            caps: vec![0; blocks.len()],
+            windows,
+            slack: 0,
             sequences,
             slots: gpu.upload_flags(&[1])?,
             padded: false,
+            routed: blocks.iter().map(|_| None).collect(),
             lead: vec![0; sequences],
             packs: PackMemo::new(),
             head: None,
-            int8: model.int8_decode,
+            int8,
+            hidden: None,
         })
     }
 
@@ -3910,40 +6483,143 @@ impl DeviceKv {
         self.length
     }
 
-    /// Forgets every position from `positions` on.
+    /// Whether [`truncate`](Self::truncate) can keep any prefix: false
+    /// once a layer is recurrent, as [`MixerState::can_truncate`] says.
+    ///
+    /// [`MixerState::can_truncate`]: crate::mixer::MixerState::can_truncate
+    pub(crate) fn can_truncate(&self) -> bool {
+        self.recurrent.iter().all(Option::is_none)
+    }
+
+    /// Copies of the recurrent layers' states, which [`restore`](Self::restore)
+    /// puts back.
+    pub(crate) fn snapshot(
+        &self,
+    ) -> Result<Vec<Option<crate::gpu_gated_delta::DecodeState>>, NetworkError> {
+        self.recurrent
+            .iter()
+            .map(|state| state.as_ref().map(|state| state.fork()).transpose())
+            .collect()
+    }
+
+    /// Back to `positions`, the length when `snapshot` was taken: the
+    /// recurrent states are the snapshot's, every other layer truncates.
+    pub(crate) fn restore(
+        &mut self,
+        snapshot: Vec<Option<crate::gpu_gated_delta::DecodeState>>,
+        positions: usize,
+    ) {
+        assert!(
+            positions <= self.length,
+            "a snapshot is of an earlier length"
+        );
+        assert!(
+            self.keeps(positions),
+            "a window cache that dropped positions cannot go back to {positions}"
+        );
+        self.recurrent = snapshot;
+        self.length = positions;
+    }
+
+    /// Whether every window layer still holds the positions a query at
+    /// `positions` reads: true for a cut to zero or past the end.
+    pub(crate) fn keeps(&self, positions: usize) -> bool {
+        positions == 0
+            || positions >= self.length
+            || self
+                .bases
+                .iter()
+                .zip(&self.windows)
+                .all(|(&base, &window)| base == 0 || base + window - 1 <= positions)
+    }
+
+    /// Keeps `positions` more than each window needs, as
+    /// [`KvCache::set_slack`](crate::attention::KvCache::set_slack) does.
+    pub(crate) fn set_slack(&mut self, positions: usize) {
+        self.slack = positions;
+    }
+
+    /// Forgets every position from `positions` on. A recurrent layer keeps
+    /// all of them or none: any other cut panics, as the host state's does.
+    /// The state is zeroed by the next [`decode`] that starts from 0.
     pub(crate) fn truncate(&mut self, positions: usize) {
+        if positions < self.length && positions > 0 && !self.can_truncate() {
+            panic!(
+                "a Gated DeltaNet state of {} positions cannot be cut to {positions}; \
+                 truncate to 0 and re-prefill",
+                self.length
+            );
+        }
+        assert!(
+            self.keeps(positions),
+            "a window cache that dropped positions cannot be cut to {positions}"
+        );
+        if positions == 0 {
+            self.bases.fill(0);
+        }
         self.length = self.length.min(positions);
     }
 
     /// Makes room for `positions` positions, at least doubling the capacity
     /// so a session grows its buffers a logarithmic number of times.
+    ///
+    /// A window layer that runs out of room first drops the positions before
+    /// its window (and the slack), then takes twice what it keeps and the
+    /// new rows, so its buffer stays a few windows long whatever the context.
     fn reserve(&mut self, gpu: &Gpu, positions: usize, limit: usize) -> Result<(), NetworkError> {
+        let sequences = self.sequences;
+        for layer in 0..self.layers.len() {
+            let (width, base) = (self.widths[layer], self.bases[layer]);
+            if width == 0 || positions - base <= self.caps[layer] {
+                continue;
+            }
+            let (from, room) = match self.windows[layer] {
+                0 => (base, (positions - base).max(2 * self.caps[layer])),
+                window => {
+                    let from = self
+                        .length
+                        .saturating_sub(window - 1 + self.slack)
+                        .max(base);
+                    (from, 2 * (positions - from))
+                }
+            };
+            let room = room.min(limit - from);
+            // Zeroed, not `uninit`: a slot a routed pass skips is never
+            // written, and a masked read of it is still 0 * value, NaN on
+            // stale bits.
+            let mut grown = gpu.zeros(room * sequences * width)?;
+            let (start, end) = (
+                (from - base) * sequences * width,
+                (self.length - base) * sequences * width,
+            );
+            if end > start {
+                gpu.context
+                    .stream
+                    .memcpy_dtod(
+                        &self.layers[layer].slice(start..end),
+                        &mut grown.slice_mut(..end - start),
+                    )
+                    .map_err(cuda_err("KV cache copy"))?;
+            }
+            self.layers[layer] = grown;
+            self.caps[layer] = room;
+            self.bases[layer] = from;
+        }
         if positions <= self.capacity {
             return Ok(());
         }
         let capacity = positions.max(2 * self.capacity).min(limit);
         let (kept, rows) = (self.length * self.sequences, capacity * self.sequences);
-        for (cache, width) in self.layers.iter_mut().zip(&self.widths) {
-            let mut grown = gpu.uninit(rows * width)?;
+        for flags in std::iter::once(&mut self.slots).chain(self.routed.iter_mut().flatten()) {
+            let mut grown = gpu.upload_flags(&vec![1; rows])?;
             if kept > 0 {
                 gpu.context
                     .stream
-                    .memcpy_dtod(
-                        &cache.slice(..kept * width),
-                        &mut grown.slice_mut(..kept * width),
-                    )
+                    .memcpy_dtod(&flags.slice(..kept), &mut grown.slice_mut(..kept))
                     .map_err(cuda_err("KV cache copy"))?;
             }
-            *cache = grown;
+            *flags = grown;
         }
-        let mut slots = gpu.upload_flags(&vec![1; rows])?;
-        if kept > 0 {
-            gpu.context
-                .stream
-                .memcpy_dtod(&self.slots.slice(..kept), &mut slots.slice_mut(..kept))
-                .map_err(cuda_err("KV cache copy"))?;
-        }
-        self.slots = slots;
         self.capacity = capacity;
         Ok(())
     }
@@ -3953,17 +6629,38 @@ impl DeviceKv {
         let copy = |slice: &CudaSlice<f32>| slice.try_clone().map_err(cuda_err("KV cache copy"));
         Ok(Self {
             layers: self.layers.iter().map(copy).collect::<Result<_, _>>()?,
+            recurrent: self
+                .recurrent
+                .iter()
+                .map(|state| state.as_ref().map(|state| state.fork()).transpose())
+                .collect::<Result<_, _>>()?,
             widths: self.widths.clone(),
             narrow: self.narrow,
+            narrow_latent: self.narrow_latent,
             length: self.length,
             capacity: self.capacity,
+            bases: self.bases.clone(),
+            caps: self.caps.clone(),
+            windows: self.windows.clone(),
+            slack: self.slack,
             sequences: self.sequences,
             slots: self.slots.try_clone().map_err(cuda_err("KV cache copy"))?,
             padded: self.padded,
+            routed: self
+                .routed
+                .iter()
+                .map(|flags| {
+                    flags
+                        .as_ref()
+                        .map(|flags| flags.try_clone().map_err(cuda_err("KV cache copy")))
+                        .transpose()
+                })
+                .collect::<Result<_, _>>()?,
             lead: self.lead.clone(),
             packs: self.packs.clone(),
             head: self.head.clone(),
             int8: self.int8,
+            hidden: None,
         })
     }
 }
@@ -3981,6 +6678,11 @@ impl DeviceKv {
 ///
 /// Everything between the embedding gather and the logits stays on the
 /// device; the host cached path instead round-trips every projection.
+///
+/// A model with an n-gram memory takes `memory`, the rows of `ids`. Under
+/// depth routing the host picks each token's passes from one read of the
+/// hidden rows a pass, and `depths` counts the tokens per depth.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode(
     model: &TransformerLm,
     context: &Arc<GpuContext>,
@@ -3988,6 +6690,8 @@ pub(crate) fn decode(
     kv: &mut DeviceKv,
     positions: usize,
     valid: &[i32],
+    memory: Option<&Matrix>,
+    mut depths: Option<&mut [usize]>,
 ) -> Result<Matrix, NetworkError> {
     let gpu = Gpu { context };
     let rows = ids.len();
@@ -4007,6 +6711,54 @@ pub(crate) fn decode(
                 vocab_size: vocab,
             });
         }
+    }
+    model.check_memory(rows, memory)?;
+    let routed = model.config.mor.is_some() || memory.is_some();
+    let steps = rows / sequences;
+    if routed && steps > 1 {
+        // ponytail: a routed or memory prompt runs one position at a time, so
+        // a token that leaves a loop runs none of its later blocks and the
+        // per-layer flags stay exact; batch the positions and compact the
+        // active rows if prefill time shows up.
+        let kept = positions.min(steps);
+        let mut logits = Vec::with_capacity(kept * sequences * vocab);
+        let mut hidden = kv.hidden.as_ref().map(|_| Vec::new());
+        for step in 0..steps {
+            let span = step * sequences..(step + 1) * sequences;
+            let read = memory.map(|memory| {
+                let cols = memory.cols;
+                Matrix::from_vec(
+                    sequences,
+                    cols,
+                    memory.data[span.start * cols..span.end * cols].to_vec(),
+                )
+            });
+            let part = decode(
+                model,
+                context,
+                &ids[span.clone()],
+                kv,
+                1,
+                &valid[span],
+                read.as_ref(),
+                depths.as_deref_mut(),
+            )?;
+            if step + kept >= steps {
+                logits.extend(part.data);
+            }
+            if let Some(hidden) = &mut hidden {
+                hidden.extend(
+                    kv.hidden
+                        .replace(Matrix::new(0, 0))
+                        .expect("asked for")
+                        .data,
+                );
+            }
+        }
+        if let Some(hidden) = hidden {
+            kv.hidden = Some(Matrix::from_vec(rows, d_model, hidden));
+        }
+        return Ok(Matrix::from_vec(kept * sequences, vocab, logits));
     }
 
     let embedding = model.embedding.weight.device.as_ref().ok_or_else(|| {
@@ -4029,8 +6781,10 @@ pub(crate) fn decode(
         .memcpy_htod(valid, &mut kv.slots.slice_mut(first..first + rows))
         .map_err(cuda_alloc_err("host to device copy", size_of_val(valid)))?;
     kv.padded |= valid.contains(&0);
-    let padding = kv.padded.then_some(&kv.slots);
     if kv.length == 0 {
+        for state in kv.recurrent.iter_mut().flatten() {
+            state.reset(&gpu)?;
+        }
         kv.lead = (0..sequences)
             .map(|seq| {
                 (0..rows / sequences)
@@ -4039,6 +6793,7 @@ pub(crate) fn decode(
             })
             .collect();
     }
+    let valid_host = valid;
     let valid = gpu.upload_flags(valid)?;
     let lend = |memo: &mut PackMemo, into_context: bool| -> Result<(), NetworkError> {
         let mut slot = context
@@ -4059,10 +6814,43 @@ pub(crate) fn decode(
     lend(&mut kv.packs, true)?;
     context.int8_decode.store(kv.int8, Ordering::Relaxed);
     let blocks = (|| {
-        for (block, cache) in model.blocks.iter().zip(&mut kv.layers) {
+        if routed {
+            let hidden =
+                decode_routed_blocks(&gpu, model, hidden, kv, valid_host, &valid, memory, depths)?;
+            let final_weight = gpu.decode_norm(&model.final_norm.weight.value.data)?;
+            return Ok((hidden, final_weight));
+        }
+        let padding = kv.padded.then_some(&kv.slots);
+        for ((((&index, pass), cache), state), &base) in model
+            .config
+            .schedule()
+            .iter()
+            .zip(model.config.schedule_passes())
+            .zip(&mut kv.layers)
+            .zip(&mut kv.recurrent)
+            .zip(&kv.bases)
+        {
+            let block = &model.blocks[index];
             hidden = decode_block(
-                &gpu, block, hidden, cache, kv.narrow, kv.length, sequences, rows, &valid,
-                &kv.slots, padding, &kv.lead,
+                &gpu,
+                block,
+                pass,
+                hidden,
+                cache,
+                state.as_mut(),
+                if matches!(block.mixer, Mixer::Mla(_)) {
+                    kv.narrow_latent
+                } else {
+                    kv.narrow
+                },
+                kv.length,
+                base,
+                sequences,
+                rows,
+                &valid,
+                &kv.slots,
+                padding,
+                &kv.lead,
             )?;
         }
         let final_weight = gpu.decode_norm(&model.final_norm.weight.value.data)?;
@@ -4072,10 +6860,247 @@ pub(crate) fn decode(
     lend(&mut kv.packs, false)?;
     let (hidden, final_weight) = blocks?;
     kv.length += rows / sequences;
+    if kv.hidden.is_some() {
+        kv.hidden = Some(gpu.matrix(&hidden, rows, d_model)?);
+    }
 
-    let narrow = context.mixed_precision;
+    // Position-major, so every sequence's last rows sit in one block.
+    let kept = (positions * sequences).min(rows);
+    decode_logits(&gpu, model, kv, &hidden, &final_weight, rows, kept)
+}
+
+/// [`decode`]'s blocks for one position of each sequence of a model with
+/// depth routing or an n-gram memory. The memory fuses on the host. Before
+/// each loop pass the host reads the hidden rows and picks the tokens that
+/// take it, as the host decoder does. A pass no token takes runs no block;
+/// under `Hidden` a looped layer flags the skipped rows off in its own flags,
+/// under `Visible` they are read-only: their mixers write from the pass input.
+// ponytail: BatchDecoder masks instead of skipping; compact the rows if batched serving is ever measured.
+#[allow(clippy::too_many_arguments)]
+fn decode_routed_blocks(
+    gpu: &Gpu<'_>,
+    model: &TransformerLm,
+    mut hidden: CudaSlice<f32>,
+    kv: &mut DeviceKv,
+    valid_host: &[i32],
+    valid: &CudaSlice<i32>,
+    memory: Option<&Matrix>,
+    depths: Option<&mut [usize]>,
+) -> Result<CudaSlice<f32>, NetworkError> {
+    let (rows, d_model) = (valid_host.len(), model.config.d_model);
+    let (offset, sequences) = (kv.length, kv.sequences);
+    let schedule = model.config.schedule();
+    let passes = model.config.schedule_passes();
+    let fuses = |index: usize| {
+        model
+            .config
+            .ngram_memory
+            .as_ref()
+            .is_some_and(|config| config.fuse_before.contains(&index))
+    };
+    // `frozen`: rows whose input is the pass input at every block, which
+    // they read only.
+    let run = |kv: &mut DeviceKv,
+               layer: usize,
+               mut hidden: CudaSlice<f32>,
+               valid: &CudaSlice<i32>,
+               frozen: Option<&Frozen>|
+     -> Result<CudaSlice<f32>, NetworkError> {
+        let index = schedule[layer];
+        if let Some(memory) = memory.filter(|_| fuses(index)) {
+            let read = gpu.matrix(&hidden, rows, d_model)?;
+            hidden = gpu.upload(&model.fuse(index, read, Some(memory)).0.data)?;
+        }
+        if let Some(frozen) = frozen {
+            frozen.overwrite(gpu, &mut hidden, d_model)?;
+        }
+        let block = &model.blocks[index];
+        let narrow = if matches!(block.mixer, Mixer::Mla(_)) {
+            kv.narrow_latent
+        } else {
+            kv.narrow
+        };
+        let (slots, padding) = match &kv.routed[layer] {
+            Some(flags) => (flags, Some(flags)),
+            None => (&kv.slots, kv.padded.then_some(&kv.slots)),
+        };
+        decode_block(
+            gpu,
+            block,
+            passes[layer],
+            hidden,
+            &mut kv.layers[layer],
+            kv.recurrent[layer].as_mut(),
+            narrow,
+            offset,
+            kv.bases[layer],
+            sequences,
+            rows,
+            valid,
+            slots,
+            padding,
+            &kv.lead,
+        )
+    };
+    let Some(looping) = model.config.looping.filter(|_| model.config.mor.is_some()) else {
+        for layer in 0..schedule.len() {
+            hidden = run(kv, layer, hidden, valid, None)?;
+        }
+        return Ok(hidden);
+    };
+    let exited = model.config.mor.as_ref().expect("depth routing").exited;
+    for layer in 0..looping.start {
+        hidden = run(kv, layer, hidden, valid, None)?;
+    }
+    let mut host = gpu.matrix(&hidden, rows, d_model)?;
+    let positions = vec![offset; rows];
+    let mut candidates: Vec<bool> = valid_host.iter().map(|&flag| flag != 0).collect();
+    let mut taken = vec![0; rows];
+    for pass in 0..looping.count {
+        let (active, gates, shift) = model.route_pass(pass, &host, &candidates, &positions)?;
+        let read_only = crate::transformer::read_only_rows(
+            exited,
+            valid_host.iter().map(|&flag| flag != 0),
+            &active,
+        );
+        // The looped layers see the active rows and the read-only ones.
+        let flags: Vec<i32> = if read_only.is_empty() {
+            active.iter().map(|&a| i32::from(a)).collect()
+        } else {
+            valid_host.to_vec()
+        };
+        let first = looping.start + pass * looping.len;
+        let layers = first..first + looping.len;
+        let at = offset * sequences;
+        for flags_of in kv.routed[layers.clone()].iter_mut().flatten() {
+            gpu.context
+                .stream
+                .memcpy_htod(&flags, &mut flags_of.slice_mut(at..at + rows))
+                .map_err(cuda_alloc_err(
+                    "host to device copy",
+                    size_of_val(&flags[..]),
+                ))?;
+        }
+        if active.contains(&true) {
+            let active_valid = gpu.upload_flags(&flags)?;
+            let mut output = gpu.upload(&host.data)?;
+            // ponytail: read-only rows beside active ones run the whole block,
+            // masked as the batched decoder masks; compact them if batched
+            // serving is ever measured.
+            let frozen = Frozen::new(gpu, &output, &read_only, d_model)?;
+            for layer in layers {
+                output = run(kv, layer, output, &active_valid, frozen.as_ref())?;
+            }
+            let output = gpu.matrix(&output, rows, d_model)?;
+            crate::transformer::gate_into(&mut host, &output, &active, &gates, shift);
+            for (count, _) in taken.iter_mut().zip(&active).filter(|(_, a)| **a) {
+                *count += 1;
+            }
+        } else if !read_only.is_empty() {
+            // Every row is read-only: each looped layer's mixer writes its
+            // keys and values or state from the pass input, and nothing else
+            // runs. Under `Visible` the flags are `valid`.
+            let input = gpu.upload(&host.data)?;
+            for layer in layers {
+                decode_write(gpu, model, kv, layer, &input, valid, offset, rows)?;
+            }
+        }
+        candidates = active;
+    }
+    if let Some(depths) = depths {
+        for (&count, _) in taken.iter().zip(valid_host).filter(|(_, v)| **v != 0) {
+            depths[count - 1] += 1;
+        }
+    }
+    hidden = gpu.upload(&host.data)?;
+    for layer in looping.start + looping.len * looping.count..schedule.len() {
+        hidden = run(kv, layer, hidden, valid, None)?;
+    }
+    Ok(hidden)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Fills every [`Gpu::uninit`] buffer with NaN, so a test sees a read of
+    /// memory nothing wrote.
+    pub(crate) static POISON_UNINIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Device decode's layers: 1 a whole block, 1000 a mixer write alone.
+    pub(crate) static DECODE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A looped layer's mixer writes for read-only rows in decoding: the
+/// attention norm of `input`, then keys and values or the state update. No
+/// query output, no feed forward, no n-gram fusion: the block's input is
+/// the frozen pass input.
+#[allow(clippy::too_many_arguments)]
+fn decode_write(
+    gpu: &Gpu<'_>,
+    model: &TransformerLm,
+    kv: &mut DeviceKv,
+    layer: usize,
+    input: &CudaSlice<f32>,
+    valid: &CudaSlice<i32>,
+    offset: usize,
+    rows: usize,
+) -> Result<(), NetworkError> {
+    #[cfg(test)]
+    DECODE_WORK.set(DECODE_WORK.get() + 1_000);
+    let block = &model.blocks[model.config.schedule()[layer]];
+    let weight = gpu.decode_norm(&block.attention_norm.weight.value.data)?;
+    let (normed, _, residual) = gpu.rmsnorm(
+        input,
+        &weight.wide(),
+        rows,
+        block.d_model(),
+        block.attention_norm.eps,
+        gpu.context.mixed_precision,
+        true,
+    )?;
+    let mut residual = residual.expect("a norm asked for a duplicate returns one");
+    let narrow = if matches!(block.mixer, Mixer::Mla(_)) {
+        kv.narrow_latent
+    } else {
+        kv.narrow
+    };
+    let (slots, padding) = match &kv.routed[layer] {
+        Some(flags) => (flags, Some(flags)),
+        None => (&kv.slots, kv.padded.then_some(&kv.slots)),
+    };
+    decode_mixer(
+        gpu,
+        block,
+        &normed,
+        &mut residual,
+        &mut kv.layers[layer],
+        kv.recurrent[layer].as_mut(),
+        narrow,
+        offset,
+        kv.bases[layer],
+        kv.sequences,
+        rows,
+        valid,
+        slots,
+        padding,
+        &kv.lead,
+        true,
+    )
+}
+
+/// The logits of the last `kept` of `rows` rows of `hidden`, the output of the
+/// last block, through the final norm and the LM head.
+fn decode_logits(
+    gpu: &Gpu<'_>,
+    model: &TransformerLm,
+    kv: &mut DeviceKv,
+    hidden: &CudaSlice<f32>,
+    final_weight: &Act,
+    rows: usize,
+    kept: usize,
+) -> Result<Matrix, NetworkError> {
+    let (d_model, vocab) = (model.config.d_model, model.embedding.vocab_size());
+    let narrow = gpu.context.mixed_precision;
     let (final_output, _, _) = gpu.rmsnorm(
-        &hidden,
+        hidden,
         &final_weight.wide(),
         rows,
         d_model,
@@ -4083,8 +7108,6 @@ pub(crate) fn decode(
         narrow,
         false,
     )?;
-    // Position-major, so every sequence's last rows sit in one block.
-    let kept = (positions * sequences).min(rows);
     if !narrow && !kv.int8 {
         let last = final_output.wide().slice((rows - kept) * d_model..);
         let logits = gpu.linear(head_of(model)?, &last, kept)?;
@@ -4116,6 +7139,128 @@ pub(crate) fn decode(
     gpu.matrix(&logits, kept, vocab)
 }
 
+/// One depth of the MTP head for `rows` new positions against `kv`, a cache
+/// of the head's block made by [`DeviceKv::of_blocks`]: `hidden` is
+/// `h^{k-1}` of those positions and `ids` the tokens `k` ahead. Returns
+/// `h^k` of every row and the logits of the last one, as the host's
+/// `MtpHead::forward_cached`, final norm and LM head give.
+pub(crate) fn decode_mtp(
+    model: &TransformerLm,
+    context: &Arc<GpuContext>,
+    hidden: &[f32],
+    ids: &[u32],
+    kv: &mut DeviceKv,
+) -> Result<(Matrix, Matrix), NetworkError> {
+    let head = model
+        .mtp
+        .as_ref()
+        .ok_or_else(|| NetworkError::InvalidConfig("the model has no MTP head".into()))?;
+    let gpu = Gpu { context };
+    let (rows, d_model) = (ids.len(), model.config.d_model);
+    let vocab = model.embedding.vocab_size();
+    if hidden.len() != rows * d_model {
+        return Err(NetworkError::InvalidConfig(format!(
+            "{rows} ids came with {} hidden values",
+            hidden.len()
+        )));
+    }
+    if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
+        return Err(NetworkError::TokenOutOfRange {
+            id,
+            vocab_size: vocab,
+        });
+    }
+    let embedding = model.embedding.weight.device.as_ref().ok_or_else(|| {
+        NetworkError::Cuda("the embedding table is not resident on the device".into())
+    })?;
+    let projection = device_of(&head.projection)?;
+    let device_ids = gpu.upload_indices(ids)?;
+    let mut embedded = gpu.uninit(rows * d_model)?;
+    gpu.gather(
+        &mut embedded.slice_mut(..),
+        &embedding.value().slice(..),
+        &device_ids,
+        rows,
+        d_model,
+    )?;
+    let hidden = gpu.upload(hidden)?;
+    kv.reserve(&gpu, kv.length + rows, model.config.max_seq_len)?;
+    let valid = gpu.upload_flags(&vec![1; rows])?;
+    let lend = |memo: &mut PackMemo, into_context: bool| -> Result<(), NetworkError> {
+        let mut slot = context
+            .packs
+            .lock()
+            .map_err(|_| NetworkError::Cuda("the pack memo lock was poisoned".into()))?;
+        if into_context {
+            *slot = Some(std::mem::take(memo));
+        } else {
+            *memo = slot.take().unwrap_or_default();
+        }
+        Ok(())
+    };
+    lend(&mut kv.packs, true)?;
+    context.int8_decode.store(kv.int8, Ordering::Relaxed);
+    let output = (|| {
+        let mut normed = Vec::with_capacity(2);
+        for (input, norm) in [
+            (&hidden, &head.hidden_norm),
+            (&embedded, &head.embedding_norm),
+        ] {
+            let weight = gpu.decode_norm(&norm.weight.value.data)?;
+            let (out, _, _) =
+                gpu.rmsnorm(input, &weight.wide(), rows, d_model, norm.eps, false, false)?;
+            normed.push(out);
+        }
+        // `W_p [a; b]` as `W_p[:, :d] a + W_p[:, d:] b`, as in training.
+        let mut projected = gpu.uninit(rows * d_model)?;
+        for (offset, beta, half) in [(0, 0.0, &normed[0]), (d_model, 1.0, &normed[1])] {
+            gemm_rhs_transposed(
+                gpu.context,
+                &half.wide(),
+                d_model,
+                &projection.value().slice(offset..),
+                2 * d_model,
+                &mut projected,
+                d_model,
+                rows,
+                d_model,
+                d_model,
+                1.0,
+                beta,
+            )?;
+        }
+        let output = decode_block(
+            &gpu,
+            &head.block,
+            0,
+            projected,
+            &mut kv.layers[0],
+            None,
+            if matches!(head.block.mixer, Mixer::Mla(_)) {
+                kv.narrow_latent
+            } else {
+                kv.narrow
+            },
+            kv.length,
+            kv.bases[0],
+            1,
+            rows,
+            &valid,
+            &kv.slots,
+            None,
+            &kv.lead,
+        )?;
+        let final_weight = gpu.decode_norm(&model.final_norm.weight.value.data)?;
+        Ok::<_, NetworkError>((output, final_weight))
+    })();
+    context.int8_decode.store(false, Ordering::Relaxed);
+    lend(&mut kv.packs, false)?;
+    let (output, final_weight) = output?;
+    kv.length += rows;
+    let logits = decode_logits(&gpu, model, kv, &output, &final_weight, rows, 1)?;
+    Ok((gpu.matrix(&output, rows, d_model)?, logits))
+}
+
 /// Positions per block of the fused decode attention, `DECODE_CHUNK` in the
 /// kernel source.
 const DECODE_CHUNK: usize = 64;
@@ -4130,10 +7275,13 @@ const DECODE_GROUP: usize = 8;
 fn decode_block(
     gpu: &Gpu<'_>,
     block: &TransformerBlock,
+    pass: usize,
     input: CudaSlice<f32>,
     cache: &mut CudaSlice<f32>,
+    recurrent: Option<&mut crate::gpu_gated_delta::DecodeState>,
     narrow_cache: bool,
     offset: usize,
+    base: usize,
     sequences: usize,
     rows: usize,
     valid: &CudaSlice<i32>,
@@ -4141,7 +7289,438 @@ fn decode_block(
     padding: Option<&CudaSlice<i32>>,
     lead: &[usize],
 ) -> Result<CudaSlice<f32>, NetworkError> {
-    let attention = &block.attention;
+    #[cfg(test)]
+    DECODE_WORK.set(DECODE_WORK.get() + 1);
+    let d_model = block.d_model();
+    let narrow = gpu.context.mixed_precision;
+
+    let attention_weight = gpu.decode_norm(&block.attention_norm.weight.value.data)?;
+    let (normed, _, residual) = gpu.rmsnorm(
+        &input,
+        &attention_weight.wide(),
+        rows,
+        d_model,
+        block.attention_norm.eps,
+        narrow,
+        true,
+    )?;
+    let mut residual = residual.expect("a norm asked for a duplicate returns one");
+
+    decode_mixer(
+        gpu,
+        block,
+        &normed,
+        &mut residual,
+        cache,
+        recurrent,
+        narrow_cache,
+        offset,
+        base,
+        sequences,
+        rows,
+        valid,
+        slots,
+        padding,
+        lead,
+        false,
+    )?;
+    let residual_scale = block.residual_scale;
+
+    let feed_forward_weight = gpu.decode_norm(&block.feed_forward_norm.weight.value.data)?;
+    let (normed, _, output) = gpu.rmsnorm(
+        &residual,
+        &feed_forward_weight.wide(),
+        rows,
+        d_model,
+        block.feed_forward_norm.eps,
+        narrow,
+        true,
+    )?;
+    let mut output = output.expect("a norm asked for a duplicate returns one");
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
+    let target = branch.as_mut().unwrap_or(&mut output);
+    match &block.feed_forward {
+        FeedForward::SwiGlu(ffn) => {
+            forward_swiglu(gpu, ffn, &normed, target, rows)?;
+        }
+        FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
+        FeedForward::Moe(moe)
+            if rows <= ROUTED_GEMV_ROWS
+                && (!gpu.context.int8_decode.load(Ordering::Relaxed)
+                    || (moe.d_model() % 16 == 0 && moe.config.d_ff % 16 == 0)) =>
+        {
+            decode_moe(gpu, moe, &normed, target, valid, rows, pass)?;
+        }
+        FeedForward::Moe(moe) => {
+            forward_moe(gpu, moe, &normed, target, valid, rows, rows, pass)?;
+        }
+    }
+    gpu.join(&mut output, branch, residual_scale, rows * d_model)?;
+    Ok(output)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The most keys the FP32 several-row attention path scored.
+    pub(crate) static SCORED_HISTORY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Has `mla_decode` absorb the query once a chunk, as 6.0 did, so a test
+    /// can hold the absorbed-once form against it.
+    pub(crate) static MLA_ABSORB_PER_CHUNK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Forces a chunk size so a test can drive the loop over several chunks.
+///
+/// A real vocabulary needs thousands of rows before the budget splits the
+/// head, which no parity-sized model reaches. Results must not depend on the
+/// chunk size, so a test that leaves this set only slows its neighbours down.
+#[cfg(test)]
+pub(crate) static CHUNK_ROWS_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// One block per row, sized for `ce_loss_grad`'s shared-memory reduction.
+fn row_per_block(rows: usize) -> cudarc::driver::LaunchConfig {
+    cudarc::driver::LaunchConfig {
+        grid_dim: (rows.max(1) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// Blocks per launch for the kernels that grid-stride over rows.
+///
+/// A row count in the hundreds of thousands does not need a block each: the
+/// cap keeps enough blocks to fill the device several times over while
+/// cutting the number of blocks that contend for a shared gradient column.
+const ROW_GRID_BLOCKS: usize = 2048;
+
+/// One warp per row, eight rows per block, every row its own warp.
+fn warp_each(rows: usize) -> cudarc::driver::LaunchConfig {
+    cudarc::driver::LaunchConfig {
+        grid_dim: (rows.div_ceil(8).max(1) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// Rows up to which [`Gpu::project`] runs an int8 weight as a GEMV. A batch
+/// decode step is one row per sequence.
+const Q8_GEMV_ROWS: usize = 16;
+
+/// Up to this many rows, a decode step runs its routed experts as GEMVs that
+/// read the routing on the device ([`decode_moe`]) rather than downloading it
+/// to group the rows for cuBLAS.
+const ROUTED_GEMV_ROWS: usize = 16;
+
+/// Rows from which an int8 GEMV runs on the tensor cores (Ampere and later,
+/// BF16 input, a width that is a multiple of 32). Default model: 4 sequences
+/// 3075 to 3240 tokens/s, 16 sequences 5900 to 7600; one or two are even.
+const Q8_MMA_ROWS: usize = 3;
+
+/// One warp per row, eight rows per block.
+fn warp_per_row_grid(rows: usize) -> cudarc::driver::LaunchConfig {
+    cudarc::driver::LaunchConfig {
+        grid_dim: (rows.div_ceil(8).clamp(1, ROW_GRID_BLOCKS) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+fn row_grid(rows: usize) -> cudarc::driver::LaunchConfig {
+    cudarc::driver::LaunchConfig {
+        grid_dim: (rows.clamp(1, ROW_GRID_BLOCKS) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// Shared memory for `rmsnorm_bwd`'s per-block scale-gradient accumulator, or
+/// `None` for a width that will not fit in the 48 KiB a block gets by default.
+fn rmsnorm_smem(cols: usize) -> Option<u32> {
+    let bytes = cols.checked_mul(4)?;
+    (bytes <= 48 << 10).then_some(bytes as u32)
+}
+
+/// The rest of the backward pass, once the gradient with respect to the final
+/// normalization's output is known.
+///
+/// [`backward`] gets there from a host `dL/dlogits`; [`train_step`] gets there
+/// from the fused loss, one chunk of rows at a time.
+fn backward_from_final(
+    model: &mut TransformerLm,
+    context: &Arc<GpuContext>,
+    cache: &GpuCache,
+    grad_final: &CudaSlice<f32>,
+    grad_trunk: Option<&CudaSlice<f32>>,
+) -> Result<Matrix, NetworkError> {
+    let gpu = Gpu { context };
+    let rows = cache.stack.rows;
+    let d_model = model.config.d_model;
+
+    // Every RMSNorm scale gradient in the model, in one buffer: slot 0 is the
+    // final norm, then two slots per block. See [`Gpu::accumulate_host_grad`]
+    // for why they are not downloaded where they are produced.
+    let mut grad_norms = gpu.zeros(norm_slots(model.blocks.len()) * d_model)?;
+    let (grad_hidden, grad_hidden_act) = gpu.rmsnorm_backward(
+        &cache.final_input,
+        grad_final,
+        &cache.final_weight,
+        &cache.final_inverse_rms,
+        &mut grad_norms.slice_mut(0..d_model),
+        // The MTP head's gradient on the same hidden state rides in as the
+        // residual the kernel adds.
+        grad_trunk.unwrap_or(grad_final),
+        grad_trunk.is_some(),
+        stack_operand(&gpu, &model.blocks, cache.stack.schedule.last().copied()),
+        rows,
+        d_model,
+    )?;
+    let width = model
+        .config
+        .ngram_memory
+        .as_ref()
+        .map_or(0, crate::NgramMemoryConfig::token_width);
+    let mut grad_memory = cache
+        .memory
+        .as_ref()
+        .map(|memory| MemoryGrads::new(&gpu, memory))
+        .transpose()?;
+    let mut grad_hidden = backward_stack(
+        &gpu,
+        &mut model.blocks,
+        &cache.stack,
+        grad_hidden,
+        grad_hidden_act,
+        &mut grad_norms,
+        grad_memory.as_mut(),
+    )?;
+    if let Some(routed) = &cache.routed {
+        grad_hidden = backward_routed(
+            &gpu,
+            model,
+            routed,
+            grad_hidden,
+            &mut grad_norms,
+            grad_memory.as_mut(),
+        )?;
+    }
+    if let Some(quantiles) = cache.depth_quantiles() {
+        model.move_thresholds_to(&quantiles);
+    }
+
+    {
+        let embedding = model.embedding.weight.device.as_mut().ok_or_else(|| {
+            NetworkError::Cuda("the embedding table is not resident on the device".into())
+        })?;
+        // The scatter is a pile of atomic adds, so it needs real zeros under it.
+        // A frozen table has no buffer to scatter into and nothing that would
+        // read one.
+        if !embedding.is_frozen() {
+            embedding.clear_grad()?;
+            gpu.scatter_negated(
+                embedding.negated_grad_mut(),
+                &grad_hidden,
+                &cache.ids,
+                rows,
+                d_model,
+            )?;
+        }
+    }
+
+    // The one host round trip of the backward pass, after everything else is
+    // enqueued.
+    let values = gpu.download(&grad_norms)?;
+    Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[..d_model]);
+    accumulate_block_norms(&mut model.blocks, &values, d_model);
+    match grad_memory {
+        Some(grads) => grads.finish(&gpu, &mut model.memory_fusions),
+        None => Ok(Matrix::new(rows, width)),
+    }
+}
+
+/// The routed loop passes and the prelude from the top down, as the host's
+/// `depth_backward`: for an active token `out = in + g * L(in)`, so
+/// `dL/dg = <dL/dout, L(in)>`, `dL/dL = g * dL/dout`, and `dL/dout` passes on.
+/// Returns `dL/dinput` of the prelude.
+fn backward_routed(
+    gpu: &Gpu<'_>,
+    model: &mut TransformerLm,
+    routed: &Routed,
+    mut grad: CudaSlice<f32>,
+    grad_norms: &mut CudaSlice<f32>,
+    mut grad_memory: Option<&mut MemoryGrads<'_>>,
+) -> Result<CudaSlice<f32>, NetworkError> {
+    if matches!(model.depth_policy(), crate::DepthPolicy::Random(_)) {
+        return Err(NetworkError::InvalidConfig(
+            "DepthPolicy::Random is for evaluation; train with Threshold, TopK or Fixed".into(),
+        ));
+    }
+    let alpha = model.config.mor.as_ref().expect("depth routing").alpha;
+    let (rows, d_model) = (routed.prelude.rows, model.config.d_model);
+    for (pass, depth) in routed.passes.iter().enumerate().rev() {
+        let mut grad_logits = depth.aux_grad.clone();
+        let mut grad_input = match (&depth.stack, &depth.output) {
+            (Some(stack), Some(output)) => {
+                let mut grad_gate = gpu.zeros(rows)?;
+                unsafe {
+                    gpu.context
+                        .stream
+                        .launch_builder(&gpu.context.model.row_dot)
+                        .arg(&mut grad_gate)
+                        .arg(&routed.rows_of)
+                        .arg(&grad)
+                        .arg(&routed.rows_of)
+                        .arg(output)
+                        .arg(&(rows as i32))
+                        .arg(&(d_model as i32))
+                        .launch(warp_per_row_grid(rows))
+                        .map_err(cuda_err("depth gate gradient kernel"))?;
+                }
+                let grad_gate = gpu.download(&grad_gate)?;
+                for (row, &active) in depth.active.iter().enumerate() {
+                    if active {
+                        let gate = depth.gates[row];
+                        // g = alpha * s, dg/dlogit = g * (1 - g / alpha).
+                        grad_logits[row] += grad_gate[row] * gate * (1.0 - gate / alpha);
+                    }
+                }
+                let mut grad_loop = gpu.zeros(rows * d_model)?;
+                gpu.scatter_scaled(
+                    &mut grad_loop,
+                    &grad,
+                    &routed.rows_of,
+                    &depth.scale,
+                    rows,
+                    d_model,
+                )?;
+                backward_stack(
+                    gpu,
+                    &mut model.blocks,
+                    stack,
+                    grad_loop,
+                    None,
+                    grad_norms,
+                    grad_memory.as_deref_mut(),
+                )?
+            }
+            _ => gpu.zeros(rows * d_model)?,
+        };
+        gpu.axpby(&mut grad_input, &grad, rows * d_model, 1.0, 1.0)?;
+        // The router: `dL/dinput += dL/dlogit w`, `dL/dw = sum dL/dlogit input`.
+        let grad_logits = gpu.upload(&grad_logits)?;
+        gemm_plain(
+            gpu.context,
+            &grad_logits,
+            1,
+            &depth.router,
+            d_model,
+            &mut grad_input,
+            d_model,
+            rows,
+            d_model,
+            1,
+            1.0f32,
+            1.0f32,
+        )?;
+        let router = &mut model.depth_routers[pass].weight;
+        if !router.is_frozen() {
+            let mut grad_router = gpu.zeros(d_model)?;
+            gemm_lhs_transposed(
+                gpu.context,
+                &grad_logits,
+                1,
+                &depth.input,
+                d_model,
+                &mut grad_router,
+                d_model,
+                rows,
+                1,
+                d_model,
+                1.0f32,
+                0.0f32,
+            )?;
+            Gpu::accumulate_host_grad(router, &gpu.download(&grad_router)?);
+        }
+        grad = grad_input;
+    }
+    backward_stack(
+        gpu,
+        &mut model.blocks,
+        &routed.prelude,
+        grad,
+        None,
+        grad_norms,
+        grad_memory,
+    )
+}
+
+/// Slots in the scale-gradient block: the final norm, then two per block.
+fn norm_slots(blocks: usize) -> usize {
+    1 + 2 * blocks
+}
+
+/// The mixer half of [`decode_block`]: from the normed new rows to the branch
+/// added onto `residual`, extending `cache` with them. `write_only` extends
+/// the cache or state and stops: no query, scores or output, and `residual`
+/// is left alone.
+#[allow(clippy::too_many_arguments)]
+fn decode_mixer(
+    gpu: &Gpu<'_>,
+    block: &TransformerBlock,
+    normed: &Act,
+    residual: &mut CudaSlice<f32>,
+    cache: &mut CudaSlice<f32>,
+    recurrent: Option<&mut crate::gpu_gated_delta::DecodeState>,
+    narrow_cache: bool,
+    offset: usize,
+    base: usize,
+    sequences: usize,
+    rows: usize,
+    valid: &CudaSlice<i32>,
+    slots: &CudaSlice<i32>,
+    padding: Option<&CudaSlice<i32>>,
+    lead: &[usize],
+    write_only: bool,
+) -> Result<(), NetworkError> {
+    if let (Mixer::GatedDelta(layer), Some(state)) = (&block.mixer, recurrent) {
+        let gdn = gated_delta_gpu(gpu)?;
+        let input = gpu.widened(normed, rows * layer.d_model())?;
+        let Some(output) = gdn.decode(layer, &input, rows, sequences, valid, state, write_only)?
+        else {
+            return Ok(());
+        };
+        return gpu.axpby(
+            residual,
+            &output,
+            rows * layer.d_model(),
+            block.residual_scale,
+            1.0,
+        );
+    }
+    if let Mixer::Mla(mla) = &block.mixer {
+        return decode_mla(
+            gpu,
+            block,
+            mla,
+            normed,
+            residual,
+            cache,
+            narrow_cache,
+            offset,
+            sequences,
+            rows,
+            slots,
+            lead,
+            write_only,
+        );
+    }
+    let Mixer::Attention(attention) = &block.mixer else {
+        return Err(unsupported_mixer(&block.mixer));
+    };
     let d_model = attention.d_model();
     let heads = attention.num_heads();
     let kv_heads = attention.num_kv_heads();
@@ -4153,6 +7732,14 @@ fn decode_block(
     let key_base = query_width;
     let value_base = query_width + kv_width;
     let queries = rows / sequences;
+    // A window cache holds the positions from `base` on: the rotary tables
+    // take the absolute position, every cache index the one past `base`.
+    let position = offset;
+    let offset = offset - base;
+    let slots = slots.slice(base * sequences..);
+    let padding = padding.map(|flags| flags.slice(base * sequences..));
+    let lead: Vec<usize> = lead.iter().map(|&pad| pad.saturating_sub(base)).collect();
+    let window = attention.window().unwrap_or(0) as i32;
     let history = offset + queries;
     // One sequence's consecutive positions are `sequences` rows apart.
     let row_stride = sequences * qkv_width;
@@ -4169,18 +7756,6 @@ fn decode_block(
     } else {
         offset * sequences * qkv_width
     };
-
-    let attention_weight = gpu.decode_norm(&block.attention_norm.weight.value.data)?;
-    let (normed, _, residual) = gpu.rmsnorm(
-        &input,
-        &attention_weight.wide(),
-        rows,
-        d_model,
-        block.attention_norm.eps,
-        narrow,
-        true,
-    )?;
-    let mut residual = residual.expect("a norm asked for a duplicate returns one");
 
     // `decode` has lent the context its `PackMemo`, so after the first token
     // every `pack` here and in the feed forward is a lookup.
@@ -4203,15 +7778,22 @@ fn decode_block(
     // dividing the row by `sequences` rotates row `r` as its position.
     let tables = gpu.rope_tables(&attention.rope)?;
     let half = head_dim / 2;
-    for (count, base) in [(heads, 0), (kv_heads, key_base)] {
+    // ponytail: a write still projects the queries, packed with the keys
+    // and values; split the pack if write-only decode time shows it.
+    let rotated: &[_] = if write_only {
+        &[(kv_heads, key_base)]
+    } else {
+        &[(heads, 0), (kv_heads, key_base)]
+    };
+    for &(count, base) in rotated {
         let elements = rows * count * half;
         unsafe {
             gpu.context
                 .stream
                 .launch_builder(&gpu.context.model.rope)
                 .arg(&mut scratch.as_mut().unwrap_or(cache).slice_mut(start..))
-                .arg(&tables.cos.slice(offset * half..))
-                .arg(&tables.sin.slice(offset * half..))
+                .arg(&tables.cos.slice(position * half..))
+                .arg(&tables.sin.slice(position * half..))
                 .arg(&(rows as i32))
                 .arg(&(count as i32))
                 .arg(&(head_dim as i32))
@@ -4243,6 +7825,9 @@ fn decode_block(
                 .launch(cfg(rows * cols))
                 .map_err(cuda_err("KV store kernel"))?;
         }
+    }
+    if write_only {
+        return Ok(());
     }
 
     // A single new row per sequence, the common decode step, runs one fused
@@ -4331,6 +7916,8 @@ fn decode_block(
                     .arg(&(queries as i32))
                     .arg(&scale)
                     .arg(&(causal as i32))
+                    .arg(&NULL)
+                    .arg(&window)
                     .launch(cudarc::driver::LaunchConfig {
                         grid_dim: (
                             length.div_ceil(crate::cuda_flash::TILE) as u32,
@@ -4344,7 +7931,13 @@ fn decode_block(
             }
         }
     } else if fused {
-        let chunks = history.div_ceil(DECODE_CHUNK);
+        // Chunks wholly before the first row's window, which every later
+        // row's window starts at or after.
+        let skip = match attention.window() {
+            Some(window) => (history - queries + 1).saturating_sub(window) / DECODE_CHUNK,
+            None => 0,
+        };
+        let chunks = history.div_ceil(DECODE_CHUNK) - skip;
         let mut partial = gpu.uninit(heads * rows * chunks * (head_dim + 2))?;
         let (queries_in, kv_row, key_base, value_base) = match &scratch {
             Some(scratch) => (scratch.slice(..), 2 * kv_width, 0, kv_width),
@@ -4357,7 +7950,7 @@ fn decode_block(
                 .arg(&queries_in)
                 .arg(&*cache)
                 .arg(&mut partial)
-                .arg(slots)
+                .arg(&slots)
                 .arg(&(history as i32))
                 .arg(&(queries as i32))
                 .arg(&(sequences as i32))
@@ -4369,6 +7962,8 @@ fn decode_block(
                 .arg(&(value_base as i32))
                 .arg(&scale)
                 .arg(&i32::from(narrow_cache))
+                .arg(&window)
+                .arg(&(skip as i32))
                 .launch(cudarc::driver::LaunchConfig {
                     grid_dim: (kv_heads as u32, rows as u32, chunks as u32),
                     block_dim: (THREADS as u32, 1, 1),
@@ -4398,6 +7993,17 @@ fn decode_block(
                 "a BF16 key-value cache without flash attention",
             ));
         }
+        // Keys before the first row's window score for no row: start the
+        // keys there, as the fused path skips its chunks.
+        let skipped = match attention.window() {
+            Some(window) => (offset + 1).saturating_sub(window),
+            None => 0,
+        };
+        let (history, offset) = (history - skipped, offset - skipped);
+        let keys = skipped * row_stride;
+        let padding = padding.map(|flags| flags.slice(skipped * sequences..));
+        #[cfg(test)]
+        SCORED_HISTORY.set(SCORED_HISTORY.get().max(history));
         // Scores are `[heads, sequences, queries, history]`.
         let block_scores = queries * history;
         let mut scores = gpu.uninit(heads * sequences * block_scores)?;
@@ -4407,7 +8013,7 @@ fn decode_block(
                 gpu.context,
                 &cache.slice(start + head * head_dim..),
                 row_stride,
-                &cache.slice(key_base + kv_base..),
+                &cache.slice(keys + key_base + kv_base..),
                 row_stride,
                 &mut scores.slice_mut(head * sequences * block_scores..),
                 history,
@@ -4422,7 +8028,7 @@ fn decode_block(
                 block_scores,
             )?;
         }
-        if let Some(slots) = padding {
+        if let Some(slots) = &padding {
             let rows = heads * rows;
             unsafe {
                 gpu.context
@@ -4439,6 +8045,20 @@ fn decode_block(
                     .map_err(cuda_err("padding mask kernel"))?;
             }
         }
+        let mask = FlashMask {
+            valid: None,
+            window: window as usize,
+        };
+        gpu.attention_mask(
+            &mut scores,
+            None,
+            mask,
+            heads * rows,
+            history,
+            queries,
+            sequences,
+            offset,
+        )?;
         let mut log_sum_exp = gpu.uninit(heads * rows)?;
         gpu.attention_softmax(
             &mut scores,
@@ -4457,7 +8077,7 @@ fn decode_block(
                     gpu.context,
                     &scores.slice(head * sequences * block_scores..),
                     history,
-                    &cache.slice(value_base + kv_base..),
+                    &cache.slice(keys + value_base + kv_base..),
                     row_stride,
                     &mut wide.slice_mut(head * head_dim..),
                     sequences * query_width,
@@ -4474,190 +8094,461 @@ fn decode_block(
             }
         }
     }
+    let residual_scale = block.residual_scale;
     let output_weight = gpu.decode_pack(&[&attention.output], merged.is_narrow())?;
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
     gpu.project(
         &output_weight,
         d_model,
         query_width,
         &merged.all(),
         merged.is_narrow(),
-        &mut residual.slice_mut(..),
+        &mut branch.as_mut().unwrap_or(&mut *residual).slice_mut(..),
         rows,
         1.0,
     )?;
-
-    let feed_forward_weight = gpu.decode_norm(&block.feed_forward_norm.weight.value.data)?;
-    let (normed, _, output) = gpu.rmsnorm(
-        &residual,
-        &feed_forward_weight.wide(),
-        rows,
-        d_model,
-        block.feed_forward_norm.eps,
-        narrow,
-        true,
-    )?;
-    let mut output = output.expect("a norm asked for a duplicate returns one");
-    match &block.feed_forward {
-        FeedForward::SwiGlu(ffn) => {
-            forward_swiglu(gpu, ffn, &normed, &mut output, rows)?;
-        }
-        FeedForward::Gelu(_) => return Err(unsupported("a GELU MLP")),
-        FeedForward::Moe(moe)
-            if rows <= ROUTED_GEMV_ROWS
-                && (!gpu.context.int8_decode.load(Ordering::Relaxed)
-                    || (moe.d_model() % 16 == 0 && moe.config.d_ff % 16 == 0)) =>
-        {
-            decode_moe(gpu, moe, &normed, &mut output, valid, rows)?;
-        }
-        FeedForward::Moe(moe) => {
-            forward_moe(gpu, moe, &normed, &mut output, valid, rows, rows)?;
-        }
-    }
-    Ok(output)
-}
-
-/// Forces a chunk size so a test can drive the loop over several chunks.
-///
-/// A real vocabulary needs thousands of rows before the budget splits the
-/// head, which no parity-sized model reaches. Results must not depend on the
-/// chunk size, so a test that leaves this set only slows its neighbours down.
-#[cfg(test)]
-pub(crate) static CHUNK_ROWS_OVERRIDE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// One block per row, sized for `ce_loss_grad`'s shared-memory reduction.
-fn row_per_block(rows: usize) -> cudarc::driver::LaunchConfig {
-    cudarc::driver::LaunchConfig {
-        grid_dim: (rows.max(1) as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-/// Blocks per launch for the kernels that grid-stride over rows.
-///
-/// A row count in the hundreds of thousands does not need a block each: the
-/// cap keeps enough blocks to fill the device several times over while
-/// cutting the number of blocks that contend for a shared gradient column.
-const ROW_GRID_BLOCKS: usize = 2048;
-
-/// One warp per row, eight rows per block, every row its own warp.
-fn warp_each(rows: usize) -> cudarc::driver::LaunchConfig {
-    cudarc::driver::LaunchConfig {
-        grid_dim: (rows.div_ceil(8).max(1) as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-/// Rows up to which [`Gpu::project`] runs an int8 weight as a GEMV. A batch
-/// decode step is one row per sequence.
-const Q8_GEMV_ROWS: usize = 16;
-
-/// Up to this many rows, a decode step runs its routed experts as GEMVs that
-/// read the routing on the device ([`decode_moe`]) rather than downloading it
-/// to group the rows for cuBLAS.
-const ROUTED_GEMV_ROWS: usize = 16;
-
-/// Rows from which an int8 GEMV runs on the tensor cores (Ampere and later,
-/// BF16 input, a width that is a multiple of 32). Default model: 4 sequences
-/// 3075 to 3240 tokens/s, 16 sequences 5900 to 7600; one or two are even.
-const Q8_MMA_ROWS: usize = 3;
-
-/// One warp per row, eight rows per block.
-fn warp_per_row_grid(rows: usize) -> cudarc::driver::LaunchConfig {
-    cudarc::driver::LaunchConfig {
-        grid_dim: (rows.div_ceil(8).clamp(1, ROW_GRID_BLOCKS) as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-fn row_grid(rows: usize) -> cudarc::driver::LaunchConfig {
-    cudarc::driver::LaunchConfig {
-        grid_dim: (rows.clamp(1, ROW_GRID_BLOCKS) as u32, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-/// Shared memory for `rmsnorm_bwd`'s per-block scale-gradient accumulator, or
-/// `None` for a width that will not fit in the 48 KiB a block gets by default.
-fn rmsnorm_smem(cols: usize) -> Option<u32> {
-    let bytes = cols.checked_mul(4)?;
-    (bytes <= 48 << 10).then_some(bytes as u32)
-}
-
-/// The rest of the backward pass, once the gradient with respect to the final
-/// normalization's output is known.
-///
-/// [`backward`] gets there from a host `dL/dlogits`; [`train_step`] gets there
-/// from the fused loss, one chunk of rows at a time.
-fn backward_from_final(
-    model: &mut TransformerLm,
-    context: &Arc<GpuContext>,
-    cache: &GpuCache,
-    grad_final: &CudaSlice<f32>,
-) -> Result<(), NetworkError> {
-    let gpu = Gpu { context };
-    let rows = cache.stack.rows;
-    let d_model = model.config.d_model;
-
-    // Every RMSNorm scale gradient in the model, in one buffer: slot 0 is the
-    // final norm, then two slots per block. See [`Gpu::accumulate_host_grad`]
-    // for why they are not downloaded where they are produced.
-    let mut grad_norms = gpu.zeros(norm_slots(model.blocks.len()) * d_model)?;
-    let (grad_hidden, grad_hidden_act) = gpu.rmsnorm_backward(
-        &cache.final_input,
-        grad_final,
-        &cache.final_weight,
-        &cache.final_inverse_rms,
-        &mut grad_norms.slice_mut(0..d_model),
-        grad_final,
-        false,
-        stack_operand(&gpu, &model.blocks, model.blocks.len().checked_sub(1)),
-        rows,
-        d_model,
-    )?;
-    let grad_hidden = backward_stack(
-        &gpu,
-        &mut model.blocks,
-        &cache.stack,
-        grad_hidden,
-        grad_hidden_act,
-        &mut grad_norms,
-    )?;
-
-    {
-        let embedding = model.embedding.weight.device.as_mut().ok_or_else(|| {
-            NetworkError::Cuda("the embedding table is not resident on the device".into())
-        })?;
-        // The scatter is a pile of atomic adds, so it needs real zeros under it.
-        // A frozen table has no buffer to scatter into and nothing that would
-        // read one.
-        if !embedding.is_frozen() {
-            embedding.clear_grad()?;
-            gpu.scatter_negated(
-                embedding.negated_grad_mut(),
-                &grad_hidden,
-                &cache.ids,
-                rows,
-                d_model,
-            )?;
-        }
-    }
-
-    // The one host round trip of the backward pass, after everything else is
-    // enqueued.
-    let values = gpu.download(&grad_norms)?;
-    Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[..d_model]);
-    accumulate_block_norms(&mut model.blocks, &values, d_model);
+    gpu.join(&mut *residual, branch, residual_scale, rows * d_model)?;
     Ok(())
 }
 
-/// Slots in the scale-gradient block: the final norm, then two per block.
-fn norm_slots(blocks: usize) -> usize {
-    1 + 2 * blocks
+/// An MLA layer's decode step over `rows` new rows: their latents and rope
+/// keys go into `cache` at `offset` (BF16 when `narrow_cache`), then every
+/// row attends.
+///
+/// A few rows a sequence (a decode step, a speculative check) take the
+/// absorbed form, which reads the cached `C` and `k_r` and never expands keys
+/// or values, split over the history so that a long one fills the card. A
+/// prompt under mixed precision expands the whole history's keys and values
+/// with one GEMM instead and runs the training flash kernel, which is
+/// tensor-core work rather than a scalar pass per query row.
+#[allow(clippy::too_many_arguments)]
+fn decode_mla(
+    gpu: &Gpu<'_>,
+    block: &TransformerBlock,
+    mla: &crate::mla::Mla,
+    normed: &Act,
+    residual: &mut CudaSlice<f32>,
+    cache: &mut CudaSlice<f32>,
+    narrow_cache: bool,
+    offset: usize,
+    sequences: usize,
+    rows: usize,
+    slots: &CudaSlice<i32>,
+    lead: &[usize],
+    write_only: bool,
+) -> Result<(), NetworkError> {
+    let config = mla.config();
+    let (heads, content, rope_dim, value_dim, rank) = (
+        config.n_heads,
+        config.content_dim,
+        config.rope_dim,
+        config.value_dim,
+        config.kv_rank,
+    );
+    let d_model = mla.query.weight.value.cols;
+    let head_dim = content + rope_dim;
+    let query_width = heads * head_dim;
+    let query_rope_width = query_width + rope_dim;
+    let width = rank + rope_dim;
+    let queries = rows / sequences;
+    let history = offset + queries;
+    if history > mla.rope.max_seq_len() {
+        return Err(NetworkError::SequenceTooLong {
+            length: history,
+            max_seq_len: mla.rope.max_seq_len(),
+        });
+    }
+    let narrow = gpu.context.mixed_precision;
+
+    let mut query_rope = gpu.uninit(rows * query_rope_width)?;
+    let weights = gpu.decode_pack(&[&mla.query, &mla.rope_key], narrow)?;
+    gpu.project(
+        &weights,
+        query_rope_width,
+        d_model,
+        &normed.all(),
+        narrow,
+        &mut query_rope.slice_mut(..),
+        rows,
+        0.0,
+    )?;
+    let mut latent_raw = gpu.uninit(rows * rank)?;
+    let weights = gpu.decode_pack(&[&mla.down], narrow)?;
+    gpu.project(
+        &weights,
+        rank,
+        d_model,
+        &normed.all(),
+        narrow,
+        &mut latent_raw.slice_mut(..),
+        rows,
+        0.0,
+    )?;
+    let norm_weight = gpu.decode_norm(&mla.latent_norm.weight.value.data)?;
+    let (latent, _, _) = gpu.rmsnorm(
+        &latent_raw,
+        &norm_weight.wide(),
+        rows,
+        rank,
+        mla.latent_norm.eps,
+        false,
+        false,
+    )?;
+
+    // RoPE on each head's `q_r` and the shared `k_r`, row `r` at position
+    // `offset + r / sequences`.
+    let tables = gpu.rope_tables(&mla.rope)?;
+    let half = rope_dim / 2;
+    for head in 0..=heads {
+        let base = if head == heads {
+            query_width
+        } else {
+            head * head_dim + content
+        };
+        unsafe {
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.rope)
+                .arg(&mut query_rope)
+                .arg(&tables.cos.slice(offset * half..))
+                .arg(&tables.sin.slice(offset * half..))
+                .arg(&(rows as i32))
+                .arg(&1i32)
+                .arg(&(rope_dim as i32))
+                .arg(&(queries as i32))
+                .arg(&1.0f32)
+                .arg(&(query_rope_width as i32))
+                .arg(&(base as i32))
+                .arg(&0i32)
+                .arg(&(sequences as i32))
+                .launch(cfg(rows * half))
+                .map_err(cuda_err("RoPE kernel"))?;
+        }
+    }
+
+    // `[C | k_r]` of the new rows into the cache. A narrow cache holds two
+    // values an `f32` slot, and `rank` and `width` are even there.
+    let slot = |element: usize| if narrow_cache { element / 2 } else { element };
+    let first = offset * sequences * width;
+    for (source, source_width, source_offset, cols, column) in [
+        (&latent.wide(), rank, 0, rank, 0),
+        (
+            &query_rope.slice(..),
+            query_rope_width,
+            query_width,
+            rope_dim,
+            rank,
+        ),
+    ] {
+        unsafe {
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.store_rows)
+                .arg(source)
+                .arg(&mut cache.slice_mut(slot(first + column)..))
+                .arg(&(rows as i32))
+                .arg(&(cols as i32))
+                .arg(&(source_width as i32))
+                .arg(&(source_offset as i32))
+                .arg(&(width as i32))
+                .arg(&i32::from(narrow_cache))
+                .launch(cfg(rows * cols))
+                .map_err(cuda_err("MLA cache store kernel"))?;
+        }
+    }
+    // A read-only row of a routed pass writes its key and is no query.
+    // ponytail: still projects the queries it drops, one packed GEMM with
+    // the rope key; split the pack if write steps show up in a profile.
+    if write_only {
+        return Ok(());
+    }
+
+    const FUSED_ROWS: usize = 16;
+    let scale = (head_dim as f32).sqrt().recip();
+    let flash = gpu.context.flash.as_ref().filter(|_| {
+        queries > FUSED_ROWS
+            && value_dim == head_dim
+            && crate::cuda_flash::eligible(narrow, head_dim)
+    });
+    let mut merged = gpu.act(rows * heads * value_dim, flash.is_some())?;
+    if let Some(flash) = flash {
+        // Keys `[k_n,h ; k_r]` and values of every cached position, BF16,
+        // as the training forward lays them out.
+        let cached = history * sequences;
+        let mut latents = gpu.act(cached * rank, true)?;
+        copy_rows(
+            gpu,
+            &mut latents,
+            (rank, 0, 0),
+            &cache.slice(..),
+            narrow_cache,
+            (width, 0, 0),
+            cached,
+            1,
+            rank,
+        )?;
+        let up_width = heads * (content + value_dim);
+        let mut up = gpu.act(cached * up_width, false)?;
+        let weights = gpu.decode_pack(&[&mla.key_up, &mla.value_up], true)?;
+        gpu.project(
+            &weights,
+            up_width,
+            rank,
+            &latents.all(),
+            true,
+            &mut up.wide_mut(),
+            cached,
+            0.0,
+        )?;
+        drop(latents);
+        let kv_width = 2 * query_width;
+        let mut kv = gpu.act(cached * kv_width, true)?;
+        let up = up.wide();
+        let cache_view = cache.slice(..);
+        for (dst_at, source, source_narrow, src_at, groups, len) in [
+            (
+                (kv_width, 0, head_dim),
+                &up,
+                false,
+                (up_width, 0, content),
+                heads,
+                content,
+            ),
+            (
+                (kv_width, content, head_dim),
+                &cache_view,
+                narrow_cache,
+                (width, rank, 0),
+                heads,
+                rope_dim,
+            ),
+            (
+                (kv_width, query_width, 0),
+                &up,
+                false,
+                (up_width, heads * content, 0),
+                1,
+                query_width,
+            ),
+        ] {
+            copy_rows(
+                gpu,
+                &mut kv,
+                dst_at,
+                source,
+                source_narrow,
+                src_at,
+                cached,
+                groups,
+                len,
+            )?;
+        }
+        let mut query = gpu.act(rows * query_width, true)?;
+        copy_rows(
+            gpu,
+            &mut query,
+            (query_width, 0, 0),
+            &query_rope.slice(..),
+            false,
+            (query_rope_width, 0, 0),
+            rows,
+            1,
+            query_width,
+        )?;
+
+        // One launch a sequence over its real positions, as the attention
+        // prompt path does: a sequence's rows are `sequences` rows apart, and
+        // padding rows get zeros.
+        let mut log_sum_exp = gpu.uninit(heads * queries)?;
+        let forward = &flash.width(head_dim).forward;
+        if lead.iter().any(|&pad| pad > offset) {
+            gpu.context
+                .stream
+                .memset_zeros(merged.destination())
+                .map_err(cuda_err("MLA output clear"))?;
+        }
+        for (seq, &pad) in lead.iter().enumerate() {
+            let skipped = pad.saturating_sub(offset);
+            let length = queries - skipped;
+            if length == 0 {
+                continue;
+            }
+            let query_row = skipped * sequences + seq;
+            let key_row = pad * sequences + seq;
+            let causal = offset + skipped - pad + 1;
+            unsafe {
+                gpu.context
+                    .stream
+                    .launch_builder(forward)
+                    .arg(&query.at(query_row * query_width))
+                    .arg(&kv.at(key_row * kv_width))
+                    .arg(&mut merged.bytes.slice_mut(query_row * query_width * 2..))
+                    .arg(&mut log_sum_exp)
+                    .arg(&(length as i32))
+                    .arg(&((history - pad) as i32))
+                    .arg(&((sequences * query_width) as i32))
+                    .arg(&((sequences * kv_width) as i32))
+                    .arg(&((sequences * query_width) as i32))
+                    .arg(&0i32)
+                    .arg(&(query_width as i32))
+                    .arg(&1i32)
+                    .arg(&(queries as i32))
+                    .arg(&scale)
+                    .arg(&(causal as i32))
+                    .arg(&NULL)
+                    .arg(&0i32)
+                    .launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (
+                            length.div_ceil(crate::cuda_flash::TILE) as u32,
+                            heads as u32,
+                            1,
+                        ),
+                        block_dim: (crate::cuda_flash::THREADS, 1, 1),
+                        shared_mem_bytes: crate::cuda_flash::forward_shared_bytes(head_dim),
+                    })
+                    .map_err(cuda_err("MLA prompt attention kernel"))?;
+            }
+        }
+    } else {
+        // Chunks of whole score tiles, as many as the history has, held to
+        // a scratch budget when many rows ask at once.
+        const TILE: usize = 256;
+        const BUDGET_BYTES: usize = 64 << 20;
+        let per_chunk = rows * heads * (rank + 2) * size_of::<f32>();
+        let chunks = history
+            .div_ceil(TILE)
+            .min((BUDGET_BYTES / per_chunk).max(1));
+        let span = history.div_ceil(chunks).next_multiple_of(TILE);
+        let chunks = history.div_ceil(span);
+        let mut partial = gpu.uninit(rows * heads * chunks * (rank + 2))?;
+        let key_up = device_of(&mla.key_up)?.value();
+        // The query through `W_UK` once, not once a chunk.
+        let mut absorbed = gpu.uninit(rows * heads * rank)?;
+        unsafe {
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.mla_absorb)
+                .arg(&query_rope)
+                .arg(key_up)
+                .arg(&mut absorbed)
+                .arg(&(content as i32))
+                .arg(&(rope_dim as i32))
+                .arg(&(rank as i32))
+                .arg(&(query_rope_width as i32))
+                .launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (heads as u32, rows as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .map_err(cuda_err("MLA absorb kernel"))?;
+        }
+        #[cfg(test)]
+        let absorb_per_chunk = MLA_ABSORB_PER_CHUNK.get();
+        #[cfg(not(test))]
+        let absorb_per_chunk = false;
+        unsafe {
+            let mut launch = gpu
+                .context
+                .stream
+                .launch_builder(&gpu.context.model.mla_decode);
+            launch.arg(&query_rope).arg(key_up);
+            if absorb_per_chunk {
+                launch.arg(&NULL);
+            } else {
+                launch.arg(&absorbed);
+            }
+            launch
+                .arg(&*cache)
+                .arg(slots)
+                .arg(&mut partial)
+                .arg(&(history as i32))
+                .arg(&(queries as i32))
+                .arg(&(sequences as i32))
+                .arg(&(content as i32))
+                .arg(&(rope_dim as i32))
+                .arg(&(rank as i32))
+                .arg(&(query_rope_width as i32))
+                .arg(&scale)
+                .arg(&(span as i32))
+                .arg(&i32::from(narrow_cache))
+                .launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (heads as u32, chunks as u32, rows as u32),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: ((2 * rank + TILE) * size_of::<f32>()) as u32,
+                })
+                .map_err(cuda_err("MLA decode kernel"))?;
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.mla_decode_merge)
+                .arg(&partial)
+                .arg(device_of(&mla.value_up)?.value())
+                .arg(&mut merged.wide_mut())
+                .arg(&(chunks as i32))
+                .arg(&(rank as i32))
+                .arg(&(value_dim as i32))
+                .launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (heads as u32, rows as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: (rank * size_of::<f32>()) as u32,
+                })
+                .map_err(cuda_err("MLA decode merge kernel"))?;
+        }
+    }
+
+    let residual_scale = block.residual_scale;
+    let output_weight = gpu.decode_pack(&[&mla.output], merged.is_narrow())?;
+    let mut branch = gpu.branch(residual_scale, rows * d_model)?;
+    gpu.project(
+        &output_weight,
+        d_model,
+        heads * value_dim,
+        &merged.all(),
+        merged.is_narrow(),
+        &mut branch.as_mut().unwrap_or(&mut *residual).slice_mut(..),
+        rows,
+        1.0,
+    )?;
+    gpu.join(&mut *residual, branch, residual_scale, rows * d_model)
+}
+
+/// The `strided_copy` kernel from any device buffer into `dst`: `groups`
+/// slices of `len` a row, `(stride, start, group stride)` on each side, the
+/// source BF16 when `src_narrow`.
+#[allow(clippy::too_many_arguments)]
+fn copy_rows<T: cudarc::driver::DeviceRepr>(
+    gpu: &Gpu<'_>,
+    dst: &mut Act,
+    dst_at: (usize, usize, usize),
+    src: &CudaView<'_, T>,
+    src_narrow: bool,
+    src_at: (usize, usize, usize),
+    rows: usize,
+    groups: usize,
+    len: usize,
+) -> Result<(), NetworkError> {
+    let dst_narrow = dst.flag();
+    unsafe {
+        gpu.context
+            .stream
+            .launch_builder(&gpu.context.model.strided_copy)
+            .arg(dst.destination())
+            .arg(src)
+            .arg(&(rows as i32))
+            .arg(&(groups as i32))
+            .arg(&(len as i32))
+            .arg(&(dst_at.0 as i32))
+            .arg(&(dst_at.1 as i32))
+            .arg(&(dst_at.2 as i32))
+            .arg(&(src_at.0 as i32))
+            .arg(&(src_at.1 as i32))
+            .arg(&(src_at.2 as i32))
+            .arg(&dst_narrow)
+            .arg(&i32::from(src_narrow))
+            .arg(&0i32)
+            .launch(cfg(rows * groups * len))
+            .map_err(cuda_err("MLA strided copy kernel"))?;
+    }
+    Ok(())
 }
 
 /// The `(attention_norm, feed_forward_norm)` slots of block `index`.
@@ -4678,12 +8569,59 @@ fn backward_block(
     index: usize,
 ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
     let rows = batch.rows;
-    let d_model = block.attention.d_model();
+    let d_model = block.d_model();
     let (attention_slot, feed_forward_slot) = norm_slot(index);
 
+    // A branch reads the upstream gradient times its residual scale.
+    // Everything behind it is linear in that gradient, so its weights and its
+    // input pick the factor up from here, while a routed layer's auxiliary
+    // losses, which never crossed the scaled add, do not.
+    let residual_scale = block.residual_scale;
+    // A routed loop pass ran its feed forward on the active rows gathered,
+    // so its backward reads their upstream gradient gathered too.
+    let ffn_rows = batch.compact.as_ref().map_or(rows, |compact| compact.count);
+    let ffn_tokens = batch
+        .compact
+        .as_ref()
+        .map_or(batch.valid_tokens, |compact| compact.count);
+    let ffn_len = ffn_rows * d_model;
+    let gathered = match &batch.compact {
+        Some(compact) => {
+            let mut gathered = gpu.uninit(ffn_len)?;
+            gpu.gather(
+                &mut gathered.slice_mut(..),
+                &grad_output.slice(..),
+                &compact.rows_of,
+                ffn_rows,
+                d_model,
+            )?;
+            Some(gathered)
+        }
+        None => None,
+    };
+    let gathered_act = match (&gathered, grad_output_act) {
+        (Some(gathered), Some(act)) => {
+            Some(gpu.narrowed(&gathered.slice(..), ffn_len, act.is_narrow())?)
+        }
+        _ => None,
+    };
+    let (ffn_output, ffn_output_act) = match &gathered {
+        Some(gathered) => (gathered, gathered_act.as_ref()),
+        None => (grad_output, grad_output_act),
+    };
+    let scaled_output = gpu.scaled(ffn_output, ffn_len, residual_scale)?;
+    let scaled_act = match (&scaled_output, ffn_output_act) {
+        (Some(scaled), Some(act)) => {
+            Some(gpu.narrowed(&scaled.slice(..), ffn_len, act.is_narrow())?)
+        }
+        _ => None,
+    };
+    let branch_output = scaled_output.as_ref().unwrap_or(ffn_output);
+    let branch_act = scaled_act.as_ref().or(ffn_output_act);
+
     let mut grad_normed = match block.feed_forward {
-        FeedForward::SwiGlu(_) => gpu.uninit(rows * d_model)?,
-        _ => gpu.zeros(rows * d_model)?,
+        FeedForward::SwiGlu(_) => gpu.uninit(ffn_len)?,
+        _ => gpu.zeros(ffn_len)?,
     };
     match (&mut block.feed_forward, &cache.feed_forward) {
         (FeedForward::SwiGlu(ffn), FfnCache::Dense(ffn_cache)) => backward_swiglu(
@@ -4691,19 +8629,20 @@ fn backward_block(
             ffn,
             ffn_cache,
             &cache.feed_forward_normed,
-            grad_output_act.expect("a dense feed forward was handed its operand"),
+            branch_act.expect("a dense feed forward was handed its operand"),
             &mut grad_normed,
-            rows,
+            ffn_rows,
         )?,
         (FeedForward::Moe(moe), FfnCache::Moe(moe_cache)) => backward_moe(
             gpu,
             moe,
             moe_cache,
             &cache.feed_forward_normed,
-            grad_output,
+            branch_output,
             &mut grad_normed,
-            batch.valid_tokens,
-            rows,
+            ffn_tokens,
+            &batch.pooled[index],
+            ffn_rows,
         )?,
         (FeedForward::Gelu(_), _) => return Err(unsupported("a GELU MLP")),
         _ => {
@@ -4711,6 +8650,17 @@ fn backward_block(
                 "the device cache does not match the layer that produced it".into(),
             ));
         }
+    }
+    if let Some(compact) = &batch.compact {
+        let mut scattered = gpu.zeros(rows * d_model)?;
+        gpu.scatter(
+            &mut scattered,
+            &grad_normed,
+            &compact.rows_of,
+            ffn_rows,
+            d_model,
+        )?;
+        grad_normed = scattered;
     }
 
     // The residual passes the upstream gradient through untouched alongside
@@ -4723,13 +8673,19 @@ fn backward_block(
         &mut grad_norms.slice_mut(feed_forward_slot * d_model..(feed_forward_slot + 1) * d_model),
         grad_output,
         true,
-        Some(cache.merged.is_narrow()),
+        Some(cache.mixer.grad_narrow()),
         rows,
         d_model,
     )?;
     let grad_residual_act = grad_residual_act.expect("a copy was asked for");
+    let grad_residual_act = match gpu.scaled(&grad_residual, rows * d_model, residual_scale)? {
+        Some(scaled) => {
+            gpu.narrowed(&scaled.slice(..), rows * d_model, cache.mixer.grad_narrow())?
+        }
+        None => grad_residual_act,
+    };
 
-    let grad_attention_normed = backward_attention(gpu, block, cache, &grad_residual_act, batch)?;
+    let grad_attention_normed = backward_mixer(gpu, block, cache, &grad_residual_act, batch)?;
 
     let (grad_input, grad_input_act) = gpu.rmsnorm_backward(
         &cache.input,
@@ -4752,17 +8708,84 @@ fn backward_block(
 /// RoPE is orthogonal, so its backward pass is the same rotation applied with
 /// the opposite sign, and the `1/sqrt(head_dim)` scale rides in the alpha of
 /// the two GEMMs that read the score gradient.
-fn backward_attention(
+fn backward_mixer(
     gpu: &Gpu<'_>,
     block: &mut TransformerBlock,
     cache: &BlockCache,
     grad_output: &Act,
     batch: &GpuStack,
 ) -> Result<CudaSlice<f32>, NetworkError> {
+    match (&mut block.mixer, &cache.mixer) {
+        (Mixer::Attention(attention), MixerCache::Attention(mixer)) => backward_attention(
+            gpu,
+            attention,
+            mixer,
+            &cache.attention_normed,
+            grad_output,
+            batch,
+        ),
+        (Mixer::GatedDelta(layer), MixerCache::GatedDelta(cache)) => {
+            let gdn = gated_delta_gpu(gpu)?;
+            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
+            let mut grads = weights.zeros_like(gpu)?;
+            let grad_output = gpu
+                .context
+                .stream
+                .clone_dtod(&grad_output.wide())
+                .map_err(cuda_err("device copy"))?;
+            let layout = crate::batch::Layout {
+                seq_len: Some(batch.seq_len),
+                valid: None,
+            };
+            let grad_input = gdn.backward(
+                &weights,
+                &mut grads,
+                &cache.acts,
+                &cache.input,
+                &grad_output,
+                batch.rows,
+                layout,
+            )?;
+            grads.accumulate_into(gpu, layer)?;
+            Ok(grad_input)
+        }
+        (Mixer::Mla(mla), MixerCache::Mla(mixer)) => {
+            // ponytail: one small download per MLA layer for the latent norm's
+            // scale gradient; give it a slot in `grad_norms` if it shows up.
+            let mut grad_norm = gpu.zeros(mla.config().kv_rank)?;
+            let grad_input = crate::gpu_mla::backward(
+                gpu,
+                mla,
+                mixer,
+                &cache.attention_normed,
+                grad_output,
+                &mut grad_norm.slice_mut(..),
+                padding(&batch.valid, batch.valid_tokens, batch.rows),
+                batch.rows,
+                batch.seq_len,
+                batch.sequences,
+            )?;
+            Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &gpu.download(&grad_norm)?);
+            Ok(grad_input)
+        }
+        _ => Err(NetworkError::Cuda(
+            "the device cache does not match the layer that produced it".into(),
+        )),
+    }
+}
+
+/// [`backward_mixer`] for attention.
+fn backward_attention(
+    gpu: &Gpu<'_>,
+    attention: &mut crate::attention::MultiHeadAttention,
+    cache: &AttentionCache,
+    attention_normed: &Act,
+    grad_output: &Act,
+    batch: &GpuStack,
+) -> Result<CudaSlice<f32>, NetworkError> {
     let rows = batch.rows;
     let seq_len = batch.seq_len;
     let sequences = batch.sequences;
-    let attention = &mut block.attention;
     let d_model = attention.d_model();
     let heads = attention.num_heads();
     let kv_heads = attention.num_kv_heads();
@@ -4775,7 +8798,10 @@ fn backward_attention(
     let qkv_width = query_width + 2 * kv_width;
     let key_base = query_width;
     let value_base = query_width + kv_width;
-    let block_size = seq_len * seq_len;
+    let mask = FlashMask {
+        valid: padding(&batch.valid, batch.valid_tokens, rows),
+        window: attention.window().unwrap_or(0),
+    };
 
     // The output projection reads the upstream gradient twice; the norm that
     // produced it already wrote the operand copy both GEMMs read.
@@ -4804,6 +8830,33 @@ fn backward_attention(
         rows,
     )?;
 
+    // A carried chunk's core ran over each sequence's history and chunk
+    // rows; the history rows' outputs reached nothing, so their gradient is
+    // zero, and their keys and values are constants.
+    let (core_rows, core_len, attended, grad_core, core_mask) = match &cache.joined {
+        Some(joined) => (
+            sequences * (joined.before + seq_len),
+            joined.before + seq_len,
+            &joined.merged,
+            join_rows(
+                gpu,
+                &grad_merged,
+                &[],
+                joined.before,
+                seq_len,
+                sequences,
+                query_width,
+                0,
+                0,
+            )?,
+            FlashMask {
+                valid: Some(&joined.valid),
+                window: mask.window,
+            },
+        ),
+        None => (rows, seq_len, &cache.merged, grad_merged, mask),
+    };
+    let block_size = core_len * core_len;
     // The fused path, where the device can take it: the same three kernels
     // that replaced the forward softmax replace six passes over two
     // `[seq_len, seq_len]` buffers and four batched GEMMs here.
@@ -4813,12 +8866,12 @@ fn backward_attention(
     // The backward kernels read `qkv` and write `grad_qkv` in the same layout,
     // so the gradient is narrow exactly when the forward projection was.
     let narrow_qkv = cache.qkv.is_narrow();
-    let mut grad_qkv = gpu.act(rows * qkv_width, narrow_qkv)?;
+    let mut grad_qkv = gpu.act(core_rows * qkv_width, narrow_qkv)?;
     if let Some(flash) = fused {
         let shape = FlashShape {
-            rows,
-            seq_len,
-            kv_len: seq_len,
+            rows: core_rows,
+            seq_len: core_len,
+            kv_len: core_len,
             sequences,
             heads,
             group,
@@ -4829,22 +8882,23 @@ fn backward_attention(
             value_base,
             causal,
         };
-        let mut delta = gpu.uninit(heads * rows)?;
+        let mut delta = gpu.uninit(heads * core_rows)?;
         // Every column of `grad_qkv` is written rather than accumulated: the
         // query gradient by the query-tile kernel, the key and value gradients
         // by the key-tile one, so there is nothing to clear first.
-        gpu.flash_attention_backward(
+        gpu.flash_attention_backward_masked(
             flash,
             &cache.qkv,
             &cache.qkv,
-            &cache.merged,
-            &grad_merged,
+            attended,
+            &grad_core,
             &cache.log_sum_exp,
             &mut delta,
             &grad_qkv,
             &grad_qkv,
             shape,
             scale,
+            core_mask,
         )?;
     } else {
         // The forward pass kept only the log-sum-exp, so the probabilities are
@@ -4852,7 +8906,7 @@ fn backward_attention(
         // exponential per element. The matrix lives for this block's backward pass
         // alone rather than for the whole depth of the model.
         let qkv = cache.qkv.wide();
-        let wide_grad_merged = grad_merged.wide();
+        let wide_grad_merged = grad_core.wide();
         let mut probabilities = gpu.uninit(heads * sequences * block_size)?;
         for head in 0..heads {
             let kv_base = (head / group) * head_dim;
@@ -4866,23 +8920,35 @@ fn backward_attention(
                 &key,
                 qkv_width,
                 &mut scores,
-                seq_len,
-                seq_len,
-                seq_len,
+                core_len,
+                core_len,
+                core_len,
                 head_dim,
                 scale,
                 0.0,
                 sequences,
-                seq_len * qkv_width,
-                seq_len * qkv_width,
+                core_len * qkv_width,
+                core_len * qkv_width,
                 block_size,
             )?;
         }
+        // Masked scores rebuild as zero probabilities; a padding query's
+        // log-sum-exp zeroes its whole row.
+        gpu.attention_mask(
+            &mut probabilities,
+            None,
+            core_mask,
+            heads * sequences * core_len,
+            core_len,
+            core_len,
+            sequences,
+            0,
+        )?;
         gpu.probs_from_lse(
             &mut probabilities,
             &cache.log_sum_exp,
-            heads * sequences * seq_len,
-            seq_len,
+            heads * sequences * core_len,
+            core_len,
             causal,
         )?;
 
@@ -4910,15 +8976,15 @@ fn backward_attention(
                 &value,
                 qkv_width,
                 &mut scores,
-                seq_len,
-                seq_len,
-                seq_len,
+                core_len,
+                core_len,
+                core_len,
                 head_dim,
                 1.0,
                 0.0,
                 sequences,
-                seq_len * query_width,
-                seq_len * qkv_width,
+                core_len * query_width,
+                core_len * qkv_width,
                 block_size,
             )?;
 
@@ -4927,28 +8993,28 @@ fn backward_attention(
             gemm_lhs_transposed_batched(
                 gpu.context,
                 &head_probabilities,
-                seq_len,
+                core_len,
                 &upstream,
                 query_width,
                 &mut grad_value,
                 qkv_width,
-                seq_len,
-                seq_len,
+                core_len,
+                core_len,
                 head_dim,
                 1.0,
                 1.0,
                 sequences,
                 block_size,
-                seq_len * query_width,
-                seq_len * qkv_width,
+                core_len * query_width,
+                core_len * qkv_width,
             )?;
         }
 
         gpu.softmax_backward(
             &mut grad_scores,
             &probabilities,
-            heads * sequences * seq_len,
-            seq_len,
+            heads * sequences * core_len,
+            core_len,
             causal,
         )?;
 
@@ -4960,20 +9026,20 @@ fn backward_attention(
             gemm_plain_batched(
                 gpu.context,
                 &scores,
-                seq_len,
+                core_len,
                 &key,
                 qkv_width,
                 &mut grad_query,
                 qkv_width,
-                seq_len,
+                core_len,
                 head_dim,
-                seq_len,
+                core_len,
                 scale,
                 0.0,
                 sequences,
                 block_size,
-                seq_len * qkv_width,
-                seq_len * qkv_width,
+                core_len * qkv_width,
+                core_len * qkv_width,
             )?;
 
             let query = qkv.slice(head * head_dim..);
@@ -4981,47 +9047,57 @@ fn backward_attention(
             gemm_lhs_transposed_batched(
                 gpu.context,
                 &scores,
-                seq_len,
+                core_len,
                 &query,
                 qkv_width,
                 &mut grad_key,
                 qkv_width,
-                seq_len,
-                seq_len,
+                core_len,
+                core_len,
                 head_dim,
                 scale,
                 1.0,
                 sequences,
                 block_size,
-                seq_len * qkv_width,
-                seq_len * qkv_width,
+                core_len * qkv_width,
+                core_len * qkv_width,
             )?;
         }
     }
 
+    let grad_qkv = match &cache.joined {
+        Some(joined) => chunk_rows(gpu, &grad_qkv, joined.before, seq_len, sequences, qkv_width)?,
+        None => grad_qkv,
+    };
+    let mut grad_qkv = grad_qkv;
     let tables = gpu.rope_tables(&attention.rope)?;
-    gpu.rope(
-        &mut grad_qkv,
-        &tables,
-        rows,
-        heads,
-        head_dim,
-        seq_len,
-        -1.0,
-        qkv_width,
-        0,
-    )?;
-    gpu.rope(
-        &mut grad_qkv,
-        &tables,
-        rows,
-        kv_heads,
-        head_dim,
-        seq_len,
-        -1.0,
-        qkv_width,
-        key_base,
-    )?;
+    for (column, heads) in [(0, heads), (key_base, kv_heads)] {
+        match &cache.joined {
+            Some(joined) => rope_at(
+                gpu,
+                &mut grad_qkv,
+                &tables,
+                &joined.offsets,
+                seq_len,
+                heads,
+                head_dim,
+                -1.0,
+                qkv_width,
+                column,
+            )?,
+            None => gpu.rope(
+                &mut grad_qkv,
+                &tables,
+                rows,
+                heads,
+                head_dim,
+                seq_len,
+                -1.0,
+                qkv_width,
+                column,
+            )?,
+        }
+    }
 
     // The fused kernels already wrote a narrow gradient; the fallback path's
     // batched GEMMs produce FP32, so that one still pays for a cast.
@@ -5050,7 +9126,7 @@ fn backward_attention(
             &mut attention.value,
         ],
         &grad_qkv.all(),
-        &cache.attention_normed.all(),
+        &attention_normed.all(),
         narrow,
         rows,
     )?;
@@ -5140,6 +9216,7 @@ fn backward_moe(
     grad_output: &CudaSlice<f32>,
     grad_input: &mut CudaSlice<f32>,
     valid_tokens: usize,
+    (pooled_counts, pooled_tokens): &(Vec<usize>, usize),
     rows: usize,
 ) -> Result<(), NetworkError> {
     let experts = moe.config.num_experts;
@@ -5197,7 +9274,34 @@ fn backward_moe(
             NetworkError::Cuda("the routed feed-forward cache has no down projection".into())
         })?;
         let down_stride = d_model * width;
-        let mut grad_hidden = gpu.uninit(routed * width)?;
+        let grouped = grouped_experts(gpu, moe, narrow, routed, &[&cache.expert.weights, down]);
+        let (counts, offsets) = (&cache.counts, &cache.offsets);
+        let mut grad_hidden = if grouped {
+            let stream = &gpu.context.stream;
+            let (w, _w) = down.bytes.device_ptr(stream);
+            let (g, _g) = grad_expert_output.bytes.device_ptr(stream);
+            grouped_widened(gpu, routed * width, |c| {
+                expert_problems(counts, offsets, |expert, offset, count| GroupedProblem {
+                    transa: cublasOperation_t::CUBLAS_OP_N,
+                    transb: cublasOperation_t::CUBLAS_OP_N,
+                    m: width,
+                    n: count,
+                    k: d_model,
+                    a: w + bf16_bytes(expert * down_stride),
+                    lda: width,
+                    b: g + bf16_bytes(offset * d_model),
+                    ldb: d_model,
+                    c: c + bf16_bytes(offset * width),
+                    ldc: width,
+                })
+            })?
+        } else {
+            gpu.uninit(routed * width)?
+        };
+        // ponytail: the weight gradients stay one GEMM per expert. cuBLAS's
+        // grouped entry point only takes BF16 results, and a BF16 gradient
+        // would round every step's update; a tile-list kernel with FP32
+        // accumulation into each expert's gradient would group them too.
         for (expert, module) in moe.experts.iter_mut().enumerate() {
             let count = cache.counts[expert];
             if count == 0 {
@@ -5205,18 +9309,20 @@ fn backward_moe(
             }
             let offset = cache.offsets[expert];
             let upstream = grad_expert_output.at(offset * d_model);
-            let mut grad = grad_hidden.slice_mut(offset * width..);
-            gpu.linear_packed_backward_input(
-                &down.at(expert * down_stride),
-                d_model,
-                width,
-                &upstream,
-                narrow,
-                false,
-                &mut grad,
-                count,
-                0.0,
-            )?;
+            if !grouped {
+                let mut grad = grad_hidden.slice_mut(offset * width..);
+                gpu.linear_packed_backward_input(
+                    &down.at(expert * down_stride),
+                    d_model,
+                    width,
+                    &upstream,
+                    narrow,
+                    false,
+                    &mut grad,
+                    count,
+                    0.0,
+                )?;
+            }
             gpu.accumulate_projection_grad(
                 &mut module.down,
                 &upstream,
@@ -5230,7 +9336,28 @@ fn backward_moe(
             gpu.swiglu_backward(&cache.expert.gate_up, &grad_hidden, routed, width, narrow)?;
 
         let packed_stride = 2 * width * d_model;
-        let mut grad_expert_input = gpu.uninit(routed * d_model)?;
+        let mut grad_expert_input = if grouped {
+            let stream = &gpu.context.stream;
+            let (w, _w) = cache.expert.weights.bytes.device_ptr(stream);
+            let (g, _g) = grad_gate_up.bytes.device_ptr(stream);
+            grouped_widened(gpu, routed * d_model, |c| {
+                expert_problems(counts, offsets, |expert, offset, count| GroupedProblem {
+                    transa: cublasOperation_t::CUBLAS_OP_N,
+                    transb: cublasOperation_t::CUBLAS_OP_N,
+                    m: d_model,
+                    n: count,
+                    k: 2 * width,
+                    a: w + bf16_bytes(expert * packed_stride),
+                    lda: d_model,
+                    b: g + bf16_bytes(offset * 2 * width),
+                    ldb: 2 * width,
+                    c: c + bf16_bytes(offset * d_model),
+                    ldc: d_model,
+                })
+            })?
+        } else {
+            gpu.uninit(routed * d_model)?
+        };
         for (expert, module) in moe.experts.iter_mut().enumerate() {
             let count = cache.counts[expert];
             if count == 0 {
@@ -5240,18 +9367,20 @@ fn backward_moe(
             let rows_in = cache.input.at(offset * d_model);
             let upstream = grad_gate_up.at(offset * 2 * width);
             let weights = cache.expert.weights.at(expert * packed_stride);
-            let mut grad = grad_expert_input.slice_mut(offset * d_model..);
-            gpu.linear_packed_backward_input(
-                &weights,
-                2 * width,
-                d_model,
-                &upstream,
-                narrow,
-                false,
-                &mut grad,
-                count,
-                0.0,
-            )?;
+            if !grouped {
+                let mut grad = grad_expert_input.slice_mut(offset * d_model..);
+                gpu.linear_packed_backward_input(
+                    &weights,
+                    2 * width,
+                    d_model,
+                    &upstream,
+                    narrow,
+                    false,
+                    &mut grad,
+                    count,
+                    0.0,
+                )?;
+            }
             gpu.accumulate_packed_projection_grad(
                 &mut [&mut module.gate, &mut module.up],
                 &upstream,
@@ -5289,15 +9418,17 @@ fn backward_moe(
             .map_err(cuda_err("router gate gradient kernel"))?;
     }
 
-    if moe.config.aux_loss_weight != 0.0 && valid_tokens > 0 {
-        let slots = (valid_tokens * top_k) as f32;
-        let loads: Vec<f32> = cache
-            .counts
+    // The balance loss reads the load pooled over the passes, so its
+    // gradient does too.
+    let pooled_tokens = *pooled_tokens;
+    if moe.config.aux_loss_weight != 0.0 && pooled_tokens > 0 {
+        let slots = (pooled_tokens * top_k) as f32;
+        let loads: Vec<f32> = pooled_counts
             .iter()
             .map(|&count| count as f32 / slots)
             .collect();
         let loads = gpu.upload(&loads)?;
-        let scale = moe.config.aux_loss_weight * experts as f32 / valid_tokens as f32;
+        let scale = moe.config.aux_loss_weight * experts as f32 / pooled_tokens as f32;
         unsafe {
             gpu.context
                 .stream
@@ -5338,7 +9469,7 @@ fn backward_moe(
     }
 
     gpu.linear_backward_input(
-        device_of(&moe.router.projection)?,
+        device_of(moe.router.pass(cache.pass))?,
         &grad_logits,
         grad_input,
         rows,
@@ -5346,7 +9477,7 @@ fn backward_moe(
     )?;
     let grad_logits = gpu.narrowed(&grad_logits.slice(..), rows * experts, input.is_narrow())?;
     gpu.accumulate_projection_grad(
-        &mut moe.router.projection,
+        moe.router.pass_mut(cache.pass),
         &grad_logits.all(),
         &input.all(),
         input.is_narrow(),
@@ -6249,5 +10380,1612 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A small model whose layers mix as `kinds`, FP32, two chunks a sequence.
+    /// MLA layers get head width 32, so mixed precision runs the fused kernels.
+    fn gated_delta_model(kinds: &[crate::mixer::MixerKind]) -> crate::TransformerLm {
+        gated_delta_builder(kinds).build().unwrap()
+    }
+
+    fn gated_delta_builder(
+        kinds: &[crate::mixer::MixerKind],
+    ) -> crate::transformer::TransformerBuilder {
+        crate::TransformerLm::builder()
+            .vocab_size(24)
+            .d_model(16)
+            .n_layers(kinds.len())
+            .heads(4, 2, 4)
+            .d_ff(32)
+            .moe_layers(Vec::<usize>::new())
+            .max_seq_len(32)
+            .mixers(kinds.iter().copied())
+            .mla(crate::mla::MlaConfig::new(2, 16, 16, 32, 8))
+            .gated_delta(crate::gated_delta::GatedDeltaConfig {
+                n_heads: 2,
+                key_dim: 4,
+                value_dim: 6,
+                gate_rank: 3,
+                chunk: 4,
+                ..crate::gated_delta::GatedDeltaConfig::default()
+            })
+            .optimizer(crate::optimizers::Optimizer::adam(1e-2))
+            .seed(1234)
+            .mixed_precision(false)
+    }
+
+    fn train_step_matches_the_host(kinds: &[crate::mixer::MixerKind]) {
+        model_train_step_matches_the_host(gated_delta_model(kinds));
+    }
+
+    /// Two train steps on a ragged batch, then every weight against the host.
+    fn model_train_step_matches_the_host(mut cpu: crate::TransformerLm) {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = [
+            vec![3u32, 8, 1, 5, 2, 7, 9],
+            vec![9, 4, 4, 0, 11, 6, 2],
+            vec![2, 6, 1],
+        ];
+        for step in 0..2 {
+            let host = cpu.train_step(&batch).unwrap();
+            let device = gpu.train_step(&batch).unwrap();
+            assert!(
+                (host.lm_loss - device.lm_loss).abs() < 1e-3,
+                "step {step}: loss {} on the device vs {} on the host",
+                device.lm_loss,
+                host.lm_loss
+            );
+            assert!(
+                (host.mtp_loss - device.mtp_loss).abs() < 1e-3
+                    && (host.auxiliary_loss - device.auxiliary_loss).abs() < 1e-3,
+                "step {step}: MTP loss {} on the device vs {} on the host",
+                device.mtp_loss,
+                host.mtp_loss
+            );
+        }
+        gpu.sync_from_device().unwrap();
+        for (index, (device_param, host_param)) in
+            gpu.params_mut().iter().zip(cpu.params_mut()).enumerate()
+        {
+            assert_close(
+                &format!("parameter {index}"),
+                &device_param.value.data,
+                &host_param.value.data,
+                1e-3,
+            );
+        }
+    }
+
+    /// A MoE block in the loop routes each pass with its own router and
+    /// balances the load pooled over the passes; another one sits outside.
+    fn looped_moe_model() -> crate::TransformerLm {
+        crate::TransformerLm::builder()
+            .vocab_size(24)
+            .d_model(16)
+            .n_layers(4)
+            .heads(4, 2, 4)
+            .d_ff(32)
+            .moe_d_ff(12)
+            .experts(4, 2)
+            .moe_layers([1, 3])
+            .shared_expert(true)
+            .aux_loss_weight(0.5)
+            .looping(crate::LoopConfig {
+                start: 1,
+                len: 2,
+                count: 3,
+            })
+            .max_seq_len(32)
+            .optimizer(crate::optimizers::Optimizer::adam(1e-2))
+            .seed(1234)
+            .mixed_precision(false)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_looped_moe_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        model_train_step_matches_the_host(looped_moe_model());
+    }
+
+    #[test]
+    fn a_looped_moe_decoder_on_the_device_matches_the_host_or_skips_without_device() {
+        decode_model_matches_the_host(looped_moe_model());
+    }
+
+    #[test]
+    fn a_gated_delta_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        train_step_matches_the_host(&[MixerKind::GatedDelta, MixerKind::GatedDelta]);
+    }
+
+    #[test]
+    fn a_hybrid_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        train_step_matches_the_host(&[MixerKind::Attention, MixerKind::GatedDelta]);
+    }
+
+    /// BF16 activations around the FP32 Gated DeltaNet kernels: over a few
+    /// train steps the loss tracks the host within 2%, and the first
+    /// gradient norm within 15%. The toy layer's gradients are that touchy
+    /// (four-wide heads through an L2 norm): rounding only the host's
+    /// embedding to BF16 moves the hybrid's norm by 2.3%, against 0.07%
+    /// without the Gated DeltaNet layer. The 500-step curve in
+    /// `examples/bf16_loss_check.rs` is the real check.
+    fn mixed_precision_step_tracks_the_host(kinds: &[crate::mixer::MixerKind]) {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut cpu = gated_delta_model(kinds);
+        cpu.set_mixed_precision(true);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = crate::batch::TokenBatch::new(&[
+            vec![3u32, 8, 1, 5, 2, 7, 9],
+            vec![9, 4, 4, 0, 11, 6, 2],
+        ])
+        .unwrap();
+        cpu.zero_grad();
+        gpu.zero_grad();
+        cpu.accumulate_step(&batch).unwrap();
+        gpu.accumulate_step(&batch).unwrap();
+        let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+        // ponytail: 15% because the toy layer's gradient moves 2.3% from
+        // rounding the embedding alone; tighten with a wider model if this
+        // ever hides a real BF16 regression.
+        assert!(
+            (device - host).abs() <= 0.15 * host,
+            "{kinds:?} BF16 gradient norm: {device} on the device vs {host} on the host"
+        );
+        let sequences = [vec![3u32, 8, 1, 5, 2, 7, 9], vec![9, 4, 4, 0, 11, 6, 2]];
+        for step in 0..3 {
+            let (host, device) = (
+                cpu.train_step(&sequences).unwrap().lm_loss,
+                gpu.train_step(&sequences).unwrap().lm_loss,
+            );
+            assert!(
+                (host - device).abs() <= 2e-2 * host,
+                "{kinds:?} step {step} BF16 loss: {device} on the device vs {host} on the host"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gated_delta_mixed_precision_step_tracks_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        mixed_precision_step_tracks_the_host(&[MixerKind::GatedDelta, MixerKind::GatedDelta]);
+        mixed_precision_step_tracks_the_host(&[
+            MixerKind::GatedDelta,
+            MixerKind::Mla,
+            MixerKind::Attention,
+        ]);
+    }
+
+    #[test]
+    fn a_checkpointed_hybrid_step_matches_an_unchecked_one_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let kinds = [MixerKind::GatedDelta, MixerKind::Mla, MixerKind::Attention];
+        let mut plain = gated_delta_model(&kinds);
+        let mut checked = gated_delta_builder(&kinds)
+            .checkpoint(0..3)
+            .build()
+            .unwrap();
+        plain.to_cuda(0, 8192).unwrap();
+        checked.to_cuda(0, 8192).unwrap();
+        let batch = [
+            vec![3u32, 8, 1, 5, 2, 7, 9],
+            vec![9, 4, 4, 0, 11, 6, 2],
+            vec![2, 6, 1],
+        ];
+        for step in 0..2 {
+            let (a, b) = (
+                plain.train_step(&batch).unwrap(),
+                checked.train_step(&batch).unwrap(),
+            );
+            assert!(
+                (a.lm_loss - b.lm_loss).abs() < 1e-5,
+                "step {step}: loss {} checkpointed vs {}",
+                b.lm_loss,
+                a.lm_loss
+            );
+        }
+        plain.sync_from_device().unwrap();
+        checked.sync_from_device().unwrap();
+        for (index, (a, b)) in plain
+            .params_mut()
+            .iter()
+            .zip(checked.params_mut())
+            .enumerate()
+        {
+            assert_close(
+                &format!("parameter {index}"),
+                &b.value.data,
+                &a.value.data,
+                1e-5,
+            );
+        }
+    }
+
+    /// 200 steps of the Kaze-mini-3 shape on the device, under the default
+    /// `ExitedRows::Visible` and then `Hidden` (both with `GateForm::Plain`):
+    /// the loss falls, no value goes non-finite, and after training the depth
+    /// thresholds route half the tokens into pass 2 and a quarter into pass 3
+    /// (within 0.05). Ignored by default: about 65 s a form, and its 2 GiB of
+    /// device memory makes the memory-peak tests that run beside it fail. Run
+    /// it with `--ignored kaze_mini_3 --nocapture`.
+    #[test]
+    #[ignore]
+    fn kaze_mini_3_trains_on_the_device_or_skips_without_device() {
+        if cuda_doctor(0, 8192).is_err() {
+            return;
+        }
+        for exited in [crate::ExitedRows::Visible, crate::ExitedRows::Hidden] {
+            kaze_mini_3_trains(exited);
+        }
+    }
+
+    fn kaze_mini_3_trains(exited: crate::ExitedRows) {
+        use crate::mixer::MixerKind::{Attention as W, GatedDelta as G, Mla as M};
+        let started = std::time::Instant::now();
+        let mut model = crate::TransformerLm::builder()
+            .vocab_size(49_152)
+            .d_model(512)
+            .n_layers(10)
+            .mixers([G, W, M, G, W, G, W, M, G, M])
+            .gated_delta(crate::gated_delta::GatedDeltaConfig::default())
+            .mla(crate::MlaConfig::new(8, 64, 64, 128, 256))
+            .heads(8, 2, 64)
+            .attention_window(Some(512))
+            .d_ff(2048)
+            .moe_d_ff(416)
+            .experts(16, 4)
+            .moe_layers([3, 4, 5, 6])
+            .shared_expert(true)
+            .max_seq_len(512)
+            .looping(crate::LoopConfig {
+                start: 3,
+                len: 4,
+                count: 3,
+            })
+            .mor(crate::MorConfig {
+                shares: vec![0.5, 0.5],
+                threshold_momentum: 0.99,
+                aux_weight: 0.0,
+                alpha: 0.1,
+                exited,
+                gate: crate::GateForm::Plain,
+            })
+            .ngram_memory(crate::NgramMemoryConfig {
+                orders: vec![2, 3],
+                heads: 4,
+                rows: 390_625,
+                width: 16,
+                pad_id: 0,
+                seed: 7,
+                fuse_before: vec![1, 3],
+            })
+            .seed(7)
+            .build()
+            .unwrap();
+        println!(
+            "kaze-mini-3 parameter_counts: {:?}",
+            model.parameter_counts()
+        );
+        let mut memory = crate::NgramMemory::new(
+            model.config.ngram_memory.clone().unwrap(),
+            model.config.vocab_size,
+        )
+        .unwrap();
+        model.to_cuda(0, 8192).unwrap();
+
+        // A learnable stream: an affine walk over 512 ids with rare jumps.
+        let mut seed = 12345u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        let mut batch = || {
+            let streams: Vec<Vec<u32>> = (0..8)
+                .map(|_| {
+                    let mut id = next() % 512;
+                    (0..256)
+                        .map(|_| {
+                            id = if next() % 16 == 0 {
+                                next() % 512
+                            } else {
+                                (id * 5 + 3) % 512
+                            };
+                            id + 1
+                        })
+                        .collect()
+                })
+                .collect();
+            let slices: Vec<&[u32]> = streams.iter().map(Vec::as_slice).collect();
+            TokenBatch::new(&slices).unwrap()
+        };
+        let mut losses = Vec::new();
+        let mut rows = Vec::new();
+        for step in 0..200 {
+            let batch = batch();
+            let mut gathered = Matrix::new(0, 0);
+            memory.rows_for_batch(&batch, &mut rows);
+            memory.gather(&rows, &mut gathered);
+            model.zero_grad();
+            let (loss, grad_memory) = model.accumulate_step_memory(&batch, &gathered).unwrap();
+            assert!(
+                loss.lm_loss.is_finite() && loss.auxiliary_loss.is_finite(),
+                "step {step}"
+            );
+            assert!(
+                grad_memory.data.iter().all(|g| g.is_finite()),
+                "step {step}"
+            );
+            memory.accumulate(&rows, &grad_memory).unwrap();
+            model.step(1.0);
+            memory.step(5e-3).unwrap();
+            losses.push(loss.lm_loss);
+            if step % 20 == 0 || step == 199 {
+                println!("kaze-mini-3 step {step}: loss {:.4}", loss.lm_loss);
+            }
+        }
+
+        // Shares over four fresh batches, so one batch's noise does not decide.
+        let (mut taken, mut tokens) = (vec![0usize; 3], 0);
+        for _ in 0..4 {
+            let batch = batch();
+            let mut gathered = Matrix::new(0, 0);
+            memory.rows_for_batch(&batch, &mut rows);
+            memory.gather(&rows, &mut gathered);
+            let (logits, cache) = model.forward_batch_memory(&batch, &gathered).unwrap();
+            assert!(logits.data.iter().all(|v| v.is_finite()));
+            tokens += batch.batch() * batch.seq_len();
+            for (sum, active) in taken.iter_mut().zip(cache.depth_active()) {
+                *sum += active.iter().filter(|&&a| a).count();
+            }
+        }
+        let shares: Vec<f32> = taken.iter().map(|&n| n as f32 / tokens as f32).collect();
+        let head = losses[..10].iter().sum::<f32>() / 10.0;
+        let tail = losses[190..].iter().sum::<f32>() / 10.0;
+        println!(
+            "kaze-mini-3 {exited:?}: loss {head:.4} -> {tail:.4}, shares {shares:?}, thresholds {:?}, {:.1?}",
+            model.depth_thresholds(),
+            started.elapsed()
+        );
+        assert!(tail < head - 1.0, "{exited:?}: loss {head} -> {tail}");
+        assert_eq!(shares.len(), 3);
+        assert!(
+            (shares[1] - 0.5).abs() < 0.05,
+            "{exited:?}: share_2 {}",
+            shares[1]
+        );
+        assert!(
+            (shares[2] - 0.25).abs() < 0.05,
+            "{exited:?}: share_3 {}",
+            shares[2]
+        );
+    }
+
+    /// The depth-routing model of the host tests: a Gated DeltaNet and a
+    /// window block, a loop of the same pair with a MoE feed-forward in its
+    /// window block run three times, then a coda pair.
+    fn routed_builder() -> crate::transformer::TransformerBuilder {
+        routed_builder_with(crate::ExitedRows::Hidden, crate::GateForm::Plain)
+    }
+
+    fn routed_builder_with(
+        exited: crate::ExitedRows,
+        gate: crate::GateForm,
+    ) -> crate::transformer::TransformerBuilder {
+        use crate::mixer::MixerKind::{Attention as A, GatedDelta as G};
+        gated_delta_builder(&[G, A, G, A, G, A])
+            .d_model(32)
+            .heads(4, 2, 8)
+            .moe_d_ff(12)
+            .experts(4, 2)
+            .moe_layers([3])
+            .shared_expert(true)
+            .attention_window(Some(4))
+            .looping(crate::LoopConfig {
+                start: 2,
+                len: 2,
+                count: 3,
+            })
+            .mor(crate::MorConfig {
+                shares: vec![0.5, 0.5],
+                threshold_momentum: 0.99,
+                aux_weight: 0.0,
+                alpha: 0.1,
+                exited,
+                gate,
+            })
+    }
+
+    fn memory_config(fuse_before: Vec<usize>) -> crate::NgramMemoryConfig {
+        crate::NgramMemoryConfig {
+            orders: vec![2, 3],
+            heads: 2,
+            rows: 200,
+            width: 3,
+            pad_id: 0,
+            seed: 11,
+            fuse_before,
+        }
+    }
+
+    const ROUTED_BATCH: [&[u32]; 3] = [
+        &[3, 8, 1, 5, 2, 7, 9, 4, 11, 6],
+        &[9, 4, 4, 0, 11, 6, 2, 1, 7, 7],
+        &[2, 6, 1, 13, 5],
+    ];
+
+    /// The memory rows of `batch`, or none for a model without a memory.
+    fn memory_of(model: &crate::TransformerLm, batch: &TokenBatch) -> Option<Matrix> {
+        let config = model.config.ngram_memory.clone()?;
+        let memory = crate::NgramMemory::new(config, model.embedding.vocab_size()).unwrap();
+        let (mut rows, mut out) = (Vec::new(), Matrix::new(0, 0));
+        memory.rows_for_batch(batch, &mut rows);
+        memory.gather(&rows, &mut out);
+        Some(out)
+    }
+
+    fn accumulate(model: &mut crate::TransformerLm, batch: &TokenBatch) -> (f32, f32, Matrix) {
+        model.zero_grad();
+        let (loss, grad_memory) = match memory_of(model, batch) {
+            Some(memory) => model.accumulate_step_memory(batch, &memory).unwrap(),
+            None => (model.accumulate_step(batch).unwrap(), Matrix::new(0, 0)),
+        };
+        (loss.lm_loss, loss.auxiliary_loss, grad_memory)
+    }
+
+    /// One accumulated step on the host and on the device: the losses, the
+    /// gradient norm and `dL/dmemory` agree, then two Adam steps leave every
+    /// weight where the host's are.
+    fn routed_step_matches_the_host(mut cpu: crate::TransformerLm, tolerance: f32) {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = TokenBatch::new(&ROUTED_BATCH).unwrap();
+        for step in 0..2 {
+            let (host_loss, host_aux, host_memory) = accumulate(&mut cpu, &batch);
+            let (device_loss, device_aux, device_memory) = accumulate(&mut gpu, &batch);
+            assert!(
+                (host_loss - device_loss).abs() <= tolerance * host_loss
+                    && (host_aux - device_aux).abs() <= tolerance * host_aux.abs().max(1.0),
+                "step {step}: loss {device_loss} (aux {device_aux}) on the device vs \
+                 {host_loss} (aux {host_aux}) on the host"
+            );
+            let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+            assert!(
+                (host - device).abs() <= 10.0 * tolerance * host,
+                "step {step}: gradient norm {device} on the device vs {host} on the host"
+            );
+            assert_close(
+                "dL/dmemory",
+                &device_memory.data,
+                &host_memory.data,
+                10.0 * tolerance,
+            );
+            assert_close(
+                "depth thresholds",
+                gpu.depth_thresholds(),
+                cpu.depth_thresholds(),
+                10.0 * tolerance,
+            );
+            cpu.step(1.0);
+            gpu.step(1.0);
+        }
+        gpu.sync_from_device().unwrap();
+        for (index, (device_param, host_param)) in
+            gpu.params_mut().iter().zip(cpu.params_mut()).enumerate()
+        {
+            assert_close(
+                &format!("parameter {index}"),
+                &device_param.value.data,
+                &host_param.value.data,
+                10.0 * tolerance,
+            );
+        }
+    }
+
+    #[test]
+    fn a_routed_step_on_the_device_matches_the_host_or_skips_without_device() {
+        routed_step_matches_the_host(routed_builder().build().unwrap(), 1e-4);
+    }
+
+    /// MLA as the first loop block: holes and padding masked under Hidden,
+    /// read-only rows' latent keys from their frozen stream under Visible.
+    #[test]
+    fn a_routed_mla_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind::{Attention as A, GatedDelta as G, Mla as M};
+        for exited in [crate::ExitedRows::Hidden, crate::ExitedRows::Visible] {
+            let model = routed_builder_with(exited, crate::GateForm::Plain)
+                .mixers([G, A, M, A, G, A])
+                .mla(crate::mla::MlaConfig::new(2, 4, 4, 8, 6))
+                .ngram_memory(memory_config(vec![1, 2]))
+                .build()
+                .unwrap();
+            routed_step_matches_the_host(model, 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_routed_memory_step_on_the_device_matches_the_host_or_skips_without_device() {
+        let model = routed_builder()
+            .ngram_memory(memory_config(vec![1, 2]))
+            .build()
+            .unwrap();
+        routed_step_matches_the_host(model, 1e-4);
+        // A memory without depth routing fuses at every loop pass.
+        use crate::mixer::MixerKind::{Attention as A, GatedDelta as G};
+        let model = gated_delta_builder(&[G, A, G, A])
+            .looping(crate::LoopConfig {
+                start: 1,
+                len: 2,
+                count: 2,
+            })
+            .ngram_memory(memory_config(vec![0, 1]))
+            .build()
+            .unwrap();
+        routed_step_matches_the_host(model, 1e-4);
+    }
+
+    /// Read-only exited rows and the threshold-shifted gate train on the
+    /// device as on the host, in FP32, checkpointed and in BF16.
+    #[test]
+    fn visible_routed_steps_on_the_device_match_the_host_or_skip_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        for gate in [crate::GateForm::Plain, crate::GateForm::AboveThreshold] {
+            let builder = || {
+                routed_builder_with(crate::ExitedRows::Visible, gate)
+                    .ngram_memory(memory_config(vec![1, 2]))
+            };
+            // Step-0 gradients agree to 3e-8, but the optimizer step moves one
+            // loop-block matrix 2.6e-4 apart, so the parameters drift past 1e-3.
+            routed_step_matches_the_host(builder().build().unwrap(), 1e-3);
+            routed_step_matches_the_host(builder().checkpoint(0..6).build().unwrap(), 1e-3);
+            let mut cpu = builder().build().unwrap();
+            cpu.set_mixed_precision(true);
+            let mut gpu = cpu.clone();
+            gpu.to_cuda(0, 8192).unwrap();
+            let batch = TokenBatch::new(&ROUTED_BATCH).unwrap();
+            for step in 0..3 {
+                let (host, _, _) = accumulate(&mut cpu, &batch);
+                let (device, _, _) = accumulate(&mut gpu, &batch);
+                assert!(
+                    (host - device).abs() <= 2e-2 * host && device.is_finite(),
+                    "{gate:?} step {step} BF16 loss: {device} on the device vs {host} on the host"
+                );
+                cpu.step(1.0);
+                gpu.step(1.0);
+            }
+        }
+    }
+
+    /// BF16 activations: the routed model's losses within 2% of the host's.
+    /// A token whose gate sits at the threshold may route differently, so
+    /// the weights are not compared.
+    #[test]
+    fn a_routed_mixed_precision_step_tracks_the_host_or_skips_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut cpu = routed_builder()
+            .ngram_memory(memory_config(vec![1, 2]))
+            .build()
+            .unwrap();
+        cpu.set_mixed_precision(true);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = TokenBatch::new(&ROUTED_BATCH).unwrap();
+        for step in 0..3 {
+            let (host, _, _) = accumulate(&mut cpu, &batch);
+            let (device, _, _) = accumulate(&mut gpu, &batch);
+            assert!(
+                (host - device).abs() <= 2e-2 * host && device.is_finite(),
+                "step {step} BF16 loss: {device} on the device vs {host} on the host"
+            );
+            cpu.step(1.0);
+            gpu.step(1.0);
+        }
+    }
+
+    #[test]
+    fn a_checkpointed_routed_step_matches_an_unchecked_one_or_skips_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let build = |checkpoint: bool| {
+            let builder = routed_builder().ngram_memory(memory_config(vec![1, 2]));
+            let builder = if checkpoint {
+                builder.checkpoint(0..6)
+            } else {
+                builder
+            };
+            let mut model = builder.build().unwrap();
+            model.to_cuda(0, 8192).unwrap();
+            model
+        };
+        let (mut plain, mut checked) = (build(false), build(true));
+        let batch = TokenBatch::new(&ROUTED_BATCH).unwrap();
+        for step in 0..2 {
+            let (a, _, grad_a) = accumulate(&mut plain, &batch);
+            let (b, _, grad_b) = accumulate(&mut checked, &batch);
+            assert!((a - b).abs() < 1e-5, "step {step}: loss {b} vs {a}");
+            assert_close("dL/dmemory", &grad_b.data, &grad_a.data, 1e-5);
+            plain.step(1.0);
+            checked.step(1.0);
+        }
+        plain.sync_from_device().unwrap();
+        checked.sync_from_device().unwrap();
+        for (index, (a, b)) in plain
+            .params_mut()
+            .iter()
+            .zip(checked.params_mut())
+            .enumerate()
+        {
+            assert_close(
+                &format!("parameter {index}"),
+                &b.value.data,
+                &a.value.data,
+                1e-5,
+            );
+        }
+    }
+
+    /// The looped MoE model with its blocks checkpointed: a pass's
+    /// recompute reads the router matrix of its own loop pass.
+    #[test]
+    fn a_checkpointed_looped_moe_train_step_on_the_device_matches_the_host_or_skips_without_device()
+    {
+        let mut model = looped_moe_model();
+        model.set_checkpoint(0..4);
+        model_train_step_matches_the_host(model);
+    }
+
+    #[test]
+    fn an_mla_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        train_step_matches_the_host(&[MixerKind::Mla, MixerKind::Mla]);
+
+        // BF16 activations: the loss and the gradient norm track the host.
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut cpu = gated_delta_model(&[MixerKind::Mla, MixerKind::Attention]);
+        cpu.set_mixed_precision(true);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = crate::batch::TokenBatch::new(&[
+            vec![3u32, 8, 1, 5, 2, 7, 9],
+            vec![9, 4, 4, 0, 11, 6, 2],
+        ])
+        .unwrap();
+        cpu.zero_grad();
+        gpu.zero_grad();
+        let host = cpu.accumulate_step(&batch).unwrap();
+        let device = gpu.accumulate_step(&batch).unwrap();
+        assert!(
+            (host.lm_loss - device.lm_loss).abs() <= 2e-2 * host.lm_loss,
+            "BF16 loss: {} on the device vs {} on the host",
+            device.lm_loss,
+            host.lm_loss
+        );
+        let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+        assert!(
+            (device - host).abs() <= 2e-2 * host,
+            "BF16 gradient norm: {device} on the device vs {host} on the host"
+        );
+    }
+
+    #[test]
+    fn a_gated_delta_mla_attention_train_step_on_the_device_matches_the_host_or_skips_without_device()
+     {
+        use crate::mixer::MixerKind;
+        train_step_matches_the_host(&[MixerKind::GatedDelta, MixerKind::Mla, MixerKind::Attention]);
+    }
+
+    #[test]
+    fn a_windowed_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        // FP32, so the three-kernel path, on a ragged batch: the window and
+        // the padding mask in the forward and the backward pass.
+        let kinds = [
+            MixerKind::Attention,
+            MixerKind::GatedDelta,
+            MixerKind::Attention,
+        ];
+        model_train_step_matches_the_host(
+            gated_delta_builder(&kinds)
+                .attention_window(Some(3))
+                .build()
+                .unwrap(),
+        );
+    }
+
+    /// A BF16 model the fused kernels run, window `window`, `mixed` off for
+    /// the host reference.
+    fn windowed_flash_model(window: Option<usize>, head_dim: usize) -> crate::TransformerLm {
+        crate::TransformerLm::builder()
+            .vocab_size(32)
+            .d_model(128)
+            .n_layers(2)
+            .heads(2, 1, head_dim)
+            .d_ff(64)
+            .moe_layers([0usize; 0])
+            .max_seq_len(256)
+            .optimizer(crate::optimizers::Optimizer::sgd(1.0))
+            .seed(99)
+            .mixed_precision(true)
+            .attention_window(window)
+            .build()
+            .unwrap()
+    }
+
+    /// Two sequences, the second shorter so it is padded: longer than two
+    /// 64-wide tiles, with a window that starts mid-tile, so the fused
+    /// kernels skip whole tiles before the window, mask part of one, and mask
+    /// padding keys and queries.
+    fn windowed_batch() -> [Vec<u32>; 2] {
+        let ids = |len: usize, step: usize| (0..len).map(|i| (i * step % 32) as u32).collect();
+        [ids(150, 7), ids(90, 5)]
+    }
+
+    /// The largest gap between two logit matrices.
+    fn max_gap(a: &crate::matrix::Matrix, b: &crate::matrix::Matrix) -> f32 {
+        a.data
+            .iter()
+            .zip(&b.data)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// The fused kernels under a window and padding, forward and backward
+    /// (one gradient-descent step at rate 1, then a forward pass), against
+    /// the FP32 host and the device's three-kernel path, as the unmasked
+    /// parity tests in `gpu_transformer` do. The plain-attention host run is
+    /// the control: the window must move the logits far more than BF16 does.
+    #[test]
+    fn windowed_fused_attention_matches_the_host_or_skips_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let batch = windowed_batch();
+        for head_dim in [64, 128] {
+            let run = |window, device: bool, flash: bool, step: bool| {
+                let mut model = windowed_flash_model(window, head_dim);
+                if device {
+                    model.to_cuda(0, 8192).unwrap();
+                }
+                crate::cuda_flash::OFF_ON_THIS_THREAD.set(!flash);
+                let logits = (if step {
+                    model.train_step(&batch).map(|_| ())
+                } else {
+                    Ok(())
+                })
+                .and_then(|()| model.forward_train(&batch).map(|(logits, _)| logits));
+                crate::cuda_flash::OFF_ON_THIS_THREAD.set(false);
+                logits.unwrap()
+            };
+            for step in [false, true] {
+                let host = run(Some(70), false, true, step);
+                let plain = run(None, false, true, step);
+                let fused = run(Some(70), true, true, step);
+                let split = run(Some(70), true, false, step);
+                let (fused_error, split_error) = (max_gap(&fused, &host), max_gap(&split, &host));
+                let label = format!("head {head_dim}, step {step}");
+                assert!(
+                    fused_error <= 2.0 * split_error.max(1e-3),
+                    "{label}: the fused path is {fused_error} from the host where the three-kernel path is {split_error}"
+                );
+                let bound = if step { 0.1 } else { 1e-2 };
+                assert!(
+                    fused_error < bound,
+                    "{label}: both device paths drifted: {fused_error}"
+                );
+                let window_gap = max_gap(&plain, &host);
+                assert!(
+                    window_gap > 4.0 * fused_error,
+                    "{label}: the window moves the host logits by {window_gap}, the device is {fused_error} off"
+                );
+            }
+        }
+    }
+
+    /// Windowed decoding over the fused prompt kernel and the decode kernel
+    /// (BF16) and over the FP32 path, against the host's windowed cache.
+    #[test]
+    fn windowed_decode_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        decode_model_matches_the_host(
+            gated_delta_builder(&[MixerKind::Attention, MixerKind::GatedDelta])
+                .attention_window(Some(3))
+                .build()
+                .unwrap(),
+        );
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let cpu = windowed_flash_model(Some(70), 64);
+        let plain = windowed_flash_model(None, 64);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        // 150 positions: the decode grid skips one 64-position chunk before
+        // the window. 240: it skips three, and the window, not a multiple of
+        // the chunk, starts mid-chunk.
+        let long: Vec<u32> = (0..240).map(|i| (i * 7 % 32) as u32).collect();
+        for prompt in [windowed_batch()[0].clone(), long] {
+            let (mut host, mut control, mut device) =
+                (cpu.decoder(), plain.decoder(), gpu.decoder());
+            host.feed(&prompt).unwrap();
+            control.feed(&prompt).unwrap();
+            device.feed(&prompt).unwrap();
+            for step in 0..6 {
+                let expected = host.logits().unwrap().to_vec();
+                let actual = device.logits().unwrap();
+                let gap = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max)
+                };
+                let (error, window_gap) = (
+                    gap(actual, &expected),
+                    gap(&expected, control.logits().unwrap()),
+                );
+                assert!(
+                    error < 2e-2,
+                    "{} positions, step {step}: the device is {error} from the host",
+                    prompt.len()
+                );
+                assert!(
+                    window_gap > 4.0 * error,
+                    "step {step}: the window moves the logits by {window_gap}, the device is {error} off"
+                );
+                let id = (step as u32 * 5 + 3) % 32;
+                host.push(id).unwrap();
+                control.push(id).unwrap();
+                device.push(id).unwrap();
+            }
+        }
+    }
+
+    /// A Gated DeltaNet and window-attention hybrid under mixed precision
+    /// keeps BF16 keys and values, `kv_heads * head_dim` wide a position,
+    /// and still decodes like the FP32 host.
+    #[test]
+    fn a_hybrid_keeps_its_window_cache_in_bf16_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let build = |mixed: bool| {
+            crate::TransformerLm::builder()
+                .vocab_size(32)
+                .d_model(128)
+                .n_layers(2)
+                .heads(2, 1, 64)
+                .d_ff(64)
+                .moe_layers([0usize; 0])
+                .max_seq_len(256)
+                .mixers([MixerKind::GatedDelta, MixerKind::Attention])
+                .gated_delta(crate::gated_delta::GatedDeltaConfig {
+                    n_heads: 2,
+                    key_dim: 32,
+                    value_dim: 32,
+                    gate_rank: 8,
+                    chunk: 16,
+                    ..crate::gated_delta::GatedDeltaConfig::default()
+                })
+                .seed(99)
+                .mixed_precision(mixed)
+                .attention_window(Some(70))
+                .build()
+                .unwrap()
+        };
+        let cpu = build(false);
+        let mut gpu = build(true);
+        gpu.to_cuda(0, 8192).unwrap();
+        let kv = DeviceKv::new(&gpu, gpu.device.as_ref().unwrap(), 1).unwrap();
+        assert_eq!(kv.widths[1], 64, "BF16 keys and values, one KV head of 64");
+        let prompt: Vec<u32> = (0..150).map(|i| (i * 7 % 32) as u32).collect();
+        let (mut host, mut device) = (cpu.decoder(), gpu.decoder());
+        host.feed(&prompt).unwrap();
+        device.feed(&prompt).unwrap();
+        for step in 0..4 {
+            let expected = host.logits().unwrap().to_vec();
+            let error = device
+                .logits()
+                .unwrap()
+                .iter()
+                .zip(&expected)
+                .map(|(d, h)| (d - h).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                error < 2e-2,
+                "step {step}: the device is {error} from the host"
+            );
+            let id = (step as u32 * 5 + 3) % 32;
+            host.push(id).unwrap();
+            device.push(id).unwrap();
+        }
+    }
+
+    /// A two-layer window-attention model for the eviction tests.
+    fn window_model(mixed: bool, window: usize) -> crate::TransformerLm {
+        crate::TransformerLm::builder()
+            .vocab_size(32)
+            .d_model(128)
+            .n_layers(2)
+            .heads(2, 1, 64)
+            .d_ff(64)
+            .moe_layers([0usize; 0])
+            .max_seq_len(128)
+            .seed(41)
+            .mixed_precision(mixed)
+            .attention_window(Some(window))
+            .build()
+            .unwrap()
+    }
+
+    /// Device cached decode far past the window equals the batch forward,
+    /// and each window cache's buffer stays a few windows long instead of
+    /// growing with the context.
+    #[test]
+    fn a_device_window_cache_stays_bounded_or_skips_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let window = 5;
+        let ids: Vec<u32> = (0..72).map(|i| (i * 7 % 32) as u32).collect();
+        for mixed in [false, true] {
+            let cpu = window_model(false, window);
+            let (expected, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+            let mut gpu = window_model(mixed, window);
+            gpu.to_cuda(0, 8192).unwrap();
+            let context = gpu.device.clone().unwrap();
+            let mut kv = DeviceKv::new(&gpu, &context, 1).unwrap();
+            let prompt = 12;
+            let mut at = 0;
+            while at < ids.len() {
+                let rows = if at == 0 { prompt } else { 1 };
+                let logits = decode(
+                    &gpu,
+                    &context,
+                    &ids[at..at + rows],
+                    &mut kv,
+                    1,
+                    &vec![1; rows],
+                    None,
+                    None,
+                )
+                .unwrap();
+                at += rows;
+                let row = expected.row(at - 1);
+                let error = logits
+                    .row(0)
+                    .iter()
+                    .zip(row)
+                    .map(|(d, h)| (d - h).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    error < 2e-2,
+                    "mixed {mixed}, position {at}: the device is {error} from the batch forward"
+                );
+            }
+            for layer in 0..2 {
+                assert!(
+                    kv.caps[layer] <= 2 * window,
+                    "mixed {mixed}, layer {layer}: room for {} positions after {}",
+                    kv.caps[layer],
+                    ids.len()
+                );
+            }
+        }
+    }
+
+    /// FP32 feeds of more rows than the fused kernel takes run the cuBLAS
+    /// path, which scores only the keys from the first row's window on and
+    /// still equals the batch forward.
+    #[test]
+    fn the_fp32_prompt_path_skips_keys_before_the_window_or_skips_without_device() {
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let window = 5;
+        let ids: Vec<u32> = (0..60).map(|i| (i * 5 % 32) as u32).collect();
+        let cpu = window_model(false, window);
+        let (expected, _) = cpu.forward_train(&[&ids[..]]).unwrap();
+        let mut gpu = window_model(false, window);
+        gpu.to_cuda(0, 8192).unwrap();
+        let context = gpu.device.clone().unwrap();
+        let mut kv = DeviceKv::new(&gpu, &context, 1).unwrap();
+        SCORED_HISTORY.set(0);
+        for at in (0..ids.len()).step_by(20) {
+            let logits = decode(
+                &gpu,
+                &context,
+                &ids[at..at + 20],
+                &mut kv,
+                20,
+                &[1; 20],
+                None,
+                None,
+            )
+            .unwrap();
+            for row in 0..20 {
+                let error = logits
+                    .row(row)
+                    .iter()
+                    .zip(expected.row(at + row))
+                    .map(|(d, h)| (d - h).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(error < 1e-3, "position {}: {error}", at + row);
+            }
+        }
+        assert!(
+            SCORED_HISTORY.get() < 20 + window,
+            "scored {} keys for 20 queries",
+            SCORED_HISTORY.get()
+        );
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        (0..logits.len())
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap() as u32
+    }
+
+    fn assert_logits(label: &str, device: &[f32], host: &[f32]) {
+        for (i, (d, h)) in device.iter().zip(host).enumerate() {
+            assert!((d - h).abs() < 1e-3, "{label}[{i}]: device {d}, host {h}");
+        }
+    }
+
+    /// A device decoder against the host one, token for token, then a fork
+    /// of each continued after the original has moved on.
+    fn decode_matches_the_host(kinds: &[crate::mixer::MixerKind]) {
+        decode_model_matches_the_host(gated_delta_model(kinds));
+    }
+
+    fn decode_model_matches_the_host(cpu: crate::TransformerLm) {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let (mut host, mut device) = (cpu.decoder(), gpu.decoder());
+        host.feed(&[3, 8, 1, 5, 2]).unwrap();
+        device.feed(&[3, 8, 1, 5, 2]).unwrap();
+        let (mut host_fork, mut device_fork) = (host.fork().unwrap(), device.fork().unwrap());
+        for step in 0..8 {
+            let expected = host.logits().unwrap().to_vec();
+            assert_logits(&format!("step {step}"), device.logits().unwrap(), &expected);
+            let id = argmax(&expected);
+            host.push(id).unwrap();
+            device.push(id).unwrap();
+        }
+        for step in 0..4 {
+            let expected = host_fork.logits().unwrap().to_vec();
+            assert_logits(
+                &format!("fork step {step}"),
+                device_fork.logits().unwrap(),
+                &expected,
+            );
+            let id = (step as u32 * 7 + 1) % 24;
+            host_fork.push(id).unwrap();
+            device_fork.push(id).unwrap();
+        }
+
+        // Ragged prompts: the shorter one is padded on the left on the device.
+        let prompts: [&[u32]; 2] = [&[9, 4, 4, 0, 11], &[2, 6]];
+        let mut batch = gpu.batch_decoder(2).unwrap();
+        batch.feed(&prompts).unwrap();
+        let mut singles: Vec<_> = prompts
+            .iter()
+            .map(|prompt| {
+                let mut single = cpu.decoder();
+                single.feed(prompt).unwrap();
+                single
+            })
+            .collect();
+        for step in 0..4 {
+            let mut ids = Vec::new();
+            for (sequence, single) in singles.iter_mut().enumerate() {
+                let expected = single.logits().unwrap().to_vec();
+                let label = format!("batch {sequence} step {step}");
+                assert_logits(&label, batch.logits(sequence).unwrap(), &expected);
+                ids.push(argmax(&expected));
+                single.push(argmax(&expected)).unwrap();
+            }
+            batch.push(&ids).unwrap();
+        }
+
+        // Speculative decoding rewinds the target past rejected drafts,
+        // which a recurrent state does by re-prefilling from position 0.
+        let draft = gated_delta_model(&[MixerKind::Attention, MixerKind::Attention]);
+        let mut greedy = crate::sampling::Sampler::greedy();
+        let expected = cpu
+            .generate_speculative_with(&draft, &[3, 8, 1], 10, 3, &mut greedy)
+            .unwrap();
+        let actual = gpu
+            .generate_speculative_with(&draft, &[3, 8, 1], 10, 3, &mut greedy)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn gated_delta_decode_matches_the_host_decoder_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        decode_matches_the_host(&[MixerKind::GatedDelta, MixerKind::GatedDelta]);
+    }
+
+    #[test]
+    fn a_hybrid_decoder_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        decode_matches_the_host(&[MixerKind::GatedDelta, MixerKind::Attention]);
+    }
+
+    #[test]
+    fn mla_decode_matches_the_host_decoder_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        decode_matches_the_host(&[MixerKind::Mla, MixerKind::Mla]);
+    }
+
+    #[test]
+    fn a_gated_delta_mla_attention_decoder_on_the_device_matches_the_host_or_skips_without_device()
+    {
+        use crate::mixer::MixerKind;
+        decode_matches_the_host(&[MixerKind::GatedDelta, MixerKind::Mla, MixerKind::Attention]);
+    }
+
+    /// A fork, then the original rewound partway: an MLA cache is per
+    /// position, so it keeps any prefix.
+    #[test]
+    fn a_forked_mla_decoder_continues_identically_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let cpu = gated_delta_model(&[MixerKind::Mla, MixerKind::Attention]);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let mut device = gpu.decoder();
+        device.feed(&[3, 8, 1, 5, 2, 7]).unwrap();
+        let mut fork = device.fork().unwrap();
+        for id in [4, 9, 0] {
+            device.push(id).unwrap();
+        }
+        let mut host = cpu.decoder();
+        host.feed(&[3, 8, 1, 5, 2, 7]).unwrap();
+        for step in 0..3 {
+            let expected = host.logits().unwrap().to_vec();
+            assert_logits(
+                &format!("fork step {step}"),
+                fork.logits().unwrap(),
+                &expected,
+            );
+            let id = argmax(&expected);
+            host.push(id).unwrap();
+            fork.push(id).unwrap();
+        }
+        device.rewrite(4, &[11]).unwrap();
+        let mut host = cpu.decoder();
+        host.feed(&[3, 8, 1, 5, 11]).unwrap();
+        assert_logits(
+            "after truncate",
+            device.logits().unwrap(),
+            host.logits().unwrap(),
+        );
+    }
+
+    /// The query goes through `W_UK` once (`mla_absorb`), not once a history
+    /// chunk inside `mla_decode` as in 6.0. A 600-id prompt spans three
+    /// chunks; both forms agree to 1e-5, FP32 and with the BF16 latent.
+    #[test]
+    fn absorbing_the_query_once_matches_the_6_0_kernel_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let prompt: Vec<u32> = (0..600).map(|i| (i * 7 % 31) as u32).collect();
+        for mixed in [false, true] {
+            let mut model = crate::TransformerLm::builder()
+                .vocab_size(32)
+                .d_model(64)
+                .n_layers(2)
+                .heads(2, 2, 32)
+                .d_ff(64)
+                .moe_layers(Vec::<usize>::new())
+                .max_seq_len(640)
+                .mixers([MixerKind::Mla, MixerKind::Mla])
+                .mla(crate::mla::MlaConfig::new(2, 32, 32, 64, 16))
+                .seed(77)
+                .mixed_precision(mixed)
+                .build()
+                .unwrap();
+            model.to_cuda(0, 8192).unwrap();
+            let steps = |per_chunk: bool| {
+                MLA_ABSORB_PER_CHUNK.set(per_chunk);
+                let mut decoder = model.decoder();
+                decoder.feed(&prompt).unwrap();
+                let mut all = Vec::new();
+                for id in [4, 9, 0] {
+                    all.extend_from_slice(decoder.logits().unwrap());
+                    decoder.push(id).unwrap();
+                }
+                all.extend_from_slice(decoder.logits().unwrap());
+                MLA_ABSORB_PER_CHUNK.set(false);
+                all
+            };
+            let (old, new) = (steps(true), steps(false));
+            let error = old
+                .iter()
+                .zip(&new)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                error < 1e-5,
+                "mixed {mixed}: absorbed once is {error} from 6.0"
+            );
+        }
+    }
+
+    /// A prompt past one score tile, then a few steps. In FP32 the split
+    /// decode kernel takes every row, over several history chunks, and
+    /// holds the host's 1e-3. Under mixed precision the prompt takes the
+    /// flash kernel and the latent cache is BF16: the bar is the flash
+    /// tests', no worse against the FP32 host than twice the three-kernel
+    /// path with flash off (BF16 cache, split kernel for the prompt too), and
+    /// under 1e-2 either way.
+    #[test]
+    fn a_long_mla_prompt_decodes_like_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let model = |mixed: bool| {
+            crate::TransformerLm::builder()
+                .vocab_size(32)
+                .d_model(64)
+                .n_layers(2)
+                .heads(2, 2, 32)
+                .d_ff(64)
+                .moe_layers(Vec::<usize>::new())
+                .max_seq_len(640)
+                .mixers([MixerKind::Mla, MixerKind::Mla])
+                .mla(crate::mla::MlaConfig::new(2, 32, 32, 64, 16))
+                .seed(77)
+                .mixed_precision(mixed)
+                .build()
+                .unwrap()
+        };
+        let prompt: Vec<u32> = (0..600).map(|i| (i * 7 % 31) as u32).collect();
+        let steps = |model: &crate::TransformerLm| {
+            let mut decoder = model.decoder();
+            decoder.feed(&prompt).unwrap();
+            let mut all = Vec::new();
+            for id in [4, 9, 0] {
+                all.extend_from_slice(decoder.logits().unwrap());
+                decoder.push(id).unwrap();
+            }
+            all.extend_from_slice(decoder.logits().unwrap());
+            all
+        };
+        let host = steps(&model(false));
+        let error = |device: &[f32]| {
+            device
+                .iter()
+                .zip(&host)
+                .map(|(d, h)| (d - h).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        let mut wide = model(false);
+        wide.to_cuda(0, 8192).unwrap();
+        let wide_error = error(&steps(&wide));
+        assert!(
+            wide_error < 1e-3,
+            "FP32 device decode is {wide_error} from the host"
+        );
+
+        let mut fused = model(true);
+        fused.to_cuda(0, 8192).unwrap();
+        let fused_error = error(&steps(&fused));
+        crate::cuda_flash::OFF_ON_THIS_THREAD.set(true);
+        let mut split = model(true);
+        split.to_cuda(0, 8192).unwrap();
+        let split_logits = steps(&split);
+        crate::cuda_flash::OFF_ON_THIS_THREAD.set(false);
+        let split_error = error(&split_logits);
+        assert!(
+            fused_error <= 2.0 * split_error && fused_error < 1e-2 && split_error < 1e-2,
+            "mixed-precision MLA decode: flash prompt {fused_error}, split prompt {split_error}"
+        );
+    }
+
+    #[test]
+    fn self_speculative_output_equals_greedy_output_on_the_device_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        use crate::mtp::MtpConfig;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let kinds = [MixerKind::GatedDelta, MixerKind::Mla, MixerKind::Attention];
+        for mixer in [MixerKind::Attention, MixerKind::Mla] {
+            let mut gpu = gated_delta_builder(&kinds)
+                .mtp(MtpConfig::new(2, mixer, 0.3))
+                .build()
+                .unwrap();
+            gpu.to_cuda(0, 8192).unwrap();
+            let (mut drafted, mut accepted) = (0, 0);
+            for prompt in [&[3u32, 8, 1][..], &[9, 4, 4, 0, 11], &[2], &[5, 5, 5, 5]] {
+                let mut greedy = gpu.decoder();
+                greedy.feed(prompt).unwrap();
+                let expected: Vec<u32> = (0..12)
+                    .map(|_| {
+                        let id = argmax(greedy.logits().unwrap());
+                        greedy.push(id).unwrap();
+                        id
+                    })
+                    .collect();
+                let (actual, d, a) = gpu.self_speculative(prompt, 12, None).unwrap();
+                assert_eq!(actual, expected, "prompt {prompt:?}, MTP {mixer:?}");
+                drafted += d;
+                accepted += a;
+            }
+            assert!(drafted > 0, "the head drafted nothing");
+            // An untrained head is rejected more often than not, so both the
+            // rewind and the accepted-prefix paths run.
+            assert!(accepted < drafted, "{accepted} of {drafted} accepted");
+        }
+    }
+
+    #[test]
+    fn an_mtp_head_decodes_on_the_device_like_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        use crate::mtp::MtpConfig;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let kinds = [MixerKind::Attention];
+        for mixer in [MixerKind::Attention, MixerKind::Mla] {
+            let host = gated_delta_builder(&kinds)
+                .mtp(MtpConfig::new(1, mixer, 0.3))
+                .build()
+                .unwrap();
+            let mut gpu = host.clone();
+            gpu.to_cuda(0, 8192).unwrap();
+            let context = gpu.device.clone().unwrap();
+            let head = host.mtp.as_ref().unwrap();
+            let d_model = host.config.d_model;
+            let mut state = host.mixer_state(&head.block.mixer);
+            let mut kv = DeviceKv::of_blocks(&[&head.block], false, &context, 1).unwrap();
+            // A prompt's rows, then one at a time, then a cut and a refeed.
+            for (rows, cut) in [(5, None), (1, None), (2, Some(6)), (3, None)] {
+                if let Some(cut) = cut {
+                    state.truncate(cut);
+                    kv.truncate(cut);
+                }
+                let ids: Vec<u32> = (0..rows).map(|i| (i * 5 + 3) as u32 % 16).collect();
+                let hidden: Vec<f32> = (0..rows * d_model)
+                    .map(|i| ((i * 37 % 101) as f32 / 50.0) - 1.0)
+                    .collect();
+                let input = Matrix::from_vec(rows, d_model, hidden.clone());
+                let expected = head
+                    .forward_cached(&input, &host.embedding.forward(&ids).unwrap(), &mut state)
+                    .unwrap();
+                let last = Matrix::from_vec(1, d_model, expected.row(rows - 1).to_vec());
+                let expected_logits = host.head_forward(&host.final_norm.forward(&last));
+                let (output, logits) = decode_mtp(&gpu, &context, &hidden, &ids, &mut kv).unwrap();
+                for (a, b) in [(&output, &expected), (&logits, &expected_logits)] {
+                    let error = a
+                        .data
+                        .iter()
+                        .zip(&b.data)
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(error < 1e-3, "MTP {mixer:?}: {error}");
+                }
+            }
+            assert_eq!(kv.len(), state.len());
+        }
+    }
+
+    /// Measurement, not a check (`--ignored --nocapture`): trains a small
+    /// hybrid with a depth-2 MLA MTP head on this crate's source bytes on the
+    /// device for a few minutes, then times plain greedy decode against
+    /// self-speculative decode on held-out prompts and prints the acceptance
+    /// rate. Recorded in `docs/baseline.md` (Phase 5.4).
+    #[test]
+    #[ignore]
+    fn measure_self_speculative_decode_on_a_trained_model() {
+        use crate::mixer::MixerKind;
+        use crate::mtp::MtpConfig;
+        use std::time::Instant;
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let steps: usize = std::env::var("SPEC_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        let mut text = Vec::new();
+        let mut paths: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            text.extend(std::fs::read(path).unwrap().into_iter().map(u32::from));
+        }
+        // The last tenth is held out for the prompts.
+        let split = text.len() * 9 / 10;
+        let kinds = [
+            MixerKind::GatedDelta,
+            MixerKind::Mla,
+            MixerKind::GatedDelta,
+            MixerKind::Mla,
+        ];
+        let mut model = crate::TransformerLm::builder()
+            .vocab_size(256)
+            .d_model(256)
+            .n_layers(kinds.len())
+            .heads(4, 2, 64)
+            .d_ff(768)
+            .moe_layers(Vec::<usize>::new())
+            .max_seq_len(512)
+            .mixers(kinds)
+            .mla(crate::mla::MlaConfig::new(4, 32, 32, 64, 128))
+            .gated_delta(crate::gated_delta::GatedDeltaConfig {
+                n_heads: 4,
+                key_dim: 64,
+                value_dim: 64,
+                ..crate::gated_delta::GatedDeltaConfig::default()
+            })
+            .mtp(MtpConfig::new(2, MixerKind::Mla, 0.3))
+            .optimizer(crate::optimizers::Optimizer::adam(1e-3))
+            .seed(5)
+            .build()
+            .unwrap();
+        // `SPEC_MODEL=<path>` keeps the trained model there and reuses it.
+        let saved = std::env::var("SPEC_MODEL").ok();
+        let trained = saved
+            .as_ref()
+            .filter(|path| std::path::Path::new(path).exists());
+        if let Some(path) = trained {
+            model = crate::TransformerLm::load_bin(path).unwrap();
+        }
+        model.to_cuda(0, 8192).unwrap();
+        let steps = if trained.is_some() { 0 } else { steps };
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let start = Instant::now();
+        for step in 1..=steps {
+            let windows: Vec<&[u32]> = (0..16)
+                .map(|_| {
+                    let at = next(split - 256);
+                    &text[at..at + 256]
+                })
+                .collect();
+            let loss = model.train_step(&windows).unwrap();
+            if step % 250 == 0 {
+                eprintln!(
+                    "step {step} loss {:.3} mtp {:.3} {:.0}s",
+                    loss.lm_loss,
+                    loss.mtp_loss,
+                    start.elapsed().as_secs_f64()
+                );
+            }
+        }
+        if let (Some(path), None) = (&saved, trained) {
+            model
+                .save_bin(path, crate::transformer::Precision::F32)
+                .unwrap();
+        }
+        let new_tokens = 128;
+        let prompts: Vec<&[u32]> = (0..8)
+            .map(|i| {
+                // Fixed, so a saved model sees the same prompts.
+                let at = split + (i * 7919 + 13) % (text.len() - split - 64);
+                &text[at..at + 64]
+            })
+            .collect();
+        // Warm both paths once.
+        let mut greedy = crate::sampling::Sampler::greedy();
+        model.generate(prompts[0], 8, &mut greedy).unwrap();
+        model.self_speculative(prompts[0], 8, None).unwrap();
+        let (mut plain, mut speculative, mut drafted, mut accepted, mut same) = (0.0, 0.0, 0, 0, 0);
+        for prompt in &prompts {
+            let clock = Instant::now();
+            let expected = model.generate(prompt, new_tokens, &mut greedy).unwrap();
+            plain += clock.elapsed().as_secs_f64();
+            let clock = Instant::now();
+            let (actual, d, a) = model.self_speculative(prompt, new_tokens, None).unwrap();
+            speculative += clock.elapsed().as_secs_f64();
+            drafted += d;
+            accepted += a;
+            same += usize::from(actual == expected);
+        }
+        let tokens = (new_tokens * prompts.len()) as f64;
+        eprintln!(
+            "{steps} steps in {:.0}s; greedy {:.0} tok/s, self-speculative {:.0} tok/s ({:.2}x); \
+             {accepted} of {drafted} drafts accepted ({:.1}%), {:.2} ids a trunk pass; \
+             {same} of {} outputs identical to greedy",
+            start.elapsed().as_secs_f64() - plain - speculative,
+            tokens / plain,
+            tokens / speculative,
+            plain / speculative,
+            100.0 * accepted as f64 / drafted.max(1) as f64,
+            tokens / (tokens - accepted as f64),
+            prompts.len()
+        );
+    }
+
+    #[test]
+    fn an_mtp_train_step_on_the_device_matches_the_host_or_skips_without_device() {
+        use crate::mixer::MixerKind;
+        use crate::mtp::MtpConfig;
+        let mtp = MtpConfig::new(2, MixerKind::Mla, 0.3);
+        model_train_step_matches_the_host(
+            gated_delta_builder(&[MixerKind::GatedDelta, MixerKind::Mla])
+                .mtp(mtp)
+                .build()
+                .unwrap(),
+        );
+
+        // BF16 activations: the losses and the gradient norm track the host.
+        if cuda_or_skip().is_none() {
+            return;
+        }
+        let mut cpu = gated_delta_builder(&[MixerKind::Mla, MixerKind::Attention])
+            .mtp(MtpConfig::new(2, MixerKind::Attention, 0.3))
+            .build()
+            .unwrap();
+        cpu.set_mixed_precision(true);
+        let mut gpu = cpu.clone();
+        gpu.to_cuda(0, 8192).unwrap();
+        let batch = crate::batch::TokenBatch::new(&[
+            vec![3u32, 8, 1, 5, 2, 7, 9],
+            vec![9, 4, 4, 0, 11, 6, 2],
+        ])
+        .unwrap();
+        cpu.zero_grad();
+        gpu.zero_grad();
+        let host = cpu.accumulate_step(&batch).unwrap();
+        let device = gpu.accumulate_step(&batch).unwrap();
+        for (name, host, device) in [
+            ("loss", host.lm_loss, device.lm_loss),
+            ("MTP loss", host.mtp_loss, device.mtp_loss),
+        ] {
+            assert!(
+                (host - device).abs() <= 2e-2 * host,
+                "BF16 {name}: {device} on the device vs {host} on the host"
+            );
+        }
+        let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
+        assert!(
+            (device - host).abs() <= 2e-2 * host,
+            "BF16 gradient norm: {device} on the device vs {host} on the host"
+        );
     }
 }

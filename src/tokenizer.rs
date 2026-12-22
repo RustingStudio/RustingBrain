@@ -224,7 +224,7 @@ impl Bpe {
             })
             .and_then(|regex| match regex.as_str() {
                 LLAMA3_SPLIT => Some(3),
-                QWEN2_SPLIT => Some(1),
+                QWEN2_SPLIT | BAILING_SPLIT => Some(1),
                 _ => None,
             });
         let ignore_merges = model
@@ -885,6 +885,13 @@ fn pre_tokenize(text: &str) -> Vec<String> {
 
 const LLAMA3_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Ling 2.0's (Bailing) rule. It is written with possessive quantifiers and
+/// takes one newline after a whitespace run instead of a run of them, and
+/// splits the same text the same way as [`QWEN2_SPLIT`]: the class before the
+/// letters excludes letters, so giving it back never helps, and a greedy
+/// `\s*` already swallows all but the last newline.
+const BAILING_SPLIT: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
 
 /// Splits text the way LLaMA 3 and Qwen2 do, which is [`LLAMA3_SPLIT`] tried
 /// alternative by alternative at each position. `digits` is the longest run

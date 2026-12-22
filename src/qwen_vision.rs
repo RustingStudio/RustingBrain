@@ -178,7 +178,8 @@ impl QwenVision {
         let order: Vec<(usize, usize)> = (0..rows / 2)
             .flat_map(|row| (0..columns / 2).map(move |column| (row, column)))
             .flat_map(|(row, column)| {
-                [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(down, right)| (2 * row + down, 2 * column + right))
+                [(0, 0), (0, 1), (1, 0), (1, 1)]
+                    .map(|(down, right)| (2 * row + down, 2 * column + right))
             })
             .collect();
 
@@ -302,7 +303,8 @@ fn attention(qkv: &Matrix, rotary: &Rotary) -> Matrix {
     let mut output = Matrix::new(tokens, dim);
     for (head, attended) in heads.iter().enumerate() {
         for token in 0..tokens {
-            output.row_mut(token)[head * head_dim..][..head_dim].copy_from_slice(attended.row(token));
+            output.row_mut(token)[head * head_dim..][..head_dim]
+                .copy_from_slice(attended.row(token));
         }
     }
     output
@@ -331,7 +333,13 @@ mod tests {
             width: shape[2],
             data,
         };
-        let ids: Vec<u32> = reference.tensor("ids").unwrap().0.iter().map(|id| *id as u32).collect();
+        let ids: Vec<u32> = reference
+            .tensor("ids")
+            .unwrap()
+            .0
+            .iter()
+            .map(|id| *id as u32)
+            .collect();
         let close = |name: &str, ours: &Matrix, reference: &mut ShardedSafeTensors| {
             let theirs = reference.matrix(name).unwrap();
             assert_eq!((ours.rows, ours.cols), (theirs.rows, theirs.cols), "{name}");
