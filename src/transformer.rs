@@ -1734,7 +1734,7 @@ impl TransformerLm {
     /// [`TransformerLm::forward_train`] over an already-packed batch.
     ///
     /// Under depth routing this is a training pass: the backward pass after
-    /// it moves the thresholds, and for the first [`THRESHOLD_WARMUP`]
+    /// it moves the thresholds, and for the first 100
     /// batches the batch quantile selects the tokens. [`evaluate`](Self::evaluate)
     /// and [`log_probabilities`](Self::log_probabilities) select by the
     /// thresholds alone, as decoding does.
