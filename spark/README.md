@@ -1,6 +1,6 @@
 # SparkV1.2 · 200M
 
-This branch contains a single-device pretraining reference and the complete RustingBrain 6.1 source it builds against. The trainer uses a local Cargo path. The model weights, training corpus and optimizer state stay outside Git.
+This repository contains a single-device pretraining reference and the complete RustingBrain 6.1 source it builds against. The trainer uses a local Cargo path. The model weights, training corpus and optimizer state stay outside Git.
 
 **For the RTX 5060 and RTX 3060 project**, give Codex [the implementation brief](MULTI_GPU.md). The reference currently trains on one device at a time.
 

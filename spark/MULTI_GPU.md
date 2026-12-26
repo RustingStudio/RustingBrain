@@ -1,6 +1,6 @@
 # Implement two-GPU training for SparkV1.2
 
-Work in this checkout of RustingStudio/RustingBrain on a local branch based on `spark-v1.2`. Implement, build, debug and benchmark synchronous training on the actual RTX 5060 and RTX 3060 in this machine. Deliver a working backend, trainer, schedule runner, tests and launch commands. Keep working through failures. You may run short tests and disposable benchmarks. Leave the full training job stopped. Do not push commits, publish data, install drivers or change system settings.
+Work in this checkout of RustingStudio/RustingBrain on a local branch based on `main`. Implement, build, debug and benchmark synchronous training on the actual RTX 5060 and RTX 3060 in this machine. Deliver a working backend, trainer, schedule runner, tests and launch commands. Keep working through failures. You may run short tests and disposable benchmarks. Leave the full training job stopped. Do not push commits, publish data, install drivers or change system settings.
 
 ## Establish a baseline
 
