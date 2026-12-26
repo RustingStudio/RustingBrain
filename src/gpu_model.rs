@@ -3720,7 +3720,15 @@ fn forward_routed(
             )?;
             masses.push(mass);
             // `hidden += g * output` on the active rows; `g` is zero elsewhere.
-            gpu.scatter_scaled(&mut hidden, &output, &rows_of, &scale, rows, d_model)?;
+            if pass == 0 && model.config.direct_first() {
+                hidden = gpu
+                    .context
+                    .stream
+                    .clone_dtod(&output)
+                    .map_err(cuda_err("first pass"))?;
+            } else {
+                gpu.scatter_scaled(&mut hidden, &output, &rows_of, &scale, rows, d_model)?;
+            }
             (Some(stack), Some(output))
         } else if read_only.is_empty() {
             // No token takes the pass: its states skip the chunk.
@@ -6266,7 +6274,15 @@ fn causal_targets(batch: &TokenBatch, vocab: usize) -> Result<Vec<i32>, NetworkE
                 vocab_size: vocab,
             });
         }
-        targets[row] = id as i32;
+        let tag = batch.pair_tags.get(row).copied().unwrap_or(0);
+        if tag != 0 {
+            // A sequence pair must fit in one head chunk in both precisions.
+            assert!(
+                matches!(vocab, 8192 | 16384)
+                    && batch.rows() <= head_chunk_rows(batch.rows(), vocab, 4)
+            );
+        }
+        targets[row] = id as i32 + tag * vocab as i32;
     }
     Ok(targets)
 }
@@ -6992,7 +7008,11 @@ fn decode_routed_blocks(
                 output = run(kv, layer, output, &active_valid, frozen.as_ref())?;
             }
             let output = gpu.matrix(&output, rows, d_model)?;
-            crate::transformer::gate_into(&mut host, &output, &active, &gates, shift);
+            if pass == 0 && model.config.direct_first() {
+                host = output;
+            } else {
+                crate::transformer::gate_into(&mut host, &output, &active, &gates, shift);
+            }
             for (count, _) in taken.iter_mut().zip(&active).filter(|(_, a)| **a) {
                 *count += 1;
             }
@@ -7562,6 +7582,19 @@ fn backward_routed(
     let alpha = model.config.mor.as_ref().expect("depth routing").alpha;
     let (rows, d_model) = (routed.prelude.rows, model.config.d_model);
     for (pass, depth) in routed.passes.iter().enumerate().rev() {
+        if pass == 0 && model.config.direct_first() {
+            let Some(stack) = &depth.stack else { continue };
+            grad = backward_stack(
+                gpu,
+                &mut model.blocks,
+                stack,
+                grad,
+                None,
+                grad_norms,
+                grad_memory.as_deref_mut(),
+            )?;
+            continue;
+        }
         let mut grad_logits = depth.aux_grad.clone();
         let mut grad_input = match (&depth.stack, &depth.output) {
             (Some(stack), Some(output)) => {

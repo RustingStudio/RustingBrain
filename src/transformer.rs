@@ -335,6 +335,15 @@ fn one_moe_pass() -> usize {
 }
 
 impl TransformerConfig {
+    // SparkV1.2 uses the stack's own residuals on its mandatory pass.
+    // The 8K model and the routed expert pilot retain their original gates.
+    pub(crate) fn direct_first(&self) -> bool {
+        cfg!(feature = "spark12")
+            && self.vocab_size == 16_384
+            && self.moe_layers.is_empty()
+            && self.mor.is_some()
+    }
+
     /// Shapes of the parameters [`LmFeatures`] adds, in the order
     /// [`TransformerLm::extras`] holds them: per layer the query and key
     /// gains, the gate and (from the second layer on) the value mix, then one
@@ -2090,14 +2099,20 @@ impl TransformerLm {
                         }
                         Matrix::new(hidden.rows, hidden.cols)
                     };
-                    let mut next = hidden.clone();
-                    gate_into(
-                        &mut next,
-                        &output,
-                        &selection.active,
-                        &gates,
-                        selection.shift,
-                    );
+                    // The shared stack already contains block residuals.
+                    let next = if pass == 0 && self.config.direct_first() {
+                        output.clone()
+                    } else {
+                        let mut next = hidden.clone();
+                        gate_into(
+                            &mut next,
+                            &output,
+                            &selection.active,
+                            &gates,
+                            selection.shift,
+                        );
+                        next
+                    };
                     depth.push(DepthPass {
                         input: hidden,
                         output,
@@ -2552,7 +2567,11 @@ impl TransformerLm {
                 }
                 start = end;
             }
-            gate_into(&mut hidden, &output, &active, &gates, shift);
+            if pass == 0 && self.config.direct_first() {
+                hidden = output;
+            } else {
+                gate_into(&mut hidden, &output, &active, &gates, shift);
+            }
             for (count, _) in passes.iter_mut().zip(&active).filter(|(_, a)| **a) {
                 *count += 1;
             }
@@ -3955,6 +3974,15 @@ impl TransformerLm {
         grad_memory: &mut Matrix,
     ) -> Result<Matrix, NetworkError> {
         let depth = &cache.depth[pass];
+        if pass == 0 && self.config.direct_first() {
+            return self.blocks_backward(
+                cache,
+                depth.blocks.clone(),
+                grad_output,
+                grad_memory,
+                &depth.read_only,
+            );
+        }
         let alpha = self.config.mor.as_ref().expect("depth routing").alpha;
         let mut grad_loop = Matrix::new(grad_output.rows, grad_output.cols);
         let mut grad_logits = depth.aux_grad.clone();

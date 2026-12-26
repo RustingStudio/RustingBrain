@@ -1,0 +1,23 @@
+[package]
+name = "spark-training"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "SparkV1.2 single-device training reference"
+
+[dependencies]
+rusting_brain = { path = "..", features = ["spark12"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+anyhow = "1"
+memmap2 = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+cuda = ["rusting_brain/cuda"]
+
+[profile.dev]
+debug = 0

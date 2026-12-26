@@ -1,0 +1,362 @@
+[
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 0,
+    "end_exclusive": 204800000,
+    "updates": 25000,
+    "step_before": 0,
+    "step_after": 25000
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 204800000,
+    "end_exclusive": 696320000,
+    "updates": 60000,
+    "step_before": 25000,
+    "step_after": 85000
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 0,
+    "end_exclusive": 24576000,
+    "updates": 3000,
+    "step_before": 85000,
+    "step_after": 88000
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 696320000,
+    "end_exclusive": 704512000,
+    "updates": 1000,
+    "step_before": 88000,
+    "step_after": 89000
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 24576000,
+    "end_exclusive": 49152000,
+    "updates": 3000,
+    "step_before": 89000,
+    "step_after": 92000
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 704512000,
+    "end_exclusive": 712704000,
+    "updates": 1000,
+    "step_before": 92000,
+    "step_after": 93000
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 49152000,
+    "end_exclusive": 73728000,
+    "updates": 3000,
+    "step_before": 93000,
+    "step_after": 96000
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 712704000,
+    "end_exclusive": 720896000,
+    "updates": 1000,
+    "step_before": 96000,
+    "step_after": 97000
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 73728000,
+    "end_exclusive": 98304000,
+    "updates": 3000,
+    "step_before": 97000,
+    "step_after": 100000
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 720896000,
+    "end_exclusive": 729088000,
+    "updates": 1000,
+    "step_before": 100000,
+    "step_after": 101000
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 0,
+    "end_exclusive": 9887744,
+    "updates": 1207,
+    "step_before": 101000,
+    "step_after": 102207
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 98304000,
+    "end_exclusive": 100761600,
+    "updates": 300,
+    "step_before": 102207,
+    "step_after": 102507
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 729088000,
+    "end_exclusive": 734003200,
+    "updates": 600,
+    "step_before": 102507,
+    "step_after": 103107
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 9887744,
+    "end_exclusive": 19775488,
+    "updates": 1207,
+    "step_before": 103107,
+    "step_after": 104314
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 100761600,
+    "end_exclusive": 103219200,
+    "updates": 300,
+    "step_before": 104314,
+    "step_after": 104614
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 734003200,
+    "end_exclusive": 738918400,
+    "updates": 600,
+    "step_before": 104614,
+    "step_after": 105214
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 19775488,
+    "end_exclusive": 29663232,
+    "updates": 1207,
+    "step_before": 105214,
+    "step_after": 106421
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 103219200,
+    "end_exclusive": 105676800,
+    "updates": 300,
+    "step_before": 106421,
+    "step_after": 106721
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 738918400,
+    "end_exclusive": 743833600,
+    "updates": 600,
+    "step_before": 106721,
+    "step_after": 107321
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 29663232,
+    "end_exclusive": 39550976,
+    "updates": 1207,
+    "step_before": 107321,
+    "step_after": 108528
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 105676800,
+    "end_exclusive": 108134400,
+    "updates": 300,
+    "step_before": 108528,
+    "step_after": 108828
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 743833600,
+    "end_exclusive": 748748800,
+    "updates": 600,
+    "step_before": 108828,
+    "step_after": 109428
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 39550976,
+    "end_exclusive": 49438720,
+    "updates": 1207,
+    "step_before": 109428,
+    "step_after": 110635
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 108134400,
+    "end_exclusive": 110592000,
+    "updates": 300,
+    "step_before": 110635,
+    "step_after": 110935
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 748748800,
+    "end_exclusive": 753664000,
+    "updates": 600,
+    "step_before": 110935,
+    "step_after": 111535
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 49438720,
+    "end_exclusive": 59326464,
+    "updates": 1207,
+    "step_before": 111535,
+    "step_after": 112742
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 110592000,
+    "end_exclusive": 113049600,
+    "updates": 300,
+    "step_before": 112742,
+    "step_after": 113042
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 753664000,
+    "end_exclusive": 758579200,
+    "updates": 600,
+    "step_before": 113042,
+    "step_after": 113642
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 59326464,
+    "end_exclusive": 69214208,
+    "updates": 1207,
+    "step_before": 113642,
+    "step_after": 114849
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 113049600,
+    "end_exclusive": 115507200,
+    "updates": 300,
+    "step_before": 114849,
+    "step_after": 115149
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 758579200,
+    "end_exclusive": 763494400,
+    "updates": 600,
+    "step_before": 115149,
+    "step_after": 115749
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 69214208,
+    "end_exclusive": 79101952,
+    "updates": 1207,
+    "step_before": 115749,
+    "step_after": 116956
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 115507200,
+    "end_exclusive": 117964800,
+    "updates": 300,
+    "step_before": 116956,
+    "step_after": 117256
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 763494400,
+    "end_exclusive": 768409600,
+    "updates": 600,
+    "step_before": 117256,
+    "step_after": 117856
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 79101952,
+    "end_exclusive": 88989696,
+    "updates": 1207,
+    "step_before": 117856,
+    "step_after": 119063
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 117964800,
+    "end_exclusive": 120422400,
+    "updates": 300,
+    "step_before": 119063,
+    "step_after": 119363
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 768409600,
+    "end_exclusive": 773324800,
+    "updates": 600,
+    "step_before": 119363,
+    "step_after": 119963
+  },
+  {
+    "input": "train-8192.u16",
+    "length": 8192,
+    "start_position": 88989696,
+    "end_exclusive": 98877440,
+    "updates": 1207,
+    "step_before": 119963,
+    "step_after": 121170
+  },
+  {
+    "input": "train-4096.u16",
+    "length": 4096,
+    "start_position": 120422400,
+    "end_exclusive": 122880000,
+    "updates": 300,
+    "step_before": 121170,
+    "step_after": 121470
+  },
+  {
+    "input": "train-2048.u16",
+    "length": 2048,
+    "start_position": 773324800,
+    "end_exclusive": 778240000,
+    "updates": 600,
+    "step_before": 121470,
+    "step_after": 122070
+  }
+]

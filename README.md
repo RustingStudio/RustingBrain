@@ -1,5 +1,7 @@
 # RustingBrain
 
+**SparkV1.2 development branch** · [Build and test the 200M trainer](spark/README.md) · [Two-GPU implementation brief](spark/MULTI_GPU.md)
+
 A deep-learning library in Rust, from a two-layer XOR network up to a
 300M-parameter transformer language model trained on one desktop GPU.
 

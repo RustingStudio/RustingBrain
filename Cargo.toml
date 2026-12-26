@@ -37,6 +37,8 @@ libloading = { version = "0.9", optional = true }
 metal = { version = "0.33", optional = true }
 
 [features]
+# The Spark trainer opts into the mandatory residual stack pass.
+spark12 = []
 default = []
 cuda = ["dep:cudarc", "dep:half"]
 # Compatibility aliases. Cargo features are additive, so selecting a concrete

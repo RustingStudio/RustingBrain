@@ -1062,11 +1062,94 @@ extern "C" __global__ void accumulate_bf16(float*acc,const bf16_t*in,int n){
 }
 
 #define CE_THREADS 256
+// One block owns the supervised spans of two adjacent sequences.
+// The first target carries the distance to the next answer, all other supervised rows are tagged
+// with vocab so their own blocks do nothing. No block writes another's logits.
+__device__ float seq_read(float v){return v;}
+__device__ float seq_read(bf16_t v){return bf16_to_f32(v);}
+__device__ void seq_write(float *p,float v){*p=v;}
+__device__ void seq_write(bf16_t *p,float v){*p=f32_to_bf16(v);}
+
+template<class T> __device__ void seq_pair(T *x,float *loss,const int *targets,
+    int start,int vocab,float inv,int tag) {
+  if(tag==1)return;
+  int stride=(tag-2)/2;
+  float weight=((tag-2)%2)*2.f;
+  int tid=threadIdx.x;
+  __shared__ float m[CE_THREADS],sum[CE_THREADS];
+  __shared__ float nll[2], factor;
+#ifdef MEAN_PAIR
+  __shared__ int lengths[2];
+  if(!tid)lengths[0]=lengths[1]=0;
+#endif
+  if(tid==0){nll[0]=0.f;nll[1]=0.f;}
+  __syncthreads();
+  // First compute summed NLL for each complete answer, then overwrite the
+  // logits with gradients of gold CE + weight * softplus(gold NLL - other NLL).
+  for(int pass=0;pass<2;++pass){
+    for(int side=0;side<2;++side){
+      for(int r=start+stride*side; targets[r]>=0; ++r){
+        T *row=x+(size_t)r*vocab;
+        int label=targets[r]%vocab;
+        float hi=-3.e38f,acc=0.f;
+        for(int c=tid;c<vocab;c+=CE_THREADS){
+          float v=seq_read(row[c]);
+          if(v>hi){acc=acc*__expf(hi-v)+1.f;hi=v;}
+          else acc+=__expf(v-hi);
+        }
+        m[tid]=hi;sum[tid]=acc;
+        __syncthreads();
+        for(int s=CE_THREADS/2;s;s>>=1){
+          if(tid<s){
+            float a=m[tid],b=m[tid+s],mx=fmaxf(a,b);
+            sum[tid]=sum[tid]*__expf(a-mx)+sum[tid+s]*__expf(b-mx);
+            m[tid]=mx;
+          }
+          __syncthreads();
+        }
+        if(!pass){
+#ifdef MEAN_PAIR
+          if(!tid)++lengths[side];
+#endif
+          if(tid==0)nll[side]+=m[0]+logf(sum[0])-seq_read(row[label]);
+        }else{
+#ifdef MEAN_PAIR
+          float term=factor/lengths[side];
+          float scale=inv*(side?-term:1.f+term);
+#else
+          float scale=inv*(side?-factor:1.f+factor);
+#endif
+          for(int c=tid;c<vocab;c+=CE_THREADS){
+            float p=__expf(seq_read(row[c])-m[0])/sum[0];
+            seq_write(row+c,scale*(p-(c==label)));
+          }
+        }
+        __syncthreads();
+      }
+    }
+    if(!pass && !tid){
+#ifdef MEAN_PAIR
+      // Compare per-token losses. Cap the slope per token by using the shorter span.
+      float span=fminf(lengths[0],lengths[1]);
+      float temp=fminf(6.f,span);
+      float d=temp*(nll[0]/lengths[0]-nll[1]/lengths[1]);
+      weight*=span/temp;
+      factor=weight*temp/(1.f+expf(-d));
+#else
+      float d=nll[0]-nll[1];
+      factor=weight/(1.f+expf(-d));
+#endif
+      atomicAdd(loss,nll[0]+weight*(fmaxf(d,0.f)+log1pf(expf(-fabsf(d)))));
+    }
+    __syncthreads();
+  }
+}
 extern "C" __global__ void ce_loss_grad(float*x,float*loss,const int*target,int rows,int vocab,float inv_predicted,float z_weight){
   int r=blockIdx.x;if(r>=rows)return;
   float*row=x+(size_t)r*vocab;
   int tid=threadIdx.x;
   int t=target[r];
+  if(t>=vocab){seq_pair(x,loss,target,r,vocab,inv_predicted,t/vocab);return;}
   if(t<0){for(int c=tid;c<vocab;c+=CE_THREADS)row[c]=0.f;return;}
   // The running (max, sum) pair of the online softmax: one read pass over the
   // row instead of a max pass followed by a sum pass. At this vocabulary the
@@ -1107,6 +1190,7 @@ extern "C" __global__ void ce_loss_grad_bf16(bf16_t*x,float*loss,const int*targe
   bf16_t*row=x+(size_t)r*vocab;
   int tid=threadIdx.x;
   int t=target[r];
+  if(t>=vocab){seq_pair(x,loss,target,r,vocab,inv_predicted,t/vocab);return;}
   if(t<0){for(int c=tid;c<vocab;c+=CE_THREADS)row[c]=(bf16_t)0;return;}
   // The running (max, sum) pair of the online softmax: one read pass over the
   // row instead of a max pass followed by a sum pass. At this vocabulary the

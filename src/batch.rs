@@ -25,6 +25,7 @@ pub struct TokenBatch {
     seq_len: usize,
     valid: Vec<bool>,
     supervised: Option<Vec<bool>>,
+    pub(crate) pair_tags: Vec<i32>,
 }
 
 impl TokenBatch {
@@ -59,6 +60,7 @@ impl TokenBatch {
             seq_len,
             valid,
             supervised: None,
+            pair_tags: Vec::new(),
         })
     }
 
