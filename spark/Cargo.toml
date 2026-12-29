@@ -1,5 +1,6 @@
 [package]
 name = "spark-training"
+default-run = "pretrain"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -21,3 +22,8 @@ cuda = ["rusting_brain/cuda"]
 
 [profile.dev]
 debug = 0
+
+[[bin]]
+name = "fit500"
+path = "src/bin/fit500/main.rs"
+required-features = ["cuda"]

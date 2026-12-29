@@ -1,4 +1,8 @@
-# SparkV1.2 · 200M
+# SparkV1.2
+
+[500M CUDA trainer and throughput comparison](FIT500.md) · [200M reference](#200m-reference)
+
+## 200M reference
 
 This repository contains a single-device pretraining reference and the complete RustingBrain 6.1 source it builds against. The trainer uses a local Cargo path. The model weights, training corpus and optimizer state stay outside Git.
 

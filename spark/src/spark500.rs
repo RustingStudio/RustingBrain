@@ -1,0 +1,208 @@
+//! Single-device SparkV1.2 500M training configuration and fragment batching.
+#[cfg(test)]
+use rusting_brain::TokenBatch;
+use rusting_brain::{
+    ExitedRows, GateForm, LoopConfig, MixerKind::*, MlaConfig, MorConfig, NgramMemoryConfig,
+    TransformerConfig, gated_delta::GatedDeltaConfig,
+};
+
+pub const CORE_PARAMS: usize = 496_790_600;
+pub const LOOKUP_VALUES: usize = 300_004_992;
+
+/// The spark12 Cargo feature enables a direct mandatory first pass.
+pub fn config() -> TransformerConfig {
+    let mut c = TransformerConfig::default();
+    let mut g = GatedDeltaConfig::default();
+    g.n_heads = 10;
+    g.key_dim = 64;
+    g.value_dim = 128;
+    g.gate_rank = 32;
+    c.gated_delta = Some(g);
+    c.d_model = 1280;
+    c.d_ff = 3968;
+    c.vocab_size = 16_384;
+    c.tie_embeddings = true;
+    c.n_layers = 24;
+    c.mixers = vec![
+        GatedDelta, Attention, Mla, GatedDelta, Attention, GatedDelta, Mla, Attention, GatedDelta,
+        Mla, GatedDelta, Attention, GatedDelta, Attention, Mla, GatedDelta, Attention, GatedDelta,
+        Attention, Mla, GatedDelta, Attention, GatedDelta, Mla,
+    ];
+    c.n_heads = 20;
+    c.n_kv_heads = 5;
+    c.head_dim = 64;
+    c.attention_window = Some(2048);
+    c.max_seq_len = 65_536;
+    c.rope_base = 500_000.;
+    c.mla = Some(MlaConfig::new(10, 64, 64, 128, 320));
+    c.moe_layers = vec![];
+    c.looping = Some(LoopConfig {
+        start: 10,
+        len: 4,
+        count: 2,
+    });
+    c.mor = Some(MorConfig {
+        shares: vec![0.5],
+        threshold_momentum: 0.99,
+        aux_weight: 0.,
+        alpha: 0.1,
+        exited: ExitedRows::Visible,
+        gate: GateForm::Plain,
+    });
+    c.ngram_memory = Some(NgramMemoryConfig {
+        orders: vec![2, 3],
+        heads: 4,
+        rows: 2_343_750,
+        width: 16,
+        pad_id: 16_379,
+        seed: 0,
+        fuse_before: vec![2, 10],
+    });
+    c
+}
+
+#[test]
+fn architecture_contract() {
+    let c = config();
+    c.validate().unwrap();
+    let counts = c.parameter_counts();
+    assert_eq!((counts.total, counts.active), (CORE_PARAMS, CORE_PARAMS));
+    assert_eq!(c.attention_window, Some(2048));
+    let global: Vec<_> = c
+        .mixers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (*m == Mla).then_some(i))
+        .collect();
+    assert_eq!(global, [2, 6, 9, 14, 19, 23]);
+    assert_eq!(
+        c.schedule(),
+        [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            20, 21, 22, 23
+        ]
+    );
+    let spec = c.ngram_memory.unwrap();
+    assert_eq!(spec.fuse_before, [2, 10]);
+    let width = spec.width;
+    let memory = rusting_brain::NgramMemory::new(spec, c.vocab_size).unwrap();
+    assert_eq!(memory.total_rows() * width, LOOKUP_VALUES);
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, clap::ValueEnum)]
+pub enum Execution {
+    /// One fragment per forward, recompute all blocks.
+    Serial,
+    /// Keep fragment order and cache more activations for shorter inputs.
+    Adaptive,
+    /// Group nearby lengths within one update and use adaptive checkpointing.
+    Grouped,
+}
+
+/// Keep each fragment in its own sequence. A batch pays for its longest
+/// sequence on every row, so trade padding against the cost of a new launch.
+pub fn groups(docs: &[Vec<u32>], mode: Execution) -> Vec<Vec<&[u32]>> {
+    let mut seq: Vec<_> = docs
+        .iter()
+        .filter(|x| x.len() > 1)
+        .map(Vec::as_slice)
+        .collect();
+    if mode != Execution::Grouped {
+        return seq.into_iter().map(|x| vec![x]).collect();
+    }
+    seq.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    // Estimate a separate launch in equivalent padded token positions.
+    const LAUNCH_COST: usize = 145;
+    const MAX_GROUP_ROWS: usize = 1536;
+    let n = seq.len();
+    let mut cost = vec![0; n + 1];
+    let mut next = vec![0; n];
+    for i in (0..n).rev() {
+        let width = seq[i].len();
+        let limit = (MAX_GROUP_ROWS / width).max(1).min(n - i);
+        let (price, j) = (i + 1..=i + limit)
+            .map(|j| (LAUNCH_COST + width * (j - i) + cost[j], j))
+            .min()
+            .unwrap();
+        cost[i] = price;
+        next[i] = j;
+    }
+    let mut result = vec![];
+    let mut i = 0;
+    while i < n {
+        result.push(seq[i..next[i]].to_vec());
+        i = next[i];
+    }
+    result
+}
+
+/// Long sequences keep the original recomputation policy.
+pub fn checkpoint_count(mode: Execution, rows: usize) -> usize {
+    if mode == Execution::Serial {
+        return 24;
+    }
+    match rows {
+        0..=896 => 0,
+        897..=1152 => 4,
+        1153..=1536 => 9,
+        1537..=2048 => 14,
+        _ => 24,
+    }
+}
+
+#[test]
+fn preserve_fragment_boundaries() {
+    // Every fragment has a distinct marker, including two with equal lengths.
+    let docs: Vec<_> = [2, 1, 21, 255, 257, 21, 2048, 3, 900, 896, 16, 1537]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| vec![i as u32; n])
+        .collect();
+    for mode in [Execution::Serial, Execution::Adaptive, Execution::Grouped] {
+        let batches = groups(&docs, mode);
+        let mut seen = Vec::new();
+        let mut count = 0;
+        for sequences in &batches {
+            let b = TokenBatch::new(sequences).unwrap();
+            assert!(b.rows() <= 1536 || b.batch() == 1);
+            count += b.predicted();
+            for (padded, &length) in b.ids().chunks(b.seq_len()).zip(b.lengths()) {
+                let id = padded[0] as usize;
+                assert_eq!(&padded[..length], docs[id]);
+                seen.push(id);
+            }
+        }
+        if mode == Execution::Grouped {
+            assert!(batches.len() < seen.len());
+            seen.sort_unstable();
+        } else {
+            assert_eq!(batches.len(), seen.len());
+        }
+        assert_eq!(
+            seen,
+            (0..docs.len())
+                .filter(|&i| docs[i].len() > 1)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(count, docs.iter().map(|d| d.len() - 1).sum::<usize>());
+    }
+}
+
+#[test]
+fn long_windows_keep_original_memory_policy() {
+    for mode in [Execution::Serial, Execution::Adaptive, Execution::Grouped] {
+        for width in [4096, 8192] {
+            let docs = vec![vec![1; width]; 16_384 / width];
+            let batches = groups(&docs, mode);
+            assert_eq!(batches.len(), docs.len());
+            assert_eq!(checkpoint_count(mode, width), 24);
+        }
+    }
+    for i in 1..=2048 {
+        assert_eq!(checkpoint_count(Execution::Serial, i), 24);
+        assert!(
+            checkpoint_count(Execution::Adaptive, i)
+                <= checkpoint_count(Execution::Adaptive, i + 1)
+        );
+    }
+}

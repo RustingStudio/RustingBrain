@@ -5652,7 +5652,8 @@ pub(crate) fn backward(
 /// full logits for batch 1024 do not fit in 12 GiB, one chunk always does.
 ///
 /// Returns the mean language-modelling loss and the summed auxiliary losses,
-/// the LM head's z-loss among them.
+/// the LM head's z-loss among them. The LM and z gradients use
+/// `gradient_targets` so fragments can share an update-wide denominator.
 pub(crate) fn train_step(
     model: &mut TransformerLm,
     context: &Arc<GpuContext>,
@@ -5660,6 +5661,7 @@ pub(crate) fn train_step(
     mtp: bool,
     memory: Option<&Matrix>,
     carry: Option<&mut [Vec<MixerState>]>,
+    gradient_targets: usize,
 ) -> Result<(f32, f32, f32, Matrix), NetworkError> {
     let vocab = model.embedding.vocab_size();
     let predicted = batch.predicted();
@@ -5715,7 +5717,7 @@ pub(crate) fn train_step(
             &cache.final_output,
             &targets,
             &mut loss,
-            1.0 / predicted as f32,
+            1.0 / gradient_targets as f32,
             z_loss,
         )?;
         let mut grad_depths = Vec::new();
