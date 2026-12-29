@@ -232,16 +232,18 @@ impl<'a> Gdn<'a> {
             });
             b.launch(cfg(n))
                 .map_err(cuda_err("gdn_conv_silu_backward"))?;
-            let mut b = self
-                .gpu
-                .context
-                .stream
-                .launch_builder(&self.kernels.conv_taps_backward);
+            let striped = ntaps == 4 && rows >= 256;
+            let (kernel, launch) = if striped {
+                (&self.kernels.conv_taps4, blocks(channels.div_ceil(32), 0))
+            } else {
+                (&self.kernels.conv_taps_backward, cfg(channels * ntaps))
+            };
+            let mut b = self.gpu.context.stream.launch_builder(kernel);
             b.arg(grad_taps).arg(grad_act).arg(conv).arg(pre);
             dims.iter().for_each(|d| {
                 b.arg(d);
             });
-            b.launch(cfg(channels * ntaps))
+            b.launch(launch)
                 .map_err(cuda_err("gdn_conv_taps_backward"))?;
         }
         Ok(grad_pre)
@@ -633,7 +635,8 @@ impl<'a> Gdn<'a> {
         NetworkError,
     > {
         let c = shape.chunk;
-        let shared = (c * c + 2 * c) * 4;
+        // The 64-row kernel uses a separate shared inverse for independent columns.
+        let shared = (c * c + 2 * c + if c == 64 { 64 * 64 } else { 0 }) * 4;
         if shared > SHARED_LIMIT {
             return Err(NetworkError::UnsupportedCuda(format!(
                 "a Gated DeltaNet chunk of {c} rows needs {shared} bytes of shared memory"
