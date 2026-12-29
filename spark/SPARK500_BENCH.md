@@ -39,6 +39,8 @@ Only `spark500` and `pretrain --spark500` opt in through this variable. Supporte
 
 The E4M3 kernels measure each operand's current maximum on device and round with finite saturation. cuBLASLt accumulates into FP32 with fast accumulation disabled. Backward packs the output gradient into both layouts once and writes each weight band directly to the parameter gradient with the correct accumulation factor. The optimizer still uses master FP32 weights. Gated DeltaNet keeps its recurrence in the original precision. Its 64-row preparation reuses spare space in the masked triangle to carry the inverse into backward.
 
+On SM 12.0, the Gated DeltaNet scan, reverse scan and backward kernels specialize for 10 heads, 64 keys and 128 values per head and complete 64-row chunks. Both scans use 16-column tiles. Row masks still apply. Other shapes, partial chunks and other GPU architectures use the general kernels.
+
 The optional Adam8 map squares unsigned second-moment codebook levels so very small second moments have more range. The default encoding is unchanged. The original encoding exceeded the mixed single-vs-dual weight tolerance on a heterogeneous test. Use the revised map for that comparison. Record the precision and optimizer flags with any experiment and keep them fixed across resume. The legacy checkpoint does not encode these settings. No convergence or long-run stability claim follows from a short timing run.
 
 ## Tests

@@ -2166,19 +2166,25 @@ mod tests {
             return;
         };
         let gdn = Gdn::new(&context).unwrap();
-        for conv_size in [4, 0] {
+        // The last case exercises the full-chunk SM 12.0 specialization
+        // with both live and masked rows in the final chunk.
+        for (conv_size, n_heads, key_dim, value_dim, seq_len) in [
+            (4, 2, 8, 12, 150),
+            (0, 2, 8, 12, 150),
+            (4, 10, 64, 128, 128),
+        ] {
             let config = GatedDeltaConfig {
-                n_heads: 2,
-                key_dim: 8,
-                value_dim: 12,
+                n_heads,
+                key_dim,
+                value_dim,
                 conv_size,
                 gate_rank: 4,
                 chunk: 64,
             };
             let d_model = 16;
             let mut layer = GatedDeltaNet::new(&config, d_model, &mut StdRng::seed_from_u64(6));
-            layer.decay_bias.value.data = vec![0.5, -1.0];
-            let (seq_len, rows) = (150, 300);
+            layer.decay_bias.value.data = [0.5, -1.0].repeat(n_heads / 2);
+            let rows = seq_len * 2;
             let valid: Vec<bool> = (0..rows).map(|r| r < rows - 20).collect();
             let layout = Layout {
                 seq_len: Some(seq_len),
