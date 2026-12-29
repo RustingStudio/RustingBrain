@@ -54,4 +54,4 @@ Remove-Item Env:SPARK_SMALL_BUCKETS,Env:SPARK_ADAM8_RMS -ErrorAction SilentlyCon
 cargo test --locked --release --features cuda,spark12 --lib gpu_gated_delta::tests -- --test-threads=1
 ```
 
-The ignored CUDA tests require two devices. The tiny model exercises masking, uneven splits, repeated rows, all MTP depths, full replica checksums, restart, nonfinite rollback and worker errors. The FP8 verifier checks six production matrix shapes and the fused backward paths with distinct scales, signed weights, overwrite and accumulation.
+The ignored CUDA tests require two devices. The tiny model exercises masking, uneven splits, repeated rows, all MTP depths, full replica checksums, restart, nonfinite rollback and worker errors. The FP8 verifier checks the six matrix products at 2,048 and 1,056 rows. The latter leaves a half-full 64-row tile in the fused backward packer. Both cases check distinct scales, signed weights, overwrite and accumulation.

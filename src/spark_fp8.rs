@@ -29,7 +29,7 @@ __device__ __forceinline__ unsigned short round8(unsigned short a,unsigned short
  asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(q) : "f"(y),"f"(x));
  return q;
 }
-// A backward pass needs dY in two layouts. One 32x32 tile converts it
+// A backward pass needs dY in two layouts. One 64x64 tile converts it
 // once, writes the row-major operand for dX and transposes in shared
 // memory for dW. Both consumers see exactly the same bytes and scale.
 extern "C" __global__ void pack_dy8(const unsigned short* src, unsigned short* plain,
@@ -39,21 +39,33 @@ extern "C" __global__ void pack_dy8(const unsigned short* src, unsigned short* p
  float amax=__uint_as_float(raw<<16);
  float scale=raw>=32640u?__uint_as_float(0x7fc00000u):fmaxf(amax*(1.f/448.f),1e-30f);
  if(blockIdx.x==0&&threadIdx.x==0){ scales[1]=scale; atomicMax(history+1,raw); }
- __shared__ unsigned char tile[32][36];
+ // Each lane converts a 4x4 block, then transposes its bytes with
+ // register permutes. The padded shared stride reduces bank conflicts.
+ // Both projection widths are multiples of 64. A final half tile has
+ // inactive source rows, but every lane must reach the barrier.
+ __shared__ unsigned tile[64][17];
  int tx=threadIdx.x&15, ty=threadIdx.x>>4;
- int r=blockIdx.x/(cols/32)*32, c=blockIdx.x%(cols/32)*32;
+ int r=blockIdx.x/(cols/64)*64, c=blockIdx.x%(cols/64)*64;
+ unsigned v[4];
  #pragma unroll
- for(int j=0;j<32;j+=16){
-    int index=((r+ty+j)*cols+c)/2+tx;
-    unsigned x=((const unsigned*)src)[index];
-    unsigned short q=round8(x,x>>16,1.f/scale);
-    plain[index]=q;
-    tile[ty+j][tx*2]=q;tile[ty+j][tx*2+1]=q>>8;
+ for(int j=0;j<4;j++){
+    int index=((r+ty*4+j)*cols+c)/4+tx;
+    if(r+ty*4>=rows){v[j]=0;continue;}
+    uint2 x=((const uint2*)src)[index];
+    v[j]=round8(x.x,x.x>>16,1.f/scale)|((unsigned)round8(x.y,x.y>>16,1.f/scale)<<16);
+    ((unsigned*)plain)[index]=v[j];
+ }
+ #pragma unroll
+ for(int j=0;j<4;j++){
+    unsigned lo=__byte_perm(v[0],v[1],(j+4)*16+j);
+    unsigned hi=__byte_perm(v[2],v[3],(j+4)*16+j);
+    tile[tx*4+j][ty]=__byte_perm(lo,hi,0x5410);
  }
  __syncthreads();
+ if(r+tx*4>=rows)return;
  #pragma unroll
- for(int j=0;j<32;j+=16)
-    transposed[((c+ty+j)*rows+r)/2+tx]=tile[tx*2][ty+j]|(tile[tx*2+1][ty+j]<<8);
+ for(int j=0;j<4;j++)
+   ((unsigned*)transposed)[((c+ty*4+j)*rows+r)/4+tx]=tile[ty*4+j][tx];
 }
 // A and B have independent current tensor scales. The last two slots
 // retain high-water observations across the entire run for the audit.
@@ -403,7 +415,7 @@ impl Engine {
                         .arg(&(r as i32))
                         .arg(&(c as i32))
                         .launch(LaunchConfig {
-                            grid_dim: ((r * c / 1024) as u32, 1, 1),
+                            grid_dim: ((r.div_ceil(64) * (c / 64)) as u32, 1, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
@@ -670,8 +682,14 @@ pub fn verify_products() -> Result<(), NetworkError> {
         }
         stream.clone_htod(&v).map_err(cuda_err("probe input"))
     };
-    let r = 2048;
-    for (units, cols) in [(7936, 1280), (1280, 3968)] {
+    // At 1056 rows the final 64-row tile is only half full. Exercise
+    // both layouts, including the last row, for both projections.
+    for (r, units, cols) in [
+        (2048, 7936, 1280),
+        (2048, 1280, 3968),
+        (1056, 7936, 1280),
+        (1056, 1280, 3968),
+    ] {
         for (kind, (m, n, k)) in [(units, r, cols), (cols, r, units), (cols, units, r)]
             .into_iter()
             .enumerate()
@@ -735,7 +753,12 @@ pub fn verify_products() -> Result<(), NetworkError> {
             )?);
             let got = stream.clone_dtoh(&dx).map_err(cuda_err("fused dx"))?;
             for sample in 0..257usize {
-                let (i, j) = (sample * 541 % cols, sample * 827 % r);
+                let i = sample * 541 % cols;
+                let j = if sample == 256 {
+                    r - 1
+                } else {
+                    sample * 827 % r
+                };
                 let expect = (0..units)
                     .map(|p| val(p * cols + i, 0) * val(j * units + p, 1))
                     .sum::<f32>();
@@ -757,7 +780,7 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 }
             }
         }
-        println!("FP8 fused backward {units} x {cols} passed overwrite and accumulation");
+        println!("FP8 fused backward {units} x {cols} rows={r} passed overwrite and accumulation");
     }
     finish();
     Ok(())
