@@ -23,6 +23,7 @@ pub struct Placement {
 struct Replica {
     model: TransformerLm,
     buffer: Option<GradientBuffer>,
+    spare: Option<GradientBuffer>,
     #[cfg(feature = "nccl")]
     comm: Option<multi_gpu::nccl::Comm>,
 }
@@ -32,7 +33,12 @@ impl Replica {
         self.model.set_checkpoint(0..placement.blocks);
         if let Some(_id) = placement.device {
             #[cfg(feature = "cuda")]
-            self.model.to_cuda(_id, placement.budget)?;
+            {
+                self.model.to_cuda(_id, placement.budget)?;
+                for p in self.model.params_mut() {
+                    p.release_device_shadows();
+                }
+            }
             #[cfg(not(feature = "cuda"))]
             anyhow::bail!("CUDA feature required");
         }
@@ -40,7 +46,8 @@ impl Replica {
         Ok(())
     }
 
-    fn backward(&mut self, work: Vec<Micro>) -> Result<Local> {
+    fn backward(&mut self, work: Vec<Micro>, totals: Vec<usize>) -> Result<Local> {
+        let start = Instant::now();
         self.model.zero_grad();
         let mut local = Local::default();
         for Micro {
@@ -54,8 +61,15 @@ impl Replica {
             if local.unit != 0 {
                 multi_gpu::rescale(&mut self.model, local.unit as f32 / n as f32)?;
             }
-            let (loss, mut grad, stats) =
-                self.model.accumulate_window_gradients(&batch, &values)?;
+            let (loss, mut grad, stats) = self
+                .model
+                .accumulate_global_window(&batch, &values, &totals)?;
+            ensure!(
+                loss.auxiliary_loss.is_finite() && loss.mtp_loss.is_finite(),
+                "nonfinite auxiliary loss"
+            );
+            local.mtp += loss.mtp_loss as f64 * n as f64;
+            local.aux += loss.auxiliary_loss as f64 * n as f64;
             local.loss += loss.lm_loss as f64 * n as f64;
             local.predicted += n;
             local.unit = n;
@@ -70,6 +84,7 @@ impl Replica {
             local.sparse.push((rows, grad));
         }
         multi_gpu::synchronize(&self.model)?;
+        local.compute = start.elapsed();
         Ok(local)
     }
 }
@@ -82,6 +97,9 @@ struct Micro {
 
 #[derive(Default)]
 struct Local {
+    compute: Duration,
+    mtp: f64,
+    aux: f64,
     loss: f64,
     predicted: usize,
     unit: usize,
@@ -120,6 +138,7 @@ impl Worker {
                 let mut replica = Replica {
                     model,
                     buffer: None,
+                    spare: None,
                     #[cfg(feature = "nccl")]
                     comm: None,
                 };
@@ -173,6 +192,11 @@ pub struct Team {
     stale: bool,
     failed: bool,
     step: usize,
+    depth: usize,
+    lookup_floor: f32,
+    pub audit: bool,
+    duplex: bool,
+    pub samples: Vec<f32>,
     #[cfg(test)]
     inject: Option<usize>,
     #[cfg(test)]
@@ -183,6 +207,11 @@ pub struct Team {
 
 #[derive(Debug)]
 pub struct Report {
+    pub compute: [Duration; 2],
+    pub optimizer: Duration,
+    pub mtp: f64,
+    pub aux: f64,
+    pub targets: Vec<usize>,
     pub loss: f64,
     /// Actual prediction counts returned by the two backward passes.
     pub predicted: [usize; 2],
@@ -226,6 +255,7 @@ impl Team {
                     && placements[0].device.is_some()),
             "NCCL requires two GPUs and --features nccl"
         );
+        let depth = model.config.mtp.as_ref().map_or(0, |h| h.depth);
         let step = model.optimizer_step();
         let count = multi_gpu::inventory(&mut model)
             .iter()
@@ -246,6 +276,14 @@ impl Team {
             stale: false,
             failed: false,
             step,
+            depth,
+            lookup_floor: 0.,
+            audit: false,
+            duplex: cfg!(feature = "cuda")
+                && !nccl
+                && placements[0].device.is_some()
+                && std::env::var_os("SPARK_DUPLEX").is_some(),
+            samples: vec![],
             #[cfg(test)]
             inject: None,
             #[cfg(test)]
@@ -255,7 +293,11 @@ impl Team {
         };
         if placements.len() == 2 {
             team.verify()?;
-            team.both(move |_, r| {
+            let duplex = team.duplex;
+            team.both(move |rank, r| {
+                if duplex && rank == 0 {
+                    r.spare = Some(GradientBuffer::new(&mut r.model, false)?);
+                }
                 r.buffer = Some(GradientBuffer::new(&mut r.model, nccl)?);
                 Ok(())
             })?;
@@ -320,7 +362,11 @@ impl Team {
     }
 
     pub fn evaluate(&self, batch: TokenBatch, values: Matrix) -> Result<f32> {
-        self.primary(move |m| Ok(m.evaluate_memory(&batch, &values)?.lm_loss))
+        self.primary(move |m| Ok(m.validation_lm(&batch, &values)?))
+    }
+
+    pub fn set_lookup_floor(&mut self, floor: f32) {
+        self.lookup_floor = floor;
     }
 
     pub fn step(&self) -> usize {
@@ -360,8 +406,20 @@ impl Team {
         rate: f32,
         clip: f32,
     ) -> Result<Report> {
+        self.update_masked(memory, windows, None, first, rate, clip)
+    }
+
+    pub fn update_masked(
+        &mut self,
+        memory: &mut NgramMemory,
+        windows: &[Vec<u32>],
+        masks: Option<&[Vec<bool>]>,
+        first: usize,
+        rate: f32,
+        clip: f32,
+    ) -> Result<Report> {
         ensure!(!self.failed, "restart from the last complete generation");
-        let result = self.try_update(memory, windows, first, rate, clip);
+        let result = self.try_update(memory, windows, masks, first, rate, clip);
         if result.is_err() {
             memory.discard_gradients();
             self.failed = true;
@@ -373,6 +431,7 @@ impl Team {
         &mut self,
         memory: &mut NgramMemory,
         windows: &[Vec<u32>],
+        masks: Option<&[Vec<bool>]>,
         first: usize,
         rate: f32,
         clip: f32,
@@ -388,7 +447,9 @@ impl Team {
             "invalid window split"
         );
         ensure!(
-            windows.iter().all(|w| w.len() == windows[0].len())
+            windows.iter().all(|w| w.len() >= 2)
+                && masks.is_none_or(|m| m.len() == windows.len()
+                    && m.iter().zip(windows).all(|(m, w)| m.len() == w.len()))
                 && rate.is_finite()
                 && rate > 0.
                 && clip > 0.,
@@ -398,7 +459,17 @@ impl Team {
             self.resync()?;
         }
 
+        let mut totals = vec![0usize; self.depth + 1];
+        for (i, w) in windows.iter().enumerate() {
+            for (d, count) in totals.iter_mut().enumerate() {
+                *count += masks.map_or_else(
+                    || w.len().saturating_sub(d + 1),
+                    |m| m[i].iter().skip(d + 1).filter(|&&b| b).count(),
+                );
+            }
+        }
         let mut pending = Vec::new();
+        let mut offset = 0;
         let mut lookup = Duration::ZERO;
         for (rank, part) in [&windows[..first], &windows[first..]]
             .into_iter()
@@ -411,7 +482,18 @@ impl Team {
             let worker = &self.workers[rank];
             let mut work = Vec::new();
             for chunk in part.chunks(worker.placement.micro) {
-                let batch = TokenBatch::new(chunk)?;
+                let mut batch = TokenBatch::new(chunk)?;
+                if let Some(m) = masks {
+                    let mut flags = vec![false; batch.rows()];
+                    for (dst, src) in flags
+                        .chunks_mut(batch.seq_len())
+                        .zip(&m[offset..offset + chunk.len()])
+                    {
+                        dst[..src.len()].copy_from_slice(src);
+                    }
+                    batch = batch.with_loss_mask(&flags)?;
+                }
+                offset += chunk.len();
                 let (rows, values) = gather_memory(memory, &batch);
                 work.push(Micro {
                     batch,
@@ -422,14 +504,16 @@ impl Team {
             lookup += then.elapsed();
             #[cfg(test)]
             let fail = self.inject == Some(rank);
+            let counts = totals.clone();
             pending.push(worker.submit(move |r| {
                 #[cfg(test)]
                 ensure!(!fail, "deliberate worker failure");
-                r.backward(work)
+                r.backward(work, counts)
             })?);
         }
         let mut stats = Vec::new();
         let mut loss = 0.;
+        let (mut mtp, mut aux, mut compute) = (0., 0., [Duration::ZERO; 2]);
         let mut units = [0; 2];
         let mut counts = [0; 2];
         for (rank, rx) in pending.into_iter().enumerate() {
@@ -440,19 +524,24 @@ impl Team {
             }
             lookup += then.elapsed();
             loss += local.loss;
+            mtp += local.mtp;
+            aux += local.aux;
+            compute[rank] = local.compute;
             counts[rank] = local.predicted;
             units[rank] = local.unit;
             stats.extend(local.stats);
         }
         let predicted = counts.iter().sum::<usize>();
         ensure!(
-            predicted == windows.len() * (windows[0].len() - 1)
-                && counts[0] > 0
-                && (!dual || counts[1] > 0),
+            predicted == totals[0] && counts[0] > 0 && (!dual || counts[1] > 0),
             "worker prediction count mismatch"
         );
         ensure!(
-            loss.is_finite() && memory.gradients_finite() && stats.iter().all(|q| q.is_finite()),
+            loss.is_finite()
+                && mtp.is_finite()
+                && (self.depth == 0 || totals[1] == 0 || mtp > 0.)
+                && memory.gradients_finite()
+                && stats.iter().all(|q| q.is_finite()),
             "nonfinite loss, sparse gradient or router"
         );
         #[cfg(test)]
@@ -467,33 +556,66 @@ impl Team {
         let mut transfer = Duration::ZERO;
         let (norm, scale) = if dual {
             let nccl = self.nccl;
-            let [mut left, right] = self.both(move |rank, r| {
-                if nccl {
-                    multi_gpu::rescale(&mut r.model, factors[rank])?;
-                    #[cfg(feature = "nccl")]
-                    multi_gpu::nccl::sum(&mut r.model, r.comm.as_ref().unwrap())?;
+            let mut start = 0;
+            let mut previous: Option<Arc<GradientBuffer>> = None;
+            loop {
+                #[cfg(feature = "cuda")]
+                let pending = previous.clone();
+                let pull = Instant::now();
+                let [mut left, right] = self.both(move |rank, r| {
+                    if nccl && start == 0 {
+                        multi_gpu::rescale(&mut r.model, factors[rank])?;
+                        #[cfg(feature = "nccl")]
+                        multi_gpu::nccl::sum(&mut r.model, r.comm.as_ref().unwrap())?;
+                    }
+                    let mut buffer = r.buffer.take().unwrap();
+                    #[cfg(feature = "cuda")]
+                    if let Some(prev) = &pending {
+                        buffer.exchange(&mut r.model, start, prev)?;
+                        return Ok(buffer);
+                    }
+                    buffer.pull(&mut r.model, start)?;
+                    Ok(buffer)
+                })?;
+                transfer += pull.elapsed();
+                let next = left.next();
+                left.reduce(&right, if nccl { [1., 1.] } else { factors })?;
+                let reduced = Arc::new(left);
+                let recycled = previous
+                    .take()
+                    .map(Arc::try_unwrap)
+                    .transpose()
+                    .map_err(|_| anyhow!("previous bucket still borrowed"))?;
+                let ready = if self.duplex && next.is_some() {
+                    previous = Some(reduced);
+                    None
+                } else {
+                    let copy = reduced.clone();
+                    let then = Instant::now();
+                    self.both(move |_, r| copy.push(&mut r.model).map_err(Into::into))?;
+                    transfer += then.elapsed();
+                    Some(
+                        Arc::try_unwrap(reduced)
+                            .map_err(|_| anyhow!("gradient buffer still borrowed"))?,
+                    )
+                };
+                self.workers[0].call(move |r| {
+                    if recycled.is_some() {
+                        r.spare = recycled;
+                    }
+                    r.buffer = ready.or_else(|| r.spare.take());
+                    Ok(())
+                })?;
+                self.workers[1].call(move |r| {
+                    r.buffer = Some(right);
+                    Ok(())
+                })?;
+                if let Some(n) = next {
+                    start = n;
+                } else {
+                    break;
                 }
-                let mut buffer = r.buffer.take().unwrap();
-                buffer.pull(&mut r.model)?;
-                Ok(buffer)
-            })?;
-            transfer += begin_sync.elapsed();
-            left.reduce(&right, if nccl { [1., 1.] } else { factors })?;
-            let reduced = Arc::new(left);
-            let copy = reduced.clone();
-            let then = Instant::now();
-            self.both(move |_, r| copy.push(&mut r.model).map_err(Into::into))?;
-            transfer += then.elapsed();
-            let left =
-                Arc::try_unwrap(reduced).map_err(|_| anyhow!("gradient buffer still borrowed"))?;
-            self.workers[0].call(move |r| {
-                r.buffer = Some(left);
-                Ok(())
-            })?;
-            self.workers[1].call(move |r| {
-                r.buffer = Some(right);
-                Ok(())
-            })?;
+            }
             let [a, b] = self.both(|_, r| Ok(r.model.grad_norm()?))?;
             ensure!(
                 b.is_finite() && (a - b).abs() <= 1e-4 * a.max(1.),
@@ -518,12 +640,16 @@ impl Team {
                     .collect())
             })?;
         }
+        if self.audit {
+            self.samples = self.primary(move |m| Ok(multi_gpu::samples(m, true, scale)?))?;
+        }
         let sync = begin_sync.elapsed();
         let scale = if norm > clip {
             scale * (clip / norm)
         } else {
             scale
         };
+        let optimizing = Instant::now();
         let expected = self.step + 1;
         let commit = move |_: usize, r: &mut Replica| {
             let m = &mut r.model;
@@ -546,10 +672,49 @@ impl Team {
             self.workers[0].call(move |r| commit(0, r))?
         };
         let then = Instant::now();
-        memory.step(5. * rate)?;
+        let dense = optimizing.elapsed();
+        memory.step((5. * rate).max(self.lookup_floor))?;
+        let optimizer = dense + then.elapsed();
         lookup += then.elapsed();
+        if self.audit {
+            let w = if dual {
+                let [a, b] = self.both(|_, r| Ok(multi_gpu::samples(&mut r.model, false, 1.)?))?;
+                let e = a
+                    .iter()
+                    .zip(&b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                ensure!(e <= 1e-7, "replica weight disagreement {e}");
+                use sha2::{Digest, Sha256};
+                let hash = |v: &Vec<f32>| {
+                    let mut h = Sha256::new();
+                    for x in v {
+                        h.update(x.to_le_bytes());
+                    }
+                    format!("{:x}", h.finalize())
+                };
+                println!(
+                    "audit_step={expected} replica0={} replica1={} max_error={e}",
+                    hash(&a),
+                    hash(&b)
+                );
+                a
+            } else {
+                self.primary(|m| Ok(multi_gpu::samples(m, false, 1.)?))?
+            };
+            self.samples.extend(w);
+            ensure!(
+                self.samples.iter().all(|v| v.is_finite()),
+                "nonfinite audit"
+            );
+        }
         self.step = expected;
         Ok(Report {
+            mtp: mtp / predicted as f64,
+            aux: aux / predicted as f64,
+            targets: totals,
+            compute,
+            optimizer,
             loss: loss / predicted as f64,
             predicted: counts,
             norm,

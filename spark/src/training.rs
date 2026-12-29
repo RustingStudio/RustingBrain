@@ -14,10 +14,10 @@ pub struct Device {
     pub gpu: bool,
 
     #[arg(long, default_value_t = 0)]
-    gpu_device: usize,
+    pub gpu_device: usize,
 
     #[arg(long, default_value_t = 10_000)]
-    gpu_memory_budget_mib: usize,
+    pub gpu_memory_budget_mib: usize,
 
     /// Reduced precision on CUDA (TF32 GEMMs and a BF16 LM head).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -25,11 +25,11 @@ pub struct Device {
 
     /// Hold the Adam moments in 8 bits on CUDA (10 bytes per weight).
     #[arg(long)]
-    adam8: bool,
+    pub adam8: bool,
 
     /// Activation-checkpoint the first N distinct blocks on CUDA.
     #[arg(long, default_value_t = 0)]
-    checkpoint_blocks: usize,
+    pub checkpoint_blocks: usize,
 }
 
 impl Device {

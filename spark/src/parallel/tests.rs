@@ -333,3 +333,259 @@ fn two_cuda_devices() -> Result<()> {
     roundtrip([Some(0), Some(1)])?;
     failures([Some(0), Some(1)])
 }
+
+fn headed(mixed: bool, depth: usize) -> Result<(TransformerLm, NgramMemory)> {
+    let mut c = tiny();
+    if depth > 0 {
+        c.mtp = Some(rusting_brain::MtpConfig::new(depth, Attention, 0.1));
+    }
+    let mem = NgramMemory::new(c.ngram_memory.clone().unwrap(), c.vocab_size)?;
+    let mut m = TransformerLm::builder()
+        .config(c)
+        .optimizer(training::optimizer("adamw", 0.00015, 0.1, 0.95))
+        .seed(2020)
+        .z_loss(0.0001)
+        .mixed_precision(mixed)
+        .build()?;
+    m.set_8bit_optimizer_state(true)?;
+    Ok((m, mem))
+}
+fn digest(v: &[Vec<f32>; 3]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for x in v.iter().flatten() {
+        h.update(x.to_le_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    let mut e = 0.;
+    let mut s = 0.;
+    for (&x, &y) in a.iter().zip(b) {
+        e += f64::from(x - y).powi(2);
+        s += f64::from(x).powi(2);
+    }
+    (e / s.max(1e-30)).sqrt()
+}
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "two GPUs"]
+fn spark500_parity() -> Result<()> {
+    // Predeclared max absolute LM, MTP, relative gradient L2, weight,
+    // sparse and replica error. Tiny 16K tied vocabulary, Adam8, both fusions.
+    for (devices_a, devices_b, mixed, depth, n, limits) in [
+        (
+            vec![None],
+            vec![Some(0)],
+            false,
+            1,
+            1,
+            [0.0001, 0.0001, 0.001, 1e-6, 1e-5],
+        ),
+        (
+            vec![Some(0)],
+            vec![Some(1)],
+            false,
+            2,
+            1,
+            [0.0001, 0.0001, 0.001, 1e-6, 1e-5],
+        ),
+        (
+            vec![Some(0)],
+            vec![Some(0), Some(1)],
+            true,
+            1,
+            20,
+            [0.02, 0.02, 0.10, 0.0001, 0.0001],
+        ),
+        (
+            vec![Some(0)],
+            vec![Some(1), Some(0)],
+            true,
+            2,
+            3,
+            [0.02, 0.02, 0.10, 0.0001, 0.0001],
+        ),
+        (
+            vec![Some(0)],
+            vec![Some(0), Some(1)],
+            true,
+            0,
+            3,
+            [0.02, 0.02, 0.10, 0.0001, 0.0001],
+        ),
+    ] {
+        let (a, mut ma) = headed(mixed, depth)?;
+        let (b, mut mb) = headed(mixed, depth)?;
+        let mut single = team(a, &devices_a, 1)?;
+        let mut compare = team(b, &devices_b, 1)?;
+        for i in 0..n {
+            let mut x = data(0);
+            x[1] = x[0].clone();
+            x[2].truncate(7);
+            x[3].truncate(5);
+            for w in &mut x {
+                for id in w {
+                    *id = (*id + i as u32) % 23;
+                }
+            }
+            let masks: Vec<Vec<_>> = x
+                .iter()
+                .enumerate()
+                .map(|(k, w)| {
+                    (0..w.len())
+                        .map(|j| j + 1 < w.len() && (j != 1 || k != 2))
+                        .collect()
+                })
+                .collect();
+            let first = if devices_b.len() == 1 {
+                4
+            } else {
+                [2, 3, 1][i % 3]
+            };
+            let lr = 0.00015 * ((i + 1) as f32 / 1000.);
+            let a = single.update_masked(&mut ma, &x, Some(&masks), 4, lr, 1.)?;
+            let b = compare.update_masked(&mut mb, &x, Some(&masks), first, lr, 1.)?;
+            assert_eq!(a.targets, vec![19, 16, 12][..=depth]);
+            assert_eq!(a.targets, b.targets);
+            assert_eq!(a.updates, b.updates);
+            let va = state(&single, 0)?;
+            let vb = state(&compare, 0)?;
+            let errors = [
+                (a.loss - b.loss).abs(),
+                (a.mtp - b.mtp).abs(),
+                rel(&single.gradients, &compare.gradients),
+                max_diff(&va[0], &vb[0]) as f64,
+                max_diff(&sparse(&ma), &sparse(&mb)) as f64,
+            ];
+            let checksum = digest(&vb);
+            let mut other = String::new();
+            if devices_b.len() == 2 {
+                let v = state(&compare, 1)?;
+                other = digest(&v);
+                for k in 0..3 {
+                    assert!(max_diff(&vb[k], &v[k]) <= 1e-7);
+                }
+            }
+            println!(
+                "A={devices_a:?} B={devices_b:?} depth={depth} mixed={mixed} update={} first={first} errors={errors:?} grad_max={} norm_err={} m1={} m2={} tau={} hash={checksum} other={other}",
+                i + 1,
+                max_diff(&single.gradients, &compare.gradients),
+                (a.norm - b.norm).abs(),
+                max_diff(&va[1], &vb[1]),
+                max_diff(&va[2], &vb[2]),
+                (a.threshold - b.threshold).abs()
+            );
+            for (e, l) in errors.into_iter().zip(limits) {
+                assert!(e <= l, "{e} exceeds {l}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "two GPUs"]
+fn spark500_resume() -> Result<()> {
+    use rusting_brain::Precision;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let ids = [Some(0), Some(1)];
+    let (a, mut mem) = headed(true, 1)?;
+    let mut origin = team(a, &ids, 1)?;
+    origin.set_lookup_floor(0.000075);
+    let mut rng = 2020u64;
+    let next = |rng: &mut u64| -> Vec<Vec<u32>> {
+        (0..8)
+            .map(|_| {
+                (0..16)
+                    .map(|_| {
+                        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        ((*rng >> 32) % 31) as u32
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    for k in 1..=3 {
+        origin.update(
+            &mut mem,
+            &next(&mut rng),
+            5,
+            0.00015 * (k as f32 / 1000.),
+            1.,
+        )?;
+    }
+    let dir = path.to_owned();
+    origin.primary(move |m| {
+        m.save_bin(dir.join("head.rbw"), Precision::F32)?;
+        m.save_optimizer_state(dir.join("adam"))?;
+        Ok(())
+    })?;
+    mem.save(&path.join("lookup"))?;
+    std::fs::write(
+        path.join("cursor"),
+        serde_json::to_vec(&(origin.step(), rng, origin.step() * 128))?,
+    )?;
+    let mut restored = TransformerLm::load_bin(path.join("head.rbw"))?;
+    restored.load_optimizer_state(path.join("adam"))?;
+    restored.set_8bit_optimizer_state(true)?;
+    restored.set_mixed_precision(true);
+    restored.set_z_loss(0.0001);
+    let (step, mut other, positions): (usize, u64, usize) =
+        serde_json::from_slice(&std::fs::read(path.join("cursor"))?)?;
+    assert_eq!(
+        (
+            step,
+            positions,
+            restored.optimizer_step(),
+            restored.depth_updates()
+        ),
+        (3, 384, 3, 24)
+    );
+    assert_eq!(
+        restored.depth_thresholds(),
+        origin.primary(|m| Ok(m.depth_thresholds().to_vec()))?
+    );
+    assert_eq!(restored.config.mtp.as_ref().unwrap().depth, 1);
+    let mut loaded = NgramMemory::load(&path.join("lookup"))?;
+    loaded.save(&path.join("verify"))?;
+    assert_eq!(
+        std::fs::read(path.join("lookup"))?,
+        std::fs::read(path.join("verify"))?
+    );
+    let mut resumed = team(restored, &ids, 1)?;
+    resumed.set_lookup_floor(0.000075);
+    let a = state(&origin, 0)?;
+    let b = state(&resumed, 0)?;
+    println!(
+        "restored errors w={} m={} v={}",
+        max_diff(&a[0], &b[0]),
+        max_diff(&a[1], &b[1]),
+        max_diff(&a[2], &b[2])
+    );
+    assert_eq!(a[0], b[0]);
+    for k in 1..3 {
+        assert!(rel(&a[k], &b[k]) < 0.01);
+    }
+    for k in 4..=6 {
+        let x = next(&mut rng);
+        let y = next(&mut other);
+        assert_eq!(x, y);
+        let lr = 0.00015 * (k as f32 / 1000.);
+        let a = origin.update(&mut mem, &x, 5, lr, 1.)?;
+        let b = resumed.update(&mut loaded, &y, 5, lr, 1.)?;
+        let error = max_diff(&state(&origin, 0)?[0], &state(&resumed, 0)?[0]);
+        println!(
+            "step={k} rng={rng} lm_err={} mtp_err={} tau_err={} weight_err={error}",
+            (a.loss - b.loss).abs(),
+            (a.mtp - b.mtp).abs(),
+            (a.threshold - b.threshold).abs()
+        );
+        assert_eq!(a.updates, b.updates);
+        assert!((a.loss - b.loss).abs() < 0.001 && (a.mtp - b.mtp).abs() < 0.001 && error < 1e-5);
+    }
+    assert!(max_diff(&sparse(&mem), &sparse(&loaded)) < 0.0001);
+    Ok(())
+}

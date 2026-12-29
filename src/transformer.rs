@@ -1402,6 +1402,9 @@ pub struct TransformerLm {
     /// window's statistic and backward leaves the shared snapshot untouched.
     #[serde(skip)]
     window_quantiles: Option<std::sync::OnceLock<Vec<f32>>>,
+    /// Global counts for the active optimizer update. Never checkpoint transient loss units.
+    #[serde(skip)]
+    pub(crate) horizon_counts: Vec<usize>,
     /// Set by [`TransformerLm::set_depth_policy`]. Run state, not serialized.
     #[serde(skip)]
     depth_policy: DepthPolicy,
@@ -1617,6 +1620,7 @@ impl TransformerLm {
             memory_fusions,
             depth_updates: 0,
             window_quantiles: None,
+            horizon_counts: Vec::new(),
             depth_policy: DepthPolicy::default(),
             embedding,
             blocks,
@@ -1769,6 +1773,12 @@ impl TransformerLm {
         memory: &Matrix,
     ) -> Result<(Matrix, TransformerCache), NetworkError> {
         self.forward_batch_inner(batch, true, Some(memory))
+    }
+
+    /// Validation never applies training-time routing or the teacher-forced head.
+    pub fn validation_lm(&self, batch: &TokenBatch, memory: &Matrix) -> Result<f32, NetworkError> {
+        let (logits, _) = self.forward_batch_inner(batch, false, Some(memory))?;
+        Ok(causal_lm_loss_batch(&logits, batch)?.loss)
     }
 
     fn forward_batch_with(
@@ -4128,7 +4138,7 @@ impl TransformerLm {
                     // Muon's weights keep one FP32 momentum and no second moment.
                     device.set_momentum_only()?;
                 } else if eight_bit {
-                    device.set_8bit_moments(true)?;
+                    device.configure_8bit(true, param.grad.data.is_empty())?;
                 }
             }
             Ok(())
@@ -4673,10 +4683,9 @@ impl TransformerLm {
         if self.depth_thresholds.len() != 1
             || self.depth_policy != DepthPolicy::Threshold
             || self.config.mor.as_ref().unwrap().gate != GateForm::Plain
-            || self.mtp.is_some()
         {
             return Err(NetworkError::InvalidConfig(
-                "window routing requires one plain threshold and no MTP".into(),
+                "window routing requires one plain threshold".into(),
             ));
         }
         self.window_quantiles = Some(std::sync::OnceLock::new());
@@ -4687,6 +4696,35 @@ impl TransformerLm {
             NetworkError::InvalidConfig("missing training routing statistics".into())
         })?;
         Ok((loss, grad, quantiles))
+    }
+
+    /// Each microbatch contributes its LM mean times n/N during reduction.
+    /// Convert each auxiliary mean to those units independently, even with masks.
+    pub(crate) fn horizon_factor(&self, d: usize, n: usize, nd: usize) -> f32 {
+        if self.horizon_counts.is_empty() {
+            return 1.;
+        }
+        ((self.horizon_counts[0] * nd) as f64 / (self.horizon_counts[d] * n) as f64) as f32
+    }
+
+    pub fn accumulate_global_window(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+        counts: &[usize],
+    ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
+        if counts.len() != 1 + self.config.mtp.as_ref().map_or(0, |h| h.depth)
+            || (0..counts.len()).any(|d| batch.horizon_count(d) > counts[d])
+            || batch.predicted() == 0
+        {
+            return Err(NetworkError::InvalidConfig(
+                "inconsistent prediction counts".into(),
+            ));
+        }
+        self.horizon_counts.extend_from_slice(counts);
+        let result = self.accumulate_window_gradients(batch, memory);
+        self.horizon_counts.clear();
+        result
     }
 
     /// Commit the ordered statistics returned by accumulate_window_gradients.
@@ -4762,8 +4800,12 @@ impl TransformerLm {
             let normed = self.final_norm.forward(&output);
             let mut loss =
                 cross_entropy_rows(&self.head_forward(&normed), predicted, |row| targets[row])?;
-            total += loss.loss;
-            loss.grad_logits.data.iter_mut().for_each(|g| *g *= scale);
+            let factor = self.horizon_factor(depth, batch.predicted(), predicted);
+            total += loss.loss * factor;
+            loss.grad_logits
+                .data
+                .iter_mut()
+                .for_each(|g| *g *= scale * factor);
             hidden = output;
             depths.push(MtpDepth {
                 ids,

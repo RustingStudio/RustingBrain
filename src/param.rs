@@ -366,6 +366,32 @@ impl Param {
         self.fake_quantize
     }
 
+    /// Only for a newly initialized model on its way to a device. No moments
+    /// exist yet. Avoid cloning and uploading three model-sized arrays of zeros.
+    #[cfg(feature = "cuda")]
+    pub fn defer_fresh_scratch(&mut self) {
+        if self.device.is_none() && !self.frozen {
+            self.grad.data = Vec::new();
+            self.moment1.data = Vec::new();
+            self.moment2.data = Vec::new();
+        }
+    }
+
+    /// Drop stale CPU scratch for a resident training replica. Preserve shapes.
+    #[cfg(feature = "cuda")]
+    pub fn release_device_shadows(&mut self) {
+        if self.device.is_some() && !self.frozen {
+            self.grad.data = Vec::new();
+            self.moment1.data = Vec::new();
+            self.moment2.data = Vec::new();
+        } else if self.device.is_none() && !self.frozen && self.grad.data.is_empty() {
+            let n = self.len();
+            self.grad.data.resize(n, 0.);
+            self.moment1.data.resize(n, 0.);
+            self.moment2.data.resize(n, 0.);
+        }
+    }
+
     pub fn zero_grad(&mut self) {
         if self.frozen {
             return;
@@ -480,7 +506,9 @@ impl Param {
                 self.frozen,
             )?;
             // The optimizer carries on where the host left it.
-            device.upload_moments(&self.moment1, &self.moment2)?;
+            if !self.moment1.data.is_empty() {
+                device.upload_moments(&self.moment1, &self.moment2)?;
+            }
             self.device = Some(Box::new(device));
         }
         Ok(())

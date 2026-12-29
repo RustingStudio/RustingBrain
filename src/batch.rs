@@ -219,6 +219,17 @@ impl TokenBatch {
     }
 
     /// The row-to-sequence map every batched module needs.
+    pub fn horizon_count(&self, depth: usize) -> usize {
+        if depth == 0 {
+            self.predicted()
+        } else {
+            crate::mtp::targets(self, depth)
+                .into_iter()
+                .flatten()
+                .count()
+        }
+    }
+
     pub fn layout(&self) -> Layout<'_> {
         Layout {
             seq_len: Some(self.seq_len),

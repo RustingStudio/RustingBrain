@@ -5696,6 +5696,11 @@ pub(crate) fn train_step(
     let logit_bytes = if gpu.context.mixed_precision { 2 } else { 4 };
     let chunk = head_chunk_rows(rows, vocab, logit_bytes);
 
+    let factors: Vec<_> = pass
+        .iter()
+        .flat_map(|p| p.depths.iter().enumerate())
+        .map(|(i, d)| model.horizon_factor(i + 1, predicted, d.predicted))
+        .collect();
     let (grad_final, grad_depths) = {
         let z_loss = model.z_loss;
         let head = head_of_mut(model)?;
@@ -5726,7 +5731,7 @@ pub(crate) fn train_step(
                     &depth.final_output,
                     &depth.targets,
                     &mut depth_loss,
-                    pass.scale / depth.predicted as f32,
+                    pass.scale * factors[mtp_losses.len()] / depth.predicted as f32,
                     0.0,
                 )?);
                 mtp_losses.push(depth_loss);
@@ -5749,8 +5754,8 @@ pub(crate) fn train_step(
     let mut mtp_loss = 0.0;
     if let Some(pass) = &pass {
         let mut total = 0.0;
-        for (depth, sums) in pass.depths.iter().zip(&mtp_losses) {
-            total += gpu.download(sums)?[0] / depth.predicted as f32;
+        for ((depth, sums), factor) in pass.depths.iter().zip(&mtp_losses).zip(factors) {
+            total += gpu.download(sums)?[0] / depth.predicted as f32 * factor;
         }
         mtp_loss = total / pass.depth as f32;
         auxiliary_loss += pass.weight * mtp_loss;
@@ -10331,6 +10336,28 @@ mod tests {
                 )
                 .unwrap();
                 let got = gpu.download(&out).unwrap();
+                context.stream.synchronize().unwrap();
+                let timer = std::time::Instant::now();
+                for _ in 0..50 {
+                    gpu.project_fp8_mma(
+                        &gemm,
+                        &weights,
+                        first,
+                        units,
+                        inner,
+                        &x.all(),
+                        narrow,
+                        &mut out.slice_mut(..),
+                        rows,
+                        beta,
+                    )
+                    .unwrap();
+                }
+                context.stream.synchronize().unwrap();
+                eprintln!(
+                    "sm={major}.{minor} rows={rows} units={units} inner={inner} narrow={narrow} fp8_project_us={:.2}",
+                    timer.elapsed().as_secs_f64() * 2e4
+                );
                 let mut reference = host_w.matmul_fp8_activations(&x_host);
                 let mut exact = Matrix::new(rows, units);
                 x_host.dot_rhs_transposed(&unit_rows, &mut exact);

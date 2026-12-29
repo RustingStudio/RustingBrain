@@ -69,16 +69,23 @@ pub struct GradientBuffer {
     layout: Vec<Tensor>,
     host_only: bool,
     storage: Storage,
+    range: std::ops::Range<usize>,
+    total: usize,
 }
 
 impl GradientBuffer {
     pub fn new(model: &mut TransformerLm, host_only: bool) -> Result<Self, NetworkError> {
         let layout = inventory(model);
-        let len = layout
+        let total: usize = layout
             .iter()
             .filter(|t| !host_only || !t.device)
             .map(|t| t.rows * t.cols)
             .sum();
+        let len = total.min(if std::env::var_os("SPARK_SMALL_BUCKETS").is_some() {
+            128 * 1024
+        } else {
+            16 * 1024 * 1024
+        }); // 64 MiB cap per bucket
         #[cfg(feature = "cuda")]
         if let Some(context) = &model.device
             && !host_only
@@ -101,12 +108,16 @@ impl GradientBuffer {
                 layout,
                 host_only,
                 storage: Storage::Pinned(pinned),
+                range: 0..len,
+                total,
             });
         }
         Ok(Self {
             layout,
             host_only,
             storage: Storage::Host(vec![0.; len]),
+            range: 0..len,
+            total,
         })
     }
 
@@ -135,16 +146,31 @@ impl GradientBuffer {
         Ok(())
     }
 
-    pub fn pull(&mut self, model: &mut TransformerLm) -> Result<(), NetworkError> {
+    pub fn next(&self) -> Option<usize> {
+        (self.range.end < self.total).then_some(self.range.end)
+    }
+    pub fn pull(&mut self, model: &mut TransformerLm, start: usize) -> Result<(), NetworkError> {
+        self.range = start..self.total.min(start + self.values()?.len());
+        let range = self.range.clone();
         self.check(model)?;
         let host_only = self.host_only;
         let result = (|| {
             let mut rest = self.values_mut()?;
+            let mut pos = 0;
             for p in model.params_mut().into_iter().filter(|p| !p.is_frozen()) {
                 if host_only && p.is_on_device() {
                     continue;
                 }
-                let (dst, tail) = rest.split_at_mut(p.len());
+                if pos >= range.end {
+                    break;
+                }
+                let begin = range.start.saturating_sub(pos);
+                let end = p.len().min(range.end - pos);
+                pos += p.len();
+                if begin >= end {
+                    continue;
+                }
+                let (dst, tail) = rest.split_at_mut(end - begin);
                 rest = tail;
                 #[cfg(feature = "cuda")]
                 if let Some(d) = &mut p.device {
@@ -152,11 +178,11 @@ impl GradientBuffer {
                     d.clear_grad()?;
                     let stream = d.context().stream.clone();
                     stream
-                        .memcpy_dtoh(d.negated_grad_mut(), dst)
+                        .memcpy_dtoh(&d.negated_grad_mut().slice(begin..end), dst)
                         .map_err(cuda_err("gradient download"))?;
                     continue;
                 }
-                dst.copy_from_slice(&p.grad.data);
+                dst.copy_from_slice(&p.grad.data[begin..end]);
             }
             Ok(())
         })();
@@ -166,7 +192,8 @@ impl GradientBuffer {
 
     /// Compute the global mean, with factors last_local_N / global_N.
     pub fn reduce(&mut self, other: &Self, factors: [f32; 2]) -> Result<(), NetworkError> {
-        if self.layout != other.layout
+        if self.range != other.range
+            || self.layout != other.layout
             || self.host_only != other.host_only
             || factors.iter().any(|f| !f.is_finite() || *f <= 0.)
         {
@@ -174,7 +201,8 @@ impl GradientBuffer {
                 "incompatible gradient reduction".into(),
             ));
         }
-        self.values_mut()?
+        let n = self.range.len();
+        self.values_mut()?[..n]
             .par_chunks_mut(32768)
             .zip(other.values()?.par_chunks(32768))
             .for_each(|(a, b)| {
@@ -186,30 +214,81 @@ impl GradientBuffer {
     }
 
     pub fn push(&self, model: &mut TransformerLm) -> Result<(), NetworkError> {
+        self.enqueue(
+            model,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+        .and(synchronize(model))
+    }
+
+    /// During the exchange, upload the preceding reduced bucket concurrently
+    /// with the next disjoint download. Drain both streams before either pinned
+    /// buffer may be reused. Release the extra stream before training resumes.
+    #[cfg(feature = "cuda")]
+    pub fn exchange(
+        &mut self,
+        model: &mut TransformerLm,
+        start: usize,
+        prev: &Self,
+    ) -> Result<(), NetworkError> {
+        if prev.range.end != start || prev.layout != self.layout || self.host_only {
+            return Err(NetworkError::InvalidConfig("nonadjacent exchange".into()));
+        }
+        let upload = model
+            .device
+            .as_ref()
+            .ok_or_else(|| NetworkError::InvalidConfig("missing device".into()))?
+            .stream
+            .context()
+            .new_stream()
+            .map_err(cuda_err("copy stream"))?;
+        let result = prev
+            .enqueue(model, Some(&upload))
+            .and_then(|_| self.pull(model, start));
+        result.and(upload.synchronize().map_err(cuda_err("finish upload")))
+    }
+
+    fn enqueue(
+        &self,
+        model: &mut TransformerLm,
+        #[cfg(feature = "cuda")] alternate: Option<&std::sync::Arc<cudarc::driver::CudaStream>>,
+    ) -> Result<(), NetworkError> {
         self.check(model)?;
-        let result = (|| {
+        {
             let mut rest = self.values()?;
+            let range = &self.range;
+            let mut pos = 0;
             for p in model.params_mut().into_iter().filter(|p| !p.is_frozen()) {
                 if self.host_only && p.is_on_device() {
                     continue;
                 }
-                let (src, tail) = rest.split_at(p.len());
+                if pos >= range.end {
+                    break;
+                }
+                let begin = range.start.saturating_sub(pos);
+                let end = p.len().min(range.end - pos);
+                pos += p.len();
+                if begin >= end {
+                    continue;
+                }
+                let (src, tail) = rest.split_at(end - begin);
                 rest = tail;
                 #[cfg(feature = "cuda")]
                 if let Some(d) = &mut p.device {
                     d.grad_beta();
-                    let stream = d.context().stream.clone();
+                    let stream = alternate
+                        .cloned()
+                        .unwrap_or_else(|| d.context().stream.clone());
                     stream
-                        .memcpy_htod(src, d.negated_grad_mut())
+                        .memcpy_htod(src, &mut d.negated_grad_mut().slice_mut(begin..end))
                         .map_err(cuda_err("gradient upload"))?;
                     continue;
                 }
-                p.grad.data.copy_from_slice(src);
+                p.grad.data[begin..end].copy_from_slice(src);
             }
             Ok(())
-        })();
-        // Drain already queued copies even when a later enqueue failed.
-        result.and(synchronize(model))
+        }
     }
 }
 
@@ -319,4 +398,42 @@ pub mod nccl {
         }
         synchronize(model)
     }
+}
+
+/// Small deterministic slices of every tensor for untimed cross-run audits.
+pub fn samples(
+    model: &mut TransformerLm,
+    grad: bool,
+    scale: f32,
+) -> Result<Vec<f32>, NetworkError> {
+    let mut result = Vec::new();
+    for p in model.params_mut().into_iter().filter(|p| !p.is_frozen()) {
+        let n = p.len().min(128);
+        let start = (p.len() - n) / 2;
+        let range = start..start + n;
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut p.device {
+            let stream = d.context().stream.clone();
+            let mut v = if grad {
+                d.clear_grad()?;
+                stream.clone_dtoh(&d.negated_grad_mut().slice(range))
+            } else {
+                stream.clone_dtoh(&d.value().slice(range))
+            }
+            .map_err(cuda_err("audit download"))?;
+            if grad {
+                for x in &mut v {
+                    *x *= -scale;
+                }
+            }
+            result.extend(v);
+            continue;
+        }
+        if grad {
+            result.extend(p.grad.data[range].iter().map(|x| *x * scale));
+        } else {
+            result.extend_from_slice(&p.value.data[range]);
+        }
+    }
+    Ok(result)
 }
