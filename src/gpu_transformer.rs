@@ -27,6 +27,8 @@
 //!   `backward`, `train_step`, `sync_from_device`) returns the recorded
 //!   [`NetworkError::Cuda`]. Nothing falls back to the CPU silently.
 
+#[path = "spark_fp8.rs"]
+pub(crate) mod spark_fp8;
 use crate::activations::softmax;
 use crate::cuda_training::{cfg, cuda_alloc_err, cuda_err, device_context};
 use crate::matrix::Matrix;
@@ -39,6 +41,9 @@ use cudarc::cublas::{
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
+};
+pub use spark_fp8::{
+    enable as enable_spark_fp8, finish as finish_fp8, verify_products as verify_fp8_products,
 };
 use std::any::TypeId;
 use std::sync::{Arc, Mutex};
@@ -741,6 +746,14 @@ fn dynamic_map(signed: bool) -> Vec<f32> {
             }
         }
     }
+    // Optional wider dynamic range for v. A gradient 1e-4 of its block
+    // maximum has a square 1e-8 as large. Rounding v to zero while m is
+    // nonzero can leave the next Adam step divided by epsilon alone.
+    if !signed && std::env::var_os("SPARK_ADAM8_RMS").is_some() {
+        for v in &mut map {
+            *v *= *v;
+        }
+    }
     map.sort_by(f32::total_cmp);
     map
 }
@@ -1062,6 +1075,10 @@ impl DeviceParam {
         if self.frozen {
             return Ok(());
         }
+        if self.moments8.is_none() {
+            first.data.resize(first.rows * first.cols, 0.);
+            second.data.resize(second.rows * second.cols, 0.);
+        }
         if let Some(state) = &self.moments8 {
             let stream = &self.context.stream;
             for (index, target) in [&mut *first, &mut *second].into_iter().enumerate() {
@@ -1150,6 +1167,13 @@ impl DeviceParam {
     /// like bitsandbytes' dynamic map, so a block's small second moments keep
     /// their relative precision next to a large one.
     pub(crate) fn set_8bit_moments(&mut self, enabled: bool) -> Result<(), NetworkError> {
+        self.configure_8bit(enabled, false)
+    }
+    pub(crate) fn configure_8bit(
+        &mut self,
+        enabled: bool,
+        fresh: bool,
+    ) -> Result<(), NetworkError> {
         if self.frozen
             || self.is_quantized()
             || self.momentum_only
@@ -1158,9 +1182,14 @@ impl DeviceParam {
             return Ok(());
         }
         let len = self.rows * self.cols;
-        let mut first = Matrix::new(self.rows, self.cols);
-        let mut second = Matrix::new(self.rows, self.cols);
-        self.download_moments(&mut first, &mut second)?;
+        let saved = if fresh {
+            None
+        } else {
+            let mut first = Matrix::new(self.rows, self.cols);
+            let mut second = Matrix::new(self.rows, self.cols);
+            self.download_moments(&mut first, &mut second)?;
+            Some((first, second))
+        };
         let (moments, state) = match enabled {
             true => {
                 let stream = &self.context.stream;
@@ -1190,7 +1219,10 @@ impl DeviceParam {
         self.moment1 = self.context.zeros(moments)?;
         self.moment2 = self.context.zeros(moments)?;
         self.moments8 = state;
-        self.upload_moments(&first, &second)
+        if let Some((first, second)) = saved {
+            self.upload_moments(&first, &second)?;
+        }
+        Ok(())
     }
 
     /// Holds the Muon momentum alone, in FP32: `moment2` and any 8-bit state
@@ -1441,6 +1473,9 @@ impl DeviceParam {
 
     /// The plain `dL/dw`, negating the device convention on the way out.
     pub(crate) fn download_grad(&self, target: &mut Matrix) -> Result<(), NetworkError> {
+        if !self.frozen {
+            target.data.resize(target.rows * target.cols, 0.);
+        }
         if self.frozen || !self.grad_dirty {
             target.zeros();
             return Ok(());
@@ -1914,7 +1949,7 @@ impl DeviceParam {
 }
 
 /// `x *= s` over the first `n` values.
-fn scale_device(
+pub(crate) fn scale_device(
     context: &GpuContext,
     x: &mut CudaSlice<f32>,
     n: usize,
@@ -2036,6 +2071,22 @@ unsafe fn gemm_dispatch<T: 'static, A: DevicePtr<T>, B: DevicePtr<T>, C: DeviceP
 where
     CudaBlas: Gemm<T>,
 {
+    trace_gemm(|| {
+        format!(
+            "generic,{},{},false,{:?},{:?},{},{},{}",
+            std::any::type_name::<T>(),
+            if context.mixed_precision && TypeId::of::<T>() == TypeId::of::<f32>() {
+                "CUBLAS_COMPUTE_32F_FAST_16BF"
+            } else {
+                "native"
+            },
+            config.transa,
+            config.transb,
+            config.m,
+            config.n,
+            config.k
+        )
+    });
     if !context.mixed_precision || TypeId::of::<T>() != TypeId::of::<f32>() {
         return unsafe { context.blas.gemm(config, a, b, c) }.map_err(cuda_err("cuBLAS GEMM"));
     }
@@ -2095,6 +2146,13 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     out_narrow: bool,
     c: &mut C,
 ) -> Result<(), NetworkError> {
+    if narrow
+        && !out_narrow
+        && !context.half_accumulate
+        && spark_fp8::run(context, &config, a, b, c)?
+    {
+        return Ok(());
+    }
     // Wide operands keep the `32F_FAST_16BF` compute type `gemm_dispatch`
     // uses, so a buffer that stayed FP32 (the routed feed-forward's, whose
     // gathers and scatters are FP32 kernels) runs on exactly the kernel it ran
@@ -2122,6 +2180,12 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     };
     // cuBLAS reads the two scalars at the compute type's width, so an FP16
     // accumulator wants them as halves and anything else as floats.
+    trace_gemm(|| {
+        format!(
+            "activation,{operand:?},{compute:?},{out_narrow},{:?},{:?},{},{},{}",
+            config.transa, config.transb, config.m, config.n, config.k
+        )
+    });
     let half = compute == cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_16F;
     let scalars = (
         half::f16::from_f32(config.alpha),
@@ -4212,4 +4276,28 @@ mod tests {
             "bidirectional {bidirectional}, head {head_dim}: both device paths drifted: {fused_error}"
         );
     }
+}
+
+// Opt-in dispatch profiler. Count actual cuBLAS invocations by shape and type on each owner.
+#[derive(Default)]
+struct GemmProfile(std::collections::BTreeMap<String, usize>);
+impl Drop for GemmProfile {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            eprintln!(
+                "gemm,{},{k},{v}",
+                std::thread::current().name().unwrap_or("unknown")
+            );
+        }
+    }
+}
+fn trace_gemm(key: impl FnOnce() -> String) {
+    thread_local! {
+        static PROFILE:Option<std::cell::RefCell<GemmProfile>>=std::env::var_os("SPARK_GEMM_PROFILE").map(|_|Default::default());
+    }
+    PROFILE.with(|p| {
+        if let Some(stats) = p {
+            *stats.borrow_mut().0.entry(key()).or_default() += 1;
+        }
+    });
 }

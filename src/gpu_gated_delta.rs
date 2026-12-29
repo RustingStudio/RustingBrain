@@ -232,16 +232,18 @@ impl<'a> Gdn<'a> {
             });
             b.launch(cfg(n))
                 .map_err(cuda_err("gdn_conv_silu_backward"))?;
-            let mut b = self
-                .gpu
-                .context
-                .stream
-                .launch_builder(&self.kernels.conv_taps_backward);
+            let striped = ntaps == 4 && rows >= 256;
+            let (kernel, launch) = if striped {
+                (&self.kernels.conv_taps4, blocks(channels.div_ceil(32), 0))
+            } else {
+                (&self.kernels.conv_taps_backward, cfg(channels * ntaps))
+            };
+            let mut b = self.gpu.context.stream.launch_builder(kernel);
             b.arg(grad_taps).arg(grad_act).arg(conv).arg(pre);
             dims.iter().for_each(|d| {
                 b.arg(d);
             });
-            b.launch(cfg(channels * ntaps))
+            b.launch(launch)
                 .map_err(cuda_err("gdn_conv_taps_backward"))?;
         }
         Ok(grad_pre)
@@ -633,7 +635,8 @@ impl<'a> Gdn<'a> {
         NetworkError,
     > {
         let c = shape.chunk;
-        let shared = (c * c + 2 * c) * 4;
+        // The 64-row kernel uses a separate shared inverse for independent columns.
+        let shared = (c * c + 2 * c + if c == 64 { 64 * 64 } else { 0 }) * 4;
         if shared > SHARED_LIMIT {
             return Err(NetworkError::UnsupportedCuda(format!(
                 "a Gated DeltaNet chunk of {c} rows needs {shared} bytes of shared memory"
@@ -2163,19 +2166,25 @@ mod tests {
             return;
         };
         let gdn = Gdn::new(&context).unwrap();
-        for conv_size in [4, 0] {
+        // The last case exercises the full-chunk SM 12.0 specialization
+        // with both live and masked rows in the final chunk.
+        for (conv_size, n_heads, key_dim, value_dim, seq_len) in [
+            (4, 2, 8, 12, 150),
+            (0, 2, 8, 12, 150),
+            (4, 10, 64, 128, 128),
+        ] {
             let config = GatedDeltaConfig {
-                n_heads: 2,
-                key_dim: 8,
-                value_dim: 12,
+                n_heads,
+                key_dim,
+                value_dim,
                 conv_size,
                 gate_rank: 4,
                 chunk: 64,
             };
             let d_model = 16;
             let mut layer = GatedDeltaNet::new(&config, d_model, &mut StdRng::seed_from_u64(6));
-            layer.decay_bias.value.data = vec![0.5, -1.0];
-            let (seq_len, rows) = (150, 300);
+            layer.decay_bias.value.data = [0.5, -1.0].repeat(n_heads / 2);
+            let rows = seq_len * 2;
             let valid: Vec<bool> = (0..rows).map(|r| r < rows - 20).collect();
             let layout = Layout {
                 seq_len: Some(seq_len),

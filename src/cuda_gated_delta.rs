@@ -13,11 +13,10 @@
 // into `gpu_model`'s mixer dispatch.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::cuda_flash::compile_ptx;
+use crate::cuda_flash::compile_for;
 use crate::cuda_training::cuda_err;
 use crate::network::NetworkError;
 use cudarc::driver::{CudaContext, CudaFunction};
-use cudarc::nvrtc::Ptx;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -45,7 +44,33 @@ extern "C" __global__ void gdn_conv_silu_backward(float*grad_pre,const float*gra
 }
 
 // grad_taps[c,j] += sum_row pre[row-j,c] grad_conv[row,c].
-// ponytail: one thread walks every row; a row-tiled reduction if the profile shows it.
+// A warp reads consecutive channels. Each of eight warps covers a disjoint
+// row stripe, reusing one SiLU derivative for all four taps. One block owns
+// each channel, including the final add into the existing gradient.
+extern "C" __global__ void gdn_conv_taps4(float*grad_taps,const float*grad_act,const float*conv,
+    const float*pre,int rows,int ch,int ntaps,int seq_len){
+  __shared__ float part[8][4][32];
+  int lane=threadIdx.x&31,warp=threadIdx.x>>5,c=blockIdx.x*32+lane;
+  float s[4]={0.f,0.f,0.f,0.f};
+  if(c<ch)for(int row=warp;row<rows;row+=8){
+    size_t r=(size_t)row*ch+c;
+    float g=grad_act[r],ds=gdn_dsilu(conv[r]);
+    int pos=row%seq_len;
+    #pragma unroll
+    for(int j=0;j<4;j++)if(j<=pos)s[j]+=pre[r-(size_t)j*ch]*g*ds;
+  }
+  #pragma unroll
+  for(int j=0;j<4;j++)part[warp][j][lane]=s[j];
+  __syncthreads();
+  if(warp<4&&c<ch){
+    float x=0.f;
+    #pragma unroll
+    for(int i=0;i<8;i++)x+=part[i][warp][lane];
+    grad_taps[c*ntaps+warp]+=x;
+  }
+}
+
+// Generic tap count and short sequences.
 extern "C" __global__ void gdn_conv_taps_backward(float*grad_taps,const float*grad_act,const float*conv,
     const float*pre,int rows,int ch,int ntaps,int seq_len){
   int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=ch*ntaps)return;
@@ -218,7 +243,8 @@ extern "C" __global__ void gdn_out_norm_gate_backward(float*grad_o,float*grad_ga
 // q, k are [rows, heads*dk]; v has row stride ldv; beta, log_alpha [rows, heads].
 // Writes, per block, C-row tiles zero past the chunk's last row:
 //   cum [C]      running sum of log alpha (held constant past the end)
-//   m   [C, C]   lower(Q K^T * Gamma), diagonal included
+//   m   [C, C]   lower(Q K^T * Gamma), diagonal included. For C=64
+//                the unused strict upper triangle stores transpose(T).
 //   u   [C, dv]  L^-1 diag(beta) V
 //   w   [C, dk]  L^-1 diag(beta gamma) K,   L = I + diag(beta) strict_lower(K K^T * Gamma)
 // Shared memory: N (C*C) then cum, beta (C each).
@@ -288,14 +314,42 @@ extern "C" __global__ void gdn_chunk_prepare(float*u,float*w,float*m,float*cum_o
   // T = (I + diag(beta) N)^-1 in place of N, a row at a time:
   // T_t = e_t - beta_t sum_{i<t} N_ti T_i. Then U = T diag(beta) V and
   // W^ = T diag(beta gamma) K on the tensor cores.
-  if(tid==0)n[0]=1.f;
-  __syncthreads();
-  for(int t=1;t<count;t++){float x[2];
-    for(int j=tid,r=0;j<C&&r<2;j+=nt,r++){float acc=0.f;for(int i=j;i<t;i++)acc+=n[t*C+i]*n[i*C+j];
-      x[r]=(j==t?1.f:0.f)-bt[t]*acc;}
+  if(C==64){
+    // Each lane solves a whole column with ascending i, as in the scalar
+    // recurrence. Separate shared storage avoids overwriting a pending N
+    // coefficient. Only one barrier is needed for all 64 substitutions.
+    float*inv=bt+64;
+    if(tid<64){
+      const int j=tid;
+      for(int t=0;t<64;t++){
+        float x=0.f;
+        if(t==j)x=1.f;
+        else if(j<t&&t<count){
+          float acc=0.f;
+          for(int i=j;i<t;i++)acc+=n[t*64+i]*inv[i*64+j];
+          x=-bt[t]*acc;
+        }
+        inv[t*64+j]=x;
+      }
+    }
     __syncthreads();
-    for(int j=tid,r=0;j<C&&r<2;j+=nt,r++)n[t*C+j]=j<=t?x[r]:0.f;
-    __syncthreads();}
+    n=inv;
+    // All reads of M in the scans are lower triangular. Spare its upper
+    // triangle for the backward solve instead of allocating another tensor.
+    for(int idx=tid;idx<64*64;idx+=nt){
+      int t=idx/64,i=idx%64;
+      if(t<i&&i<count)mo[idx]=inv[i*64+t];
+    }
+  }else{
+    if(tid==0)n[0]=1.f;
+    __syncthreads();
+    for(int t=1;t<count;t++){float x[2];
+      for(int j=tid,r=0;j<C&&r<2;j+=nt,r++){float acc=0.f;for(int i=j;i<t;i++)acc+=n[t*C+i]*n[i*C+j];
+        x[r]=(j==t?1.f:0.f)-bt[t]*acc;}
+      __syncthreads();
+      for(int j=tid,r=0;j<C&&r<2;j+=nt,r++)n[t*C+j]=j<=t?x[r]:0.f;
+      __syncthreads();}
+  }
   const float*V=v+(size_t)row0*ldv+h*dv;
   gdn_mm(C,dv,count,[&](int t,int i){return t<count?n[t*C+i]:0.f;},
     [&](int i,int c){return bt[i]*V[(size_t)i*ldv+c];},[&](int t,int c,float x){u[(size_t)b*C*dv+t*dv+c]=x;});
@@ -304,6 +358,12 @@ extern "C" __global__ void gdn_chunk_prepare(float*u,float*w,float*m,float*cum_o
     [&](int t,int c,float x){w[(size_t)b*C*dk+t*dk+c]=x;});
 }
 
+// On SM 12.0, specialize the full-chunk Spark shape in the three recurrent
+// kernels. This lets NVRTC fold dynamic tile/stride arithmetic and tail
+// predicates in gdn_mm. Keep the same reduction order and three TF32 terms.
+// A partial final chunk, different head shape, or other SM takes the general
+// path. The sequence length and number of sequences are still dynamic.
+//
 // The scan over chunks, first to last, inside one launch. Every value column
 // a of the state S [dv, dk] evolves on its own (the write uses k, beta and
 // v_a; the decay is per head), so block b = (seq*heads + h)*tiles + tile owns
@@ -315,9 +375,11 @@ extern "C" __global__ void gdn_chunk_prepare(float*u,float*w,float*m,float*cum_o
 //   S_C = gamma_C S_0 + D^T diag(gamma_C / gamma) K
 // Shared memory: the tile's state rows (T rows of dk + 1, padded against bank
 // conflicts), D (C*T) and e = gamma_C / gamma (C).
-extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,const float*w,
+template<bool Full>
+__device__ __forceinline__ void gdn_chunk_scan_impl(float*o,float*states,const float*u,const float*w,
     const float*m,const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,
     int seq_len,int C,int chunks,int T){
+  if(Full){heads=10;dk=64;dv=128;C=64;T=16;}
   extern __shared__ float sh[];
   int tiles=(dv+T-1)/T,s=blockIdx.x/tiles,a0=(blockIdx.x%tiles)*T,ta=min(T,dv-a0);
   int h=s%heads,seq=s/heads,tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,ld=dk+1;
@@ -327,7 +389,7 @@ extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,con
   for(int idx=tid;idx<T*ld;idx+=nt){int j=idx/ld,c=idx%ld;S[idx]=(j<ta&&c<dk)?s0[j*dk+c]:0.f;}
   __syncthreads();
   for(int chunk=0;chunk<chunks;chunk++){
-    int row0=seq*seq_len+chunk*C,count=min(C,seq_len-chunk*C);size_t b=(size_t)s*chunks+chunk;
+    int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C);size_t b=(size_t)s*chunks+chunk;
     const float*U=u+b*C*dv,*W=w+b*C*dk,*M=m+b*C*C,*cum=cum_in+b*C;
     float*s1=states+((size_t)s*(chunks+1)+chunk+1)*dv*dk+(size_t)a0*dk;
     float cl=cum[count-1];
@@ -349,6 +411,17 @@ extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,con
     __syncthreads();
   }
 }
+extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,const float*w,
+    const float*m,const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,
+    int seq_len,int C,int chunks,int T){
+#if __CUDA_ARCH__ == 1200
+  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0&&T==16){
+    gdn_chunk_scan_impl<true>(o,states,u,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
+    return;
+  }
+#endif
+  gdn_chunk_scan_impl<false>(o,states,u,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
+}
 // dL/dS after each chunk, chunks last to first, per (sequence, head, value
 // tile) as in gdn_chunk_scan: dstate slot c is the gradient of the state
 // leaving chunk c (zero for the last). With dS that gradient,
@@ -357,9 +430,11 @@ extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,con
 // which is all the recurrence carries; gdn_chunk_backward then runs every
 // chunk at once. Shared memory: dS and the next dS (T rows of dk + 1 each),
 // dD (C*T), gamma and e (C each).
-extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const float*w,const float*m,
+template<bool Full>
+__device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*go,const float*w,const float*m,
     const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,int seq_len,
     int C,int chunks,int T){
+  if(Full){heads=10;dk=64;dv=128;C=64;T=16;}
   extern __shared__ float sh[];
   int tiles=(dv+T-1)/T,s=blockIdx.x/tiles,a0=(blockIdx.x%tiles)*T,ta=min(T,dv-a0);
   int h=s%heads,seq=s/heads,tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,od=heads*dv,ld=dk+1;
@@ -367,7 +442,7 @@ extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const fl
   for(int idx=tid;idx<T*ld;idx+=nt)GS[idx]=0.f;
   __syncthreads();
   for(int chunk=chunks-1;chunk>=0;chunk--){
-    int row0=seq*seq_len+chunk*C,count=min(C,seq_len-chunk*C),last=count-1;size_t b=(size_t)s*chunks+chunk;
+    int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C),last=count-1;size_t b=(size_t)s*chunks+chunk;
     const float*W=w+b*C*dk,*M=m+b*C*C,*cm=cum_in+b*C;
     float*out=dstate+b*dv*dk+(size_t)a0*dk;
     for(int idx=tid;idx<ta*dk;idx+=nt)out[idx]=GS[(idx/dk)*ld+idx%dk];
@@ -389,6 +464,17 @@ extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const fl
     float*swap=GS;GS=GS2;GS2=swap;
   }
 }
+extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const float*w,const float*m,
+    const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,int seq_len,
+    int C,int chunks,int T){
+#if __CUDA_ARCH__ == 1200
+  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0&&T==16){
+    gdn_chunk_dstate_impl<true>(dstate,go,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
+    return;
+  }
+#endif
+  gdn_chunk_dstate_impl<false>(dstate,go,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
+}
 // The backward of the chunked recurrence, every chunk at once: the blocks
 // stride over the (sequence, head, chunk) items, each chunk recomputed from
 // its stored start state, U, W^, M and cum, and the gradient of the state
@@ -398,10 +484,12 @@ extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const fl
 // on padding rows. Scratch per block: N, dM, dN (C*C each), D, dD, dU-rhs
 // (C*dv each), dW-rhs, dP (C*dk each).
 // Shared memory: cum, beta, gamma, e, dgamma, dbeta, dc (7 C).
-extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldgv,int gvoff,
+template<bool Full>
+__device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*gv,int ldgv,int gvoff,
     float*gbeta,float*glog,float*scratch,const float*dstate,const float*go,const float*u,const float*w,const float*m,
     const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
     const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
+  if(Full){heads=10;dk=64;dv=128;C=64;}
   extern __shared__ float sh[];
   float*cum=sh,*bt=cum+C,*gam=bt+C,*e=gam+C,*gg=e+C,*gb=gg+C,*gc=gb+C;
   int tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,od=heads*dv;
@@ -410,7 +498,7 @@ extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldg
     *GW=RU+C*dv,*GP=GW+C*dk;
   for(int item=blockIdx.x;item<items;item+=gridDim.x){
     int s=item/chunks,chunk=item%chunks,h=s%heads,seq=s/heads;
-    int row0=seq*seq_len+chunk*C,count=min(C,seq_len-chunk*C),last=count-1;
+    int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C),last=count-1;
     size_t b=(size_t)s*chunks+chunk;
     const float*S0=states+((size_t)s*(chunks+1)+chunk)*dv*dk,*U=u+b*C*dv,*W=w+b*C*dk,*M=m+b*C*C,
       *cm=cum_in+b*C,*GS=dstate+b*dv*dk;
@@ -447,16 +535,25 @@ extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldg
     // a row at a time: T_t = e_t - beta_t sum_{i<t} N_ti T_i.
     gdn_mm(count,dk,dv,[&](int t,int a){return GD[t*dv+a];},[&](int a,int c){return S0[a*dk+c];},
       [&](int t,int c,float x){D[t*dk+c]=-x;});
-    for(int j=tid;j<C;j+=nt)GN[j]=j==0?1.f:0.f;
-    __syncthreads();
-    for(int t=1;t<count;t++){
-      for(int j=tid;j<C;j+=nt){float acc=0.f;for(int i=j;i<t;i++)acc+=N[t*C+i]*GN[i*C+j];
-        GN[t*C+j]=j<=t?(j==t?1.f:0.f)-bt[t]*acc:0.f;}
-      __syncthreads();}
+    if(C!=64){
+      for(int j=tid;j<C;j+=nt)GN[j]=j==0?1.f:0.f;
+      __syncthreads();
+      for(int t=1;t<count;t++){
+        for(int j=tid;j<C;j+=nt){float acc=0.f;for(int i=j;i<t;i++)acc+=N[t*C+i]*GN[i*C+j];
+          GN[t*C+j]=j<=t?(j==t?1.f:0.f)-bt[t]*acc:0.f;}
+        __syncthreads();}
+    }else{
+      // D is produced by different warps above. Retain the producer barrier.
+      __syncthreads();
+    }
+    auto inverse_t = [&](int t,int i){
+      if(C==64)return i>t?M[t*64+i]:(i==t?1.f:0.f);
+      return GN[i*C+t];
+    };
     // The solves' transposes: dW^ and dU are T^T times their right sides.
-    gdn_mm(count,dk,count,[&](int t,int i){return GN[i*C+t];},[&](int i,int c){return D[i*dk+c];},
+    gdn_mm(count,dk,count,inverse_t,[&](int i,int c){return D[i*dk+c];},
       [&](int t,int c,float x){GW[t*dk+c]=x;});
-    gdn_mm(count,dv,count,[&](int t,int i){return GN[i*C+t];},[&](int i,int a){return GD[i*dv+a];},
+    gdn_mm(count,dv,count,inverse_t,[&](int i,int a){return GD[i*dv+a];},
       [&](int t,int a,float x){RU[t*dv+a]=x;});
     __syncthreads();
     // The solves' gradients in N and beta; W^'s right side beta gamma K, U's beta V.
@@ -500,6 +597,18 @@ extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldg
 #undef BIG
   }
 }
+extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldgv,int gvoff,
+    float*gbeta,float*glog,float*scratch,const float*dstate,const float*go,const float*u,const float*w,const float*m,
+    const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
+    const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
+#if __CUDA_ARCH__ == 1200
+  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0){
+    gdn_chunk_backward_impl<true>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,items);
+    return;
+  }
+#endif
+  gdn_chunk_backward_impl<false>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,items);
+}
 "#;
 
 /// The Gated DeltaNet kernels on one device.
@@ -507,6 +616,7 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_silu: CudaFunction,
     pub(crate) conv_silu_backward: CudaFunction,
     pub(crate) conv_taps_backward: CudaFunction,
+    pub(crate) conv_taps4: CudaFunction,
     pub(crate) l2norm: CudaFunction,
     pub(crate) l2norm_backward: CudaFunction,
     pub(crate) gates: CudaFunction,
@@ -525,14 +635,7 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_taps_backward_indexed: CudaFunction,
 }
 
-fn ptx() -> Result<&'static Ptx, NetworkError> {
-    static PTX: OnceLock<Result<Ptx, String>> = OnceLock::new();
-    PTX.get_or_init(|| compile_ptx(KERNELS).map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| NetworkError::Cuda(format!("Gated DeltaNet kernel compilation failed: {e}")))
-}
-
-/// Compiled once per process and loaded once per device. Fails closed: a
+/// Compiled and loaded once per device. Fails closed: a
 /// Gated DeltaNet layer has no other device path.
 pub(crate) fn kernels(
     device: usize,
@@ -547,7 +650,7 @@ pub(crate) fn kernels(
         return Ok(kernels.clone());
     }
     let module = context
-        .load_module(ptx()?.clone())
+        .load_module(compile_for(context, KERNELS).map_err(cuda_err("Gated DeltaNet compilation"))?)
         .map_err(cuda_err("Gated DeltaNet module loading"))?;
     let get = |name: &str| {
         module
@@ -558,6 +661,7 @@ pub(crate) fn kernels(
         conv_silu: get("gdn_conv_silu")?,
         conv_silu_backward: get("gdn_conv_silu_backward")?,
         conv_taps_backward: get("gdn_conv_taps_backward")?,
+        conv_taps4: get("gdn_conv_taps4")?,
         l2norm: get("gdn_l2norm")?,
         l2norm_backward: get("gdn_l2norm_backward")?,
         gates: get("gdn_gates")?,

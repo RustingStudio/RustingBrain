@@ -1,5 +1,6 @@
 //! SparkV1.2 single-device pretraining and evaluation.
-//! Adapted from SparkTraining 67e680d for one fixed architecture.
+//! The existing 200M configuration remains the default.
+use spark_training::spark500 as candidate;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -9,7 +10,7 @@ use spark_training::training::{self, gather_memory, save_checkpoint};
 
 use rand::SeedableRng;
 use rand::seq::SliceRandom;
-use rusting_brain::{NgramMemory, Optimizer, TokenBatch, TransformerLm, causal_lm_loss_batch};
+use rusting_brain::{NgramMemory, Optimizer, TokenBatch, TransformerLm};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,14 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(args_override_self = true)]
 struct Args {
+    /// Select the 500M candidate instead of the default 200M model.
+    #[arg(long)]
+    spark500: bool,
+
+    /// 500M only. Zero drops the training head. The default predicts t+2.
+    #[arg(long, requires = "spark500", value_parser = clap::value_parser!(u8).range(0..=2))]
+    mtp_depth: Option<u8>,
+
     /// Pre-tokenized training corpus (`u16` ids in the selected vocabulary). Several files
     /// train as one shuffled stream; a file listed twice counts twice.
     #[arg(long, num_args = 1.., required_unless_present = "eval_only")]
@@ -168,15 +177,26 @@ fn eval_batch(args: &Args) -> usize {
 }
 
 fn build_model(args: &Args, optimizer: &Optimizer) -> Result<TransformerLm> {
-    Ok(TransformerLm::builder()
-        .config(spark12())
+    // Keep RNG draws for depth routing and memory fusions identical with MTP off.
+    let depth = usize::from(args.mtp_depth.unwrap_or(1));
+    let init = if args.spark500 {
+        candidate::with_mtp(depth.max(1))
+    } else {
+        spark12()
+    };
+    let mut model = TransformerLm::builder()
+        .config(init)
         .aux_loss_weight(0.01)
         .router_z_loss_weight(0.001)
         .z_loss(args.z_loss)
         .mixed_precision(args.device.mixed_precision && args.device.gpu)
         .optimizer(optimizer.clone())
         .seed(args.seed)
-        .build()?)
+        .build()?;
+    if args.spark500 && depth == 0 {
+        model.remove_mtp();
+    }
+    Ok(model)
 }
 
 /// Mean next-token loss over `count` windows of `corpus`, read-only for the
@@ -205,8 +225,7 @@ fn mean_loss(
         // activations on the device). Read the trunk logits directly instead
         // and apply the next-token loss ourselves; this also keeps the memory
         // tables read-only during evaluation.
-        let (logits, _cache) = model.forward_batch_memory(&token_batch, &gathered)?;
-        let loss = causal_lm_loss_batch(&logits, &token_batch)?.loss;
+        let loss = model.validation_lm(&token_batch, &gathered)?;
         total += loss as f64 * n as f64;
         done += n;
     }
@@ -216,9 +235,56 @@ fn mean_loss(
 fn main() -> Result<()> {
     let run_started = Instant::now();
     let mut args = Args::parse();
-    let config = spark12();
+    // The full-size feature is experimental. Use the same setting on resume.
+    if let Ok(mode) = std::env::var("SPARK_FP8") {
+        if !cfg!(feature = "cuda")
+            || !args.spark500
+            || !args.device.gpu
+            || args.device.gpu_device != 0
+            || !args.device.mixed_precision
+            || !matches!(mode.as_str(), "all" | "gate" | "down" | "backward")
+            || !(1024..=8192).contains(&(args.seq_len.saturating_mul(args.batch_size)))
+        {
+            bail!(
+                "SPARK_FP8 requires Spark500, mixed CUDA GPU 0 and 1024..8192 microbatch positions"
+            );
+        }
+        #[cfg(feature = "cuda")]
+        rusting_brain::gpu_transformer::enable_spark_fp8(&mode)?;
+        println!("native FP8 train mode={mode}");
+    }
+    #[cfg(feature = "cuda")]
+    struct FlushFp8;
+    #[cfg(feature = "cuda")]
+    impl Drop for FlushFp8 {
+        fn drop(&mut self) {
+            rusting_brain::gpu_transformer::finish_fp8();
+        }
+    }
+    #[cfg(feature = "cuda")]
+    let _flush = FlushFp8;
+    let (config, network, lookup) = if args.spark500 {
+        if args.checkpoint == "runs/spark12/model.rbw" {
+            bail!("choose a distinct --checkpoint for --spark500");
+        }
+        let depth = usize::from(args.mtp_depth.unwrap_or(1));
+        if args.seq_len < depth + 2 {
+            bail!("sequence too short for the selected MTP depth");
+        }
+        let extra = if depth > 0 { candidate::MTP_PARAMS } else { 0 };
+        (
+            candidate::with_mtp(depth),
+            candidate::CORE_PARAMS + extra,
+            candidate::LOOKUP_VALUES,
+        )
+    } else {
+        (spark12(), CORE_PARAMS, LOOKUP_VALUES)
+    };
     let vocab = config.vocab_size;
-    println!("SparkV1.2 · 200M · 16K vocabulary");
+    println!(
+        "SparkV1.2 network={network} lookup={lookup} vocabulary={vocab} mtp={:?}",
+        config.mtp
+    );
     if args.eval_only {
         if args.eval_sequences == 0 {
             bail!("--eval-only requires at least one evaluation window");
@@ -383,13 +449,12 @@ fn main() -> Result<()> {
         build_model(&args, &optimizer)?
     };
     if model.config != config
-        || model.parameter_counts().total != CORE_PARAMS
-        || memory.total_rows() * memory.config().width != LOOKUP_VALUES
+        || model.parameter_counts().total != network
+        || memory.total_rows() * memory.config().width != lookup
     {
         bail!("checkpoint does not match the SparkV1.2 architecture");
     }
     println!("parameter counts: {}", model.parameter_counts());
-    model.set_mtp_loss_weight(0.);
     model.set_z_loss(args.z_loss);
     training::create_parent(Path::new(&args.checkpoint))?;
     args.device.prepare(
@@ -502,9 +567,20 @@ fn main() -> Result<()> {
                     tokens.sequence(*index as usize, args.seq_len, slot);
                 }
                 let token_batch = TokenBatch::new(&scratch[..indices.len()])?;
+                if args.spark500 && args.intervals.reached_limit(step + 1) {
+                    println!("sample_indices={indices:?}");
+                }
                 let (rows, gathered) = gather_memory(&memory, &token_batch);
                 let (total, mut grad_memory) =
                     model.accumulate_step_memory(&token_batch, &gathered)?;
+                if args.spark500
+                    && (!total.lm_loss.is_finite()
+                        || !total.auxiliary_loss.is_finite()
+                        || !total.mtp_loss.is_finite()
+                        || (config.mtp.is_some() && total.mtp_loss <= 0.0))
+                {
+                    bail!("invalid Spark 500M loss at step {step}");
+                }
                 // Preserve per-window lookup updates when batching windows together.
                 if indices.len() > 1 {
                     for g in &mut grad_memory.data {
@@ -530,6 +606,9 @@ fn main() -> Result<()> {
                     .max(args.min_lr_ratio);
             let norm = training::step(&mut model, rate, parts, args.clip_norm)?;
             let advanced = norm.is_finite();
+            if args.spark500 && !advanced {
+                bail!("non-finite gradient at step {step}, restore the last verified checkpoint");
+            }
             if advanced {
                 step = model.optimizer_step();
                 tokens_seen += group.len() * args.seq_len;
@@ -541,7 +620,7 @@ fn main() -> Result<()> {
             } else {
                 println!("step {}: gradient norm {norm}, step skipped", step + 1);
                 // Clear pending n-gram gradients without applying a useful step.
-                memory.step(0.0)?;
+                memory.discard_gradients();
             }
             let clipped = args.clip_norm > 0.0 && norm > args.clip_norm;
             let thresholds = model.depth_thresholds();
@@ -581,6 +660,7 @@ fn main() -> Result<()> {
                 } else {
                     (epoch, batches_done)
                 };
+                let save_start = Instant::now();
                 save_checkpoint(
                     &mut model,
                     &memory,
@@ -589,11 +669,14 @@ fn main() -> Result<()> {
                     epochs_done,
                     batches,
                 )?;
+                println!("save_s={:.5}", save_start.elapsed().as_secs_f64());
                 epoch_saved = last;
             }
             if evaluating {
                 for (name, corpus, offset, count) in &targets {
+                    let eval_start = Instant::now();
                     let loss = mean_loss(&model, &memory, corpus, *offset, *count, &args)?;
+                    println!("eval_s={:.5}", eval_start.elapsed().as_secs_f64());
                     println!("{name}: val_loss={loss:.4} ppl={:.2}", loss.exp());
                     if let Some(file) = &mut csv {
                         write!(file, ",{loss:.5}")?;
@@ -646,6 +729,21 @@ mod tests {
         assert!(Args::try_parse_from(eval).unwrap().eval_only);
         assert!(Args::try_parse_from(["pretrain", "--eval-only"]).is_err());
         assert!(Args::try_parse_from(eval.into_iter().chain(["--resume"])).is_err());
+    }
+
+    #[test]
+    fn mtp_is_opt_in_for_the_original_trainer() {
+        let base = ["pretrain", "--tokens", "unused.u16"];
+        assert!(!Args::try_parse_from(base).unwrap().spark500);
+        assert!(Args::try_parse_from(base.into_iter().chain(["--mtp-depth", "1"])).is_err());
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--spark500", "--mtp-depth", "3"]))
+                .is_err()
+        );
+        assert!(
+            Args::try_parse_from(base.into_iter().chain(["--spark500", "--mtp-depth", "1"]))
+                .is_ok()
+        );
     }
 
     #[test]

@@ -1398,6 +1398,13 @@ pub struct TransformerLm {
     /// [`THRESHOLD_WARMUP`] take the batch quantile as it is.
     #[serde(default)]
     depth_updates: usize,
+    /// Only set inside accumulate_window_gradients. Forward records each
+    /// window's statistic and backward leaves the shared snapshot untouched.
+    #[serde(skip)]
+    window_quantiles: Option<std::sync::OnceLock<Vec<f32>>>,
+    /// Global counts for the active optimizer update. Never checkpoint transient loss units.
+    #[serde(skip)]
+    pub(crate) horizon_counts: Vec<usize>,
     /// Set by [`TransformerLm::set_depth_policy`]. Run state, not serialized.
     #[serde(skip)]
     depth_policy: DepthPolicy,
@@ -1612,6 +1619,8 @@ impl TransformerLm {
             depth_thresholds,
             memory_fusions,
             depth_updates: 0,
+            window_quantiles: None,
+            horizon_counts: Vec::new(),
             depth_policy: DepthPolicy::default(),
             embedding,
             blocks,
@@ -1764,6 +1773,12 @@ impl TransformerLm {
         memory: &Matrix,
     ) -> Result<(Matrix, TransformerCache), NetworkError> {
         self.forward_batch_inner(batch, true, Some(memory))
+    }
+
+    /// Validation never applies training-time routing or the teacher-forced head.
+    pub fn validation_lm(&self, batch: &TokenBatch, memory: &Matrix) -> Result<f32, NetworkError> {
+        let (logits, _) = self.forward_batch_inner(batch, false, Some(memory))?;
+        Ok(causal_lm_loss_batch(&logits, batch)?.loss)
     }
 
     fn forward_batch_with(
@@ -2327,6 +2342,34 @@ impl TransformerLm {
             }
             DepthPolicy::Threshold => {
                 let mut threshold = self.depth_thresholds[pass - 1];
+                if training && let Some(record) = &self.window_quantiles {
+                    let mut quantiles = Vec::new();
+                    for (window, active) in selection.active.chunks_mut(seq_len).enumerate() {
+                        let start = window * seq_len;
+                        let values = &gates[start..start + active.len()];
+                        let mut scores: Vec<_> = values
+                            .iter()
+                            .zip(active.iter())
+                            .filter_map(|(&value, &valid)| valid.then_some(value))
+                            .collect();
+                        let q = quantile(&mut scores, 1.0 - share).ok_or_else(|| {
+                            NetworkError::InvalidConfig("empty routing window".into())
+                        })?;
+                        quantiles.push(q);
+                        let cutoff = if self.depth_updates < THRESHOLD_WARMUP {
+                            q
+                        } else {
+                            threshold
+                        };
+                        for (row, &gate) in active.iter_mut().zip(values) {
+                            *row &= gate > cutoff;
+                        }
+                    }
+                    record.set(quantiles).map_err(|_| {
+                        NetworkError::InvalidConfig("more than one optional routing pass".into())
+                    })?;
+                    return Ok(selection);
+                }
                 if training {
                     let mut scores: Vec<f32> = (0..rows)
                         .filter(|&row| candidates[row])
@@ -4095,7 +4138,7 @@ impl TransformerLm {
                     // Muon's weights keep one FP32 momentum and no second moment.
                     device.set_momentum_only()?;
                 } else if eight_bit {
-                    device.set_8bit_moments(true)?;
+                    device.configure_8bit(true, param.grad.data.is_empty())?;
                 }
             }
             Ok(())
@@ -4668,6 +4711,86 @@ impl TransformerLm {
         &self.depth_thresholds
     }
 
+    /// Number of logical microbatches incorporated into the running thresholds.
+    pub fn depth_updates(&self) -> usize {
+        self.depth_updates
+    }
+
+    /// Like accumulate_step_memory, with a logical routing microbatch of one
+    /// window. All forwards in the update read the same threshold snapshot.
+    /// Returns statistics to replay in global window order after reduction.
+    pub fn accumulate_window_gradients(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+    ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
+        if self.config.mor.is_none() {
+            return self
+                .accumulate_step_memory(batch, memory)
+                .map(|(loss, g)| (loss, g, vec![]));
+        }
+        if self.depth_thresholds.len() != 1
+            || self.depth_policy != DepthPolicy::Threshold
+            || self.config.mor.as_ref().unwrap().gate != GateForm::Plain
+        {
+            return Err(NetworkError::InvalidConfig(
+                "window routing requires one plain threshold".into(),
+            ));
+        }
+        self.window_quantiles = Some(std::sync::OnceLock::new());
+        let result = self.accumulate_step_memory(batch, memory);
+        let recorded = self.window_quantiles.take().unwrap().into_inner();
+        let (loss, grad) = result?;
+        let quantiles = recorded.ok_or_else(|| {
+            NetworkError::InvalidConfig("missing training routing statistics".into())
+        })?;
+        Ok((loss, grad, quantiles))
+    }
+
+    /// Each microbatch contributes its LM mean times n/N during reduction.
+    /// Convert each auxiliary mean to those units independently, even with masks.
+    pub(crate) fn horizon_factor(&self, d: usize, n: usize, nd: usize) -> f32 {
+        if self.horizon_counts.is_empty() {
+            return 1.;
+        }
+        ((self.horizon_counts[0] * nd) as f64 / (self.horizon_counts[d] * n) as f64) as f32
+    }
+
+    pub fn accumulate_global_window(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+        counts: &[usize],
+    ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
+        if counts.len() != 1 + self.config.mtp.as_ref().map_or(0, |h| h.depth)
+            || (0..counts.len()).any(|d| batch.horizon_count(d) > counts[d])
+            || batch.predicted() == 0
+        {
+            return Err(NetworkError::InvalidConfig(
+                "inconsistent prediction counts".into(),
+            ));
+        }
+        self.horizon_counts.extend_from_slice(counts);
+        let result = self.accumulate_window_gradients(batch, memory);
+        self.horizon_counts.clear();
+        result
+    }
+
+    /// Commit the ordered statistics returned by accumulate_window_gradients.
+    pub fn commit_window_quantiles(&mut self, values: &[f32]) -> Result<(), NetworkError> {
+        if !values.is_empty()
+            && (self.depth_thresholds.len() != 1 || values.iter().any(|q| !q.is_finite()))
+        {
+            return Err(NetworkError::InvalidConfig(
+                "invalid routing statistics".into(),
+            ));
+        }
+        for &q in values {
+            self.move_thresholds_to(&[None, Some(q)]);
+        }
+        Ok(())
+    }
+
     /// Replaces the gate threshold of every routed pass after the first, for
     /// a model trained under [`DepthPolicy::TopK`] or a probe. Leaves the
     /// warm-up count alone.
@@ -4726,8 +4849,12 @@ impl TransformerLm {
             let normed = self.final_norm.forward(&output);
             let mut loss =
                 cross_entropy_rows(&self.head_forward(&normed), predicted, |row| targets[row])?;
-            total += loss.loss;
-            loss.grad_logits.data.iter_mut().for_each(|g| *g *= scale);
+            let factor = self.horizon_factor(depth, batch.predicted(), predicted);
+            total += loss.loss * factor;
+            loss.grad_logits
+                .data
+                .iter_mut()
+                .for_each(|g| *g *= scale * factor);
             hidden = output;
             depths.push(MtpDepth {
                 ids,

@@ -432,6 +432,24 @@ impl NgramMemory {
         Ok(())
     }
 
+    /// Abandon a failed update. A zero learning rate would still move Adagrad.
+    pub fn discard_gradients(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Check the merged rows before committing the dense update too.
+    pub fn gradients_finite(&self) -> bool {
+        let Storage::Owned { accumulators, .. } = &self.storage else {
+            return false;
+        };
+        self.pending.iter().all(|(&index, row)| {
+            let square = row.iter().map(|x| x * x).sum::<f32>() / self.config.width as f32;
+            accumulators
+                .get(index as usize)
+                .is_some_and(|acc| (acc + square).is_finite())
+        })
+    }
+
     /// Row-wise Adagrad over the rows touched since the last step:
     /// `acc += mean(g^2)`, `row -= learning_rate * g / (sqrt(acc) + eps)`.
     /// No weight decay. Clears the summed gradient.
@@ -862,6 +880,43 @@ mod tests {
         // A short carry is padded in front.
         memory.rows_for(&[3], &[7], &mut carried);
         assert_eq!(carried, short[8..]);
+    }
+
+    #[test]
+    fn sparse_collisions_merge_before_adagrad_and_discard_does_not_step() {
+        let mut mem = memory();
+        let before = table_snapshot(&mem);
+        let mut rows = vec![u32::MAX; mem.config.tables()];
+        rows[0] = 0;
+        rows[1] = 0;
+        let width = mem.config.width;
+        let grad = Matrix::from_vec(
+            1,
+            mem.config.token_width(),
+            vec![1.; mem.config.token_width()],
+        );
+        mem.accumulate(&rows, &grad).unwrap();
+        mem.discard_gradients();
+        mem.step(1.).unwrap();
+        assert_eq!(table_snapshot(&mem), before);
+        mem.accumulate(&rows, &grad).unwrap();
+        mem.accumulate(&rows, &grad).unwrap();
+        assert!(mem.gradients_finite());
+        mem.step(0.1).unwrap();
+        let after = table_snapshot(&mem);
+        assert_eq!(before[width..], after[width..]);
+        let Storage::Owned { accumulators, .. } = &mem.storage else {
+            unreachable!()
+        };
+        assert_eq!(accumulators[0], 16.);
+        assert!(accumulators[1..].iter().all(|&acc| acc == 0.));
+        mem.accumulate(&rows, &grad).unwrap();
+        mem.step(0.).unwrap();
+        let Storage::Owned { accumulators, .. } = &mem.storage else {
+            unreachable!()
+        };
+        assert_eq!(accumulators[0], 20.);
+        assert_eq!(table_snapshot(&mem), after);
     }
 
     #[test]
