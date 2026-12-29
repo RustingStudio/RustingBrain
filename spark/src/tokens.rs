@@ -16,6 +16,7 @@ pub struct TokenFile {
     map: Mmap,
     /// Tokens skipped before the first window (`path@offset`).
     offset: usize,
+    end: usize,
 }
 
 impl TokenFile {
@@ -41,12 +42,34 @@ impl TokenFile {
         // SAFETY: the input must remain immutable while mapped. The packer
         // publishes complete files and refuses to overwrite an existing one.
         let map = unsafe { Mmap::map(&file)? };
-        Ok(Self { map, offset })
+        let end = map.len() / 2;
+        Ok(Self { map, offset, end })
+    }
+
+    /// Half-open positions in an immutable pack, bounded before permutation.
+    pub fn bounded(
+        path: impl AsRef<Path>,
+        start: usize,
+        end: usize,
+        length: usize,
+    ) -> Result<Self> {
+        let mut file = Self::open(path)?;
+        anyhow::ensure!(
+            length >= 2
+                && start < end
+                && end <= file.end
+                && start.is_multiple_of(length)
+                && end.is_multiple_of(length),
+            "invalid pack range"
+        );
+        file.offset = start;
+        file.end = end;
+        Ok(file)
     }
 
     /// Tokens after the offset.
     pub fn len(&self) -> usize {
-        (self.map.len() / 2).saturating_sub(self.offset)
+        self.end.saturating_sub(self.offset)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -55,7 +78,7 @@ impl TokenFile {
 
     /// Every id in file order.
     pub fn ids(&self) -> impl Iterator<Item = u16> + '_ {
-        self.map[(self.offset * 2).min(self.map.len())..]
+        self.map[self.offset.min(self.end) * 2..self.end * 2]
             .as_chunks::<2>()
             .0
             .iter()
@@ -76,6 +99,10 @@ impl TokenFile {
     /// The caller owns the buffer so that a training loop allocates once and
     /// refills it every step.
     pub fn sequence(&self, index: usize, seq_len: usize, out: &mut Vec<u32>) {
+        assert!(
+            index < self.sequences(seq_len),
+            "window outside bounded range"
+        );
         out.clear();
         let start = (self.offset + index * seq_len) * 2;
         let end = start + seq_len * 2;
@@ -257,6 +284,20 @@ mod tests {
         let mut out = Vec::new();
         corpus.sequence(3, 2, &mut out);
         assert_eq!(out, vec![7, 8]);
+    }
+
+    #[test]
+    fn bounded_windows_never_read_the_suffix() {
+        let f = write_ids(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let t = TokenFile::bounded(f.path(), 2, 6, 2).unwrap();
+        assert_eq!(t.ids().collect::<Vec<_>>(), [3, 4, 5, 6]);
+        assert_eq!(t.sequences(2), 2);
+        let mut v = vec![];
+        t.sequence(1, 2, &mut v);
+        assert_eq!(v, [5, 6]);
+        for (start, end) in [(0, 10), (1, 4), (2, 5), (4, 4), (6, 2)] {
+            assert!(TokenFile::bounded(f.path(), start, end, 2).is_err());
+        }
     }
 
     #[test]

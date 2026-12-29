@@ -2,3 +2,7 @@
 /runs/
 *.rbw*
 *.u16
+*.ngram
+*.opt
+.pending-*/
+step-????????/

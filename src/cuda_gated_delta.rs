@@ -13,11 +13,10 @@
 // into `gpu_model`'s mixer dispatch.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use crate::cuda_flash::compile_ptx;
+use crate::cuda_flash::compile_for;
 use crate::cuda_training::cuda_err;
 use crate::network::NetworkError;
 use cudarc::driver::{CudaContext, CudaFunction};
-use cudarc::nvrtc::Ptx;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -525,14 +524,7 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_taps_backward_indexed: CudaFunction,
 }
 
-fn ptx() -> Result<&'static Ptx, NetworkError> {
-    static PTX: OnceLock<Result<Ptx, String>> = OnceLock::new();
-    PTX.get_or_init(|| compile_ptx(KERNELS).map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| NetworkError::Cuda(format!("Gated DeltaNet kernel compilation failed: {e}")))
-}
-
-/// Compiled once per process and loaded once per device. Fails closed: a
+/// Compiled and loaded once per device. Fails closed: a
 /// Gated DeltaNet layer has no other device path.
 pub(crate) fn kernels(
     device: usize,
@@ -547,7 +539,7 @@ pub(crate) fn kernels(
         return Ok(kernels.clone());
     }
     let module = context
-        .load_module(ptx()?.clone())
+        .load_module(compile_for(context, KERNELS).map_err(cuda_err("Gated DeltaNet compilation"))?)
         .map_err(cuda_err("Gated DeltaNet module loading"))?;
     let get = |name: &str| {
         module

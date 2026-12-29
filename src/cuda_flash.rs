@@ -1095,9 +1095,8 @@ pub(crate) fn flash_kernels(device: usize, context: &Arc<CudaContext>) -> Option
         .entry(device)
         .or_insert_with(|| {
             // `mma.sync` with BF16 needs at least compute_80. Above that the
-            // process target is used, so an sm_89 or sm_120 box gets its own
-            // PTX (UNVERIFIED: no such card has run this).
-            let arch = match nvrtc_arch() {
+            // device's target is used even with mixed generations.
+            let arch = match device_arch(context) {
                 Some((number, name)) if number >= 80 => name,
                 _ => "compute_80",
             };
@@ -1155,10 +1154,36 @@ pub(crate) fn eligible(mixed_precision: bool, head_dim: usize) -> bool {
     mixed_precision && matches!(head_dim, 64 | 128) && !disabled()
 }
 
-/// Compiles `src` for [`nvrtc_arch`], or for NVRTC's default target when the
-/// device or NVRTC cannot be asked. Every kernel source in the crate goes
-/// through here, so the sm_89 and sm_120 kernels of RustingFrame X3 can use
-/// their own instructions.
+/// The training modules are cached by CUDA ordinal. Compile each for that
+/// device, including when a newer and an older GPU share a process.
+pub(crate) fn device_arch(context: &CudaContext) -> Option<(i32, &'static str)> {
+    static ARCHES: OnceLock<Vec<(i32, String)>> = OnceLock::new();
+    let arches = ARCHES.get_or_init(|| {
+        nvrtc_supported_archs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n, format!("compute_{n}")))
+            .collect()
+    });
+    let (major, minor) = context.compute_capability().ok()?;
+    arches
+        .iter()
+        .filter(|(n, _)| *n <= major * 10 + minor)
+        .max_by_key(|(n, _)| n)
+        .map(|(n, name)| (*n, name.as_str()))
+}
+
+pub(crate) fn compile_for(context: &CudaContext, src: &str) -> Result<Ptx, CompileError> {
+    compile_ptx_with_opts(
+        src,
+        CompileOptions {
+            arch: device_arch(context).map(|(_, name)| name),
+            ..Default::default()
+        },
+    )
+}
+
+/// Shared modules outside the training path use a common PTX target.
 pub(crate) fn compile_ptx(src: &str) -> Result<Ptx, CompileError> {
     let options = CompileOptions {
         arch: nvrtc_arch().map(|(_, name)| name),
@@ -1293,7 +1318,7 @@ mod tests {
             return;
         };
         let (major, minor) = context.compute_capability().unwrap();
-        let arch = super::nvrtc_arch();
+        let arch = super::device_arch(&context);
         eprintln!("device 0 is {major}.{minor}, NVRTC target {arch:?}");
         assert!(arch.is_some_and(|(number, _)| number <= major * 10 + minor));
         if major < 8 {

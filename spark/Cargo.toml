@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
-description = "SparkV1.2 single-device training reference"
+description = "SparkV1.2 synchronous training"
 
 [dependencies]
 rusting_brain = { path = "..", features = ["spark12"] }
@@ -12,12 +12,17 @@ clap = { version = "4", features = ["derive"] }
 rand = "0.8"
 anyhow = "1"
 memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ctrlc = "3"
 
 [dev-dependencies]
 tempfile = "3"
 
 [features]
 cuda = ["rusting_brain/cuda"]
+nccl = ["cuda", "rusting_brain/nccl"]
 
 [profile.dev]
 debug = 0

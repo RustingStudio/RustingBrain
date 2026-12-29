@@ -1,8 +1,8 @@
 # SparkV1.2 · 200M
 
-This repository contains a single-device pretraining reference and the complete RustingBrain 6.1 source it builds against. The trainer uses a local Cargo path. The model weights, training corpus and optimizer state stay outside Git.
+This checkout contains the original `pretrain` CLI and a synchronous one- or two-GPU `curriculum` runner. Both use the local RustingBrain path. The model weights, training corpus and optimizer state stay outside Git.
 
-**For the RTX 5060 and RTX 3060 project**, give Codex [the implementation brief](MULTI_GPU.md). The reference currently trains on one device at a time.
+**[Launch commands and measured GPU results](MULTI_GPU_RESULTS.md)** cover synthetic smoke, private verification, a bounded pilot, full training, resume and evaluation. The [implementation brief](MULTI_GPU.md) describes the design goals.
 
 ## Smoke test
 
@@ -34,7 +34,7 @@ manifest="$PWD/spark/plan/SHA256SUMS"
 (cd "$SPARK_DATA" && sha256sum --strict -c "$manifest")
 ```
 
-The three `packs/train-*.u16` files store little-endian IDs. Reserve `dev/` for validation. [The schedule](plan/slices.json) uses half-open ranges measured in positions. Its 40 slices contain 122,070 updates of 8,192 positions each. The 25,000-step preview counts toward the total. The reference CLI shuffles complete input files or their suffixes. The multi-GPU project must add bounded slices before launching this curriculum.
+The three `packs/train-*.u16` files store little-endian IDs. Reserve `dev/` for validation. [The schedule](plan/slices.json) uses half-open ranges measured in positions. Its 40 slices contain 122,070 updates of 8,192 positions each. The 25,000-step preview counts toward the total. Use `curriculum` to enforce the bounds before shuffling. The reference CLI still shuffles whole files or their suffixes.
 
 | Length | Windows | Positions | Updates |
 |---|---:|---:|---:|

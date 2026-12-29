@@ -541,7 +541,7 @@ fn main() -> Result<()> {
             } else {
                 println!("step {}: gradient norm {norm}, step skipped", step + 1);
                 // Clear pending n-gram gradients without applying a useful step.
-                memory.step(0.0)?;
+                memory.discard_gradients();
             }
             let clipped = args.clip_norm > 0.0 && norm > args.clip_norm;
             let thresholds = model.depth_thresholds();

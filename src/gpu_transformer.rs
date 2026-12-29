@@ -1914,7 +1914,7 @@ impl DeviceParam {
 }
 
 /// `x *= s` over the first `n` values.
-fn scale_device(
+pub(crate) fn scale_device(
     context: &GpuContext,
     x: &mut CudaSlice<f32>,
     n: usize,

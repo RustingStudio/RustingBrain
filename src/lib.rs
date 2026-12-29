@@ -140,6 +140,7 @@ pub mod mla;
 pub mod mmdit;
 pub mod moe;
 pub mod mtp;
+pub mod multi_gpu;
 pub mod muon;
 pub mod network;
 pub mod ngram_memory;

@@ -1,6 +1,6 @@
 //! Fail-closed FP32 CUDA fitting.  All state below is owned by `CudaSlice`s;
 //! host pointers are only used by cudarc's checked copy operations.
-use crate::cuda_flash::compile_ptx;
+use crate::cuda_flash::compile_for;
 use crate::{
     Activation, CudaTrainingCheckpoint, Dataset, Loss, Network, NetworkError, Optimizer,
     TrainConfig, TrainingHistory,
@@ -9,7 +9,6 @@ use cudarc::cublas::{CudaBlas, Gemm, GemmConfig, sys::cublasOperation_t};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use cudarc::nvrtc::Ptx;
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{
     collections::HashMap,
@@ -1285,7 +1284,7 @@ pub fn cuda_doctor(
     })?;
     let stream = ctx.new_stream().map_err(cuda_err("stream creation"))?;
     let _blas = CudaBlas::new(stream.clone()).map_err(cuda_err("cuBLAS initialization"))?;
-    let ptx = compile_ptx(KERNELS)
+    let ptx = compile_for(&ctx, KERNELS)
         .map_err(|e| NetworkError::Cuda(format!("CUDA kernel compilation failed: {e}")))?;
     let module = ctx
         .load_module(ptx)
@@ -1360,15 +1359,6 @@ fn is_out_of_memory(message: &str) -> bool {
         || lowered.contains("memoryallocation")
 }
 
-/// nvrtc compilation of [`KERNELS`] costs a few hundred milliseconds and the
-/// source never varies, so a campaign running dozens of sessions compiles once.
-fn kernel_ptx() -> Result<&'static Ptx, NetworkError> {
-    static PTX: OnceLock<Result<Ptx, String>> = OnceLock::new();
-    PTX.get_or_init(|| compile_ptx(KERNELS).map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| NetworkError::Cuda(format!("CUDA kernel compilation failed: {e}")))
-}
-
 /// Creating a `CudaContext` and loading a module are per-process costs, not
 /// per-session ones. Device buffers still belong to their session and are freed
 /// when it drops; only the context and the compiled module are shared.
@@ -1383,12 +1373,16 @@ pub(crate) fn device_context(
         .lock()
         .map_err(|_| NetworkError::Cuda("CUDA context cache lock was poisoned".into()))?;
     if let Some(entry) = contexts.get(&device) {
+        entry
+            .0
+            .bind_to_thread()
+            .map_err(cuda_err("bind cached CUDA context"))?;
         return Ok(entry.clone());
     }
     let ctx = CudaContext::new(device).map_err(cuda_err("CUDA driver/device initialization"))?;
     keep_freed_memory(&ctx)?;
     let module = ctx
-        .load_module(kernel_ptx()?.clone())
+        .load_module(compile_for(&ctx, KERNELS).map_err(cuda_err("training kernel compilation"))?)
         .map_err(cuda_err("CUDA module loading"))?;
     contexts.insert(device, (ctx.clone(), module.clone()));
     Ok((ctx, module))
@@ -1441,7 +1435,6 @@ pub(crate) fn release_freed_memory(device: usize) -> Result<(), NetworkError> {
 
 /// The most device memory the default pool has held since the last call, in
 /// bytes; the call starts the next window. Measurement only.
-#[cfg(test)]
 pub(crate) fn reserved_high_water(device: usize) -> Result<u64, NetworkError> {
     use cudarc::driver::sys;
     let (ctx, _) = device_context(device)?;
