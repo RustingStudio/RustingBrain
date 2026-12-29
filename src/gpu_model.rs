@@ -9195,48 +9195,74 @@ pub(crate) fn backward_swiglu(
         .as_ref()
         .ok_or_else(|| NetworkError::Cuda("the SwiGLU cache has no down projection".into()))?;
     let mut grad_hidden = gpu.uninit(rows * width)?;
-    gpu.linear_packed_backward_input(
-        &down.all(),
-        inner,
-        width,
-        &grad_output_act.all(),
-        narrow,
-        false,
-        &mut grad_hidden,
-        rows,
-        0.0,
-    )?;
-    gpu.accumulate_projection_grad(
-        &mut ffn.down,
-        &grad_output_act.all(),
-        &cache.hidden.all(),
-        narrow,
-        rows,
-    )?;
-
+    if !(narrow
+        && ffn.down.lora.is_none()
+        && crate::gpu_transformer::spark_fp8::backward_pair(
+            gpu.context,
+            &down.all(),
+            &cache.hidden.all(),
+            &grad_output.all(),
+            &mut grad_hidden,
+            &mut [device_of_mut(&mut ffn.down)?],
+            rows,
+        )?)
+    {
+        gpu.linear_packed_backward_input(
+            &down.all(),
+            inner,
+            width,
+            &grad_output_act.all(),
+            narrow,
+            false,
+            &mut grad_hidden,
+            rows,
+            0.0,
+        )?;
+        gpu.accumulate_projection_grad(
+            &mut ffn.down,
+            &grad_output_act.all(),
+            &cache.hidden.all(),
+            narrow,
+            rows,
+        )?;
+    }
     let grad_gate_up = gpu.swiglu_backward(&cache.gate_up, &grad_hidden, rows, width, narrow)?;
 
     // The fused projection *writes* `grad_input`, and in the MoE layer the
     // shared expert runs before anything scatters into the same buffer. That is
     // what lets the caller leave it uninitialized.
-    gpu.linear_packed_backward_input(
-        &cache.weights.all(),
-        2 * width,
-        inner,
-        &grad_gate_up.all(),
-        narrow,
-        false,
-        grad_input,
-        rows,
-        0.0,
-    )?;
-    gpu.accumulate_packed_projection_grad(
-        &mut [&mut ffn.gate, &mut ffn.up],
-        &grad_gate_up.all(),
-        &input.all(),
-        narrow,
-        rows,
-    )?;
+    if !(narrow
+        && ffn.gate.lora.is_none()
+        && ffn.up.lora.is_none()
+        && crate::gpu_transformer::spark_fp8::backward_pair(
+            gpu.context,
+            &cache.weights.all(),
+            &input.all(),
+            &grad_gate_up.all(),
+            grad_input,
+            &mut [device_of_mut(&mut ffn.gate)?, device_of_mut(&mut ffn.up)?],
+            rows,
+        )?)
+    {
+        gpu.linear_packed_backward_input(
+            &cache.weights.all(),
+            2 * width,
+            inner,
+            &grad_gate_up.all(),
+            narrow,
+            false,
+            grad_input,
+            rows,
+            0.0,
+        )?;
+        gpu.accumulate_packed_projection_grad(
+            &mut [&mut ffn.gate, &mut ffn.up],
+            &grad_gate_up.all(),
+            &input.all(),
+            narrow,
+            rows,
+        )?;
+    }
     Ok(())
 }
 

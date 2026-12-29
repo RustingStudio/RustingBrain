@@ -1,10 +1,9 @@
 //! Disposable training benchmark. No checkpoint is read or written.
-mod architecture;
 
 use anyhow::{Result, ensure};
-use architecture::{CORE_PARAMS, LOOKUP_VALUES, MTP_PARAMS, spark500};
 use clap::Parser;
 use rusting_brain::{NgramMemory, TokenBatch, TransformerLm};
+use spark_training::spark500::{CORE_PARAMS, LOOKUP_VALUES, MTP_PARAMS, with_mtp as spark500};
 use spark_training::{
     tokens::Corpus,
     training::{self, Device, gather_memory},
@@ -92,6 +91,19 @@ fn fill(buf: &mut Vec<u32>, len: usize, state: &mut u64) {
 fn main() -> Result<()> {
     let start_process = Instant::now();
     let args = Args::parse();
+    if let Ok(mode) = std::env::var("SPARK_FP8") {
+        ensure!(
+            args.device.gpu_device == 0 && args.second.is_none() && args.device.mixed_precision,
+            "FP8 experiment must run only on GPU 0 with mixed precision"
+        );
+        ensure!(
+            matches!(mode.as_str(), "all" | "gate" | "down" | "backward"),
+            "invalid FP8 product set"
+        );
+        #[cfg(feature = "cuda")]
+        rusting_brain::gpu_transformer::enable_spark_fp8(&mode)?;
+        println!("native FP8 train mode={mode}");
+    }
     let parts = validate(&args)?;
     let total = args.warmup + args.steps;
     let corpus = args

@@ -145,6 +145,8 @@ impl Worker {
                 for job in rx {
                     job(&mut replica);
                 }
+                #[cfg(feature = "cuda")]
+                rusting_brain::gpu_transformer::finish_fp8();
                 drop(replica);
                 let _ = done.send(());
             })?;

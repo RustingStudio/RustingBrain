@@ -27,6 +27,8 @@
 //!   `backward`, `train_step`, `sync_from_device`) returns the recorded
 //!   [`NetworkError::Cuda`]. Nothing falls back to the CPU silently.
 
+#[path = "spark_fp8.rs"]
+pub(crate) mod spark_fp8;
 use crate::activations::softmax;
 use crate::cuda_training::{cfg, cuda_alloc_err, cuda_err, device_context};
 use crate::matrix::Matrix;
@@ -39,6 +41,9 @@ use cudarc::cublas::{
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
+};
+pub use spark_fp8::{
+    enable as enable_spark_fp8, finish as finish_fp8, verify_products as verify_fp8_products,
 };
 use std::any::TypeId;
 use std::sync::{Arc, Mutex};
@@ -2141,6 +2146,13 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     out_narrow: bool,
     c: &mut C,
 ) -> Result<(), NetworkError> {
+    if narrow
+        && !out_narrow
+        && !context.half_accumulate
+        && spark_fp8::run(context, &config, a, b, c)?
+    {
+        return Ok(());
+    }
     // Wide operands keep the `32F_FAST_16BF` compute type `gemm_dispatch`
     // uses, so a buffer that stayed FP32 (the routed feed-forward's, whose
     // gathers and scatters are FP32 kernels) runs on exactly the kernel it ran

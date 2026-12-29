@@ -20,7 +20,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 memmap2 = "0.9"
-cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "cublas", "nvrtc", "runtime", "dynamic-loading", "cuda-13010", "f16"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "cublas", "cublaslt", "nvrtc", "runtime", "dynamic-loading", "cuda-13010", "f16"] }
 tract-onnx = { version = "0.21", optional = true }
 # Decoders only: the default feature set pulls in every format plus their
 # encoders, and a dataset loader reads PNG and JPEG.

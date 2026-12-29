@@ -1,13 +1,40 @@
-//! Single-device SparkV1.2 500M training configuration and fragment batching.
+//! Shared SparkV1.2 500M training configuration and fragment batching.
 #[cfg(test)]
 use rusting_brain::TokenBatch;
 use rusting_brain::{
-    ExitedRows, GateForm, LoopConfig, MixerKind::*, MlaConfig, MorConfig, NgramMemoryConfig,
-    TransformerConfig, gated_delta::GatedDeltaConfig,
+    ExitedRows, GateForm, LoopConfig, MixerKind::*, MlaConfig, MorConfig, MtpConfig,
+    NgramMemoryConfig, TransformerConfig, gated_delta::GatedDeltaConfig,
 };
 
 pub const CORE_PARAMS: usize = 496_790_600;
 pub const LOOKUP_VALUES: usize = 300_004_992;
+
+pub const MTP_PARAMS: usize = 22_615_040;
+pub const MTP_WEIGHT: f32 = 0.1;
+
+/// Depth one predicts t+2, conditioned on the next token and the trunk.
+/// The optional second depth shares the full head. A zero depth removes it.
+pub fn with_mtp(depth: usize) -> TransformerConfig {
+    let mut c = config();
+    if depth > 0 {
+        c.mtp = Some(MtpConfig::new(depth, Attention, MTP_WEIGHT));
+    }
+    c
+}
+
+#[test]
+fn shared_prediction_head() {
+    for depth in 0..=2 {
+        let c = with_mtp(depth);
+        c.validate().unwrap();
+        let extra = if depth == 0 { 0 } else { MTP_PARAMS };
+        assert_eq!(c.parameter_counts().total, CORE_PARAMS + extra);
+        assert_eq!(c.mtp.as_ref().map(|h| h.depth).unwrap_or(0), depth);
+        let mut trunk = c;
+        trunk.mtp = None;
+        assert_eq!(trunk, config());
+    }
+}
 
 /// The spark12 Cargo feature enables a direct mandatory first pass.
 pub fn config() -> TransformerConfig {

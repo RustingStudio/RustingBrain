@@ -1,7 +1,6 @@
 //! SparkV1.2 single-device pretraining and evaluation.
 //! The existing 200M configuration remains the default.
-#[path = "spark500/architecture.rs"]
-mod candidate;
+use spark_training::spark500 as candidate;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -181,7 +180,7 @@ fn build_model(args: &Args, optimizer: &Optimizer) -> Result<TransformerLm> {
     // Keep RNG draws for depth routing and memory fusions identical with MTP off.
     let depth = usize::from(args.mtp_depth.unwrap_or(1));
     let init = if args.spark500 {
-        candidate::spark500(depth.max(1))
+        candidate::with_mtp(depth.max(1))
     } else {
         spark12()
     };
@@ -236,6 +235,34 @@ fn mean_loss(
 fn main() -> Result<()> {
     let run_started = Instant::now();
     let mut args = Args::parse();
+    // The full-size feature is experimental. Use the same setting on resume.
+    if let Ok(mode) = std::env::var("SPARK_FP8") {
+        if !cfg!(feature = "cuda")
+            || !args.spark500
+            || !args.device.gpu
+            || args.device.gpu_device != 0
+            || !args.device.mixed_precision
+            || !matches!(mode.as_str(), "all" | "gate" | "down" | "backward")
+            || !(1024..=8192).contains(&(args.seq_len.saturating_mul(args.batch_size)))
+        {
+            bail!(
+                "SPARK_FP8 requires Spark500, mixed CUDA GPU 0 and 1024..8192 microbatch positions"
+            );
+        }
+        #[cfg(feature = "cuda")]
+        rusting_brain::gpu_transformer::enable_spark_fp8(&mode)?;
+        println!("native FP8 train mode={mode}");
+    }
+    #[cfg(feature = "cuda")]
+    struct FlushFp8;
+    #[cfg(feature = "cuda")]
+    impl Drop for FlushFp8 {
+        fn drop(&mut self) {
+            rusting_brain::gpu_transformer::finish_fp8();
+        }
+    }
+    #[cfg(feature = "cuda")]
+    let _flush = FlushFp8;
     let (config, network, lookup) = if args.spark500 {
         if args.checkpoint == "runs/spark12/model.rbw" {
             bail!("choose a distinct --checkpoint for --spark500");
@@ -246,7 +273,7 @@ fn main() -> Result<()> {
         }
         let extra = if depth > 0 { candidate::MTP_PARAMS } else { 0 };
         (
-            candidate::spark500(depth),
+            candidate::with_mtp(depth),
             candidate::CORE_PARAMS + extra,
             candidate::LOOKUP_VALUES,
         )
