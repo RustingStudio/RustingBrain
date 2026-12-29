@@ -1,6 +1,6 @@
 # SparkV1.2
 
-[500M CUDA trainer and throughput comparison](FIT500.md) · [200M reference](#200m-reference)
+[500M CUDA trainer and throughput comparison](FIT500.md) · [500M multi-GPU and FP8 benchmarks](SPARK500_BENCH.md) | [200M reference](#200m-reference)
 
 ## 200M reference
 
