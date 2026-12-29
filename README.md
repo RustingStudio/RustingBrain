@@ -1,9 +1,9 @@
 # RustingBrain
 
-**SparkV1.2** · [Build and test the 200M trainer](spark/README.md) · [Two-GPU implementation brief](spark/MULTI_GPU.md)
+**SparkV1.2** · [500M grouped CUDA trainer](spark/FIT500.md) · [200M trainer](spark/README.md) · [Two-GPU implementation brief](spark/MULTI_GPU.md)
 
-A deep-learning library in Rust, from a two-layer XOR network up to a
-300M-parameter transformer language model trained on one desktop GPU.
+RustingBrain is a deep-learning library written in Rust. Its examples range
+from a two-layer XOR network to training SparkV1.2 500M on one RTX 3060.
 
 The CPU and CUDA paths need no Python or C++ build step. The CUDA
 kernels are compiled at startup by NVRTC and the rest is Rust.

@@ -4500,6 +4500,54 @@ impl TransformerLm {
             .map(|(loss, grad, _)| (loss, grad))
     }
 
+    /// Accumulate one CUDA batch of isolated document fragments. The LM loss
+    /// stays a per-batch mean. LM and z gradients use `targets`, the total
+    /// number of valid next-token predictions in the entire optimizer update.
+    /// Sum these gradients without dividing again by the number of batches.
+    /// Only for the dense, no-MTP Spark layout with zero depth auxiliary weight.
+    #[cfg(feature = "cuda")]
+    pub fn accumulate_spark_fragment(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+        targets: usize,
+    ) -> Result<(TotalLoss, Matrix), NetworkError> {
+        self.check_not_quantized("be trained")?;
+        self.check_length(batch.seq_len(), 0)?;
+        self.check_memory(batch.rows(), Some(memory))?;
+        if self.config.mtp.is_some()
+            || !self.config.moe_layers.is_empty()
+            || self.config.mor.as_ref().is_some_and(|c| c.aux_weight != 0.)
+            || targets < batch.predicted()
+            || targets == 0
+        {
+            return Err(NetworkError::InvalidConfig(
+                "bad fragment configuration".into(),
+            ));
+        }
+        let context = self.device.clone().ok_or_else(|| {
+            NetworkError::InvalidConfig("fragment accumulation requires CUDA".into())
+        })?;
+        let (lm_loss, auxiliary_loss, mtp_loss, grad) = crate::gpu_model::train_step(
+            self,
+            &context,
+            batch,
+            false,
+            Some(memory),
+            None,
+            targets,
+        )?;
+        self.check_device()?;
+        Ok((
+            TotalLoss {
+                lm_loss,
+                auxiliary_loss,
+                mtp_loss,
+            },
+            grad,
+        ))
+    }
+
     /// [`TransformerLm::accumulate_step`] for the next chunk of each stream,
     /// continuing from `carry` as [`TransformerLm::forward_batch_carried`]
     /// does. Returns the loss, `dL/dmemory` (empty without a memory) and the
@@ -4555,6 +4603,7 @@ impl TransformerLm {
                 due,
                 memory,
                 carry.as_deref_mut(),
+                batch.predicted(),
             )?;
             self.check_device()?;
 

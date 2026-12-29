@@ -1,4 +1,8 @@
-# SparkV1.2 · 200M
+# SparkV1.2
+
+[500M CUDA trainer and throughput comparison](FIT500.md) · [200M reference](#200m-reference)
+
+## 200M reference
 
 This checkout contains the original `pretrain` CLI and a synchronous one- or two-GPU `curriculum` runner. Both use the local RustingBrain path. The model weights, training corpus and optimizer state stay outside Git.
 
