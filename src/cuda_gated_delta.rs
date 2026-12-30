@@ -256,42 +256,59 @@ __device__ __forceinline__ void gdn_mma(float*c,unsigned a0,unsigned a1,unsigned
     :"+f"(c[0]),"+f"(c[1]),"+f"(c[2]),"+f"(c[3]):"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
 #endif
 }
-template<class FA,class FB,class FO>
+// A warp on the wide SM120 backward path handles two adjacent N tiles.
+// They have the same A fragment, including its high/low TF32 split.
+template<int Tiles=1,class FA,class FB,class FO>
 __device__ __forceinline__ void gdn_mm(int rows,int cols,int K,FA A,FB B,FO out){
   int lane=threadIdx.x&31,warp=threadIdx.x>>5,warps=blockDim.x>>5;
-  int tc=(cols+7)>>3,tiles=((rows+15)>>4)*tc,g=lane>>2,q=lane&3;
+  int tc=(cols+8*Tiles-1)/(8*Tiles),tiles=((rows+15)>>4)*tc,g=lane>>2,q=lane&3;
   for(int tile=warp;tile<tiles;tile+=warps){
-    int r0=(tile/tc)<<4,n0=(tile%tc)<<3;
-    float c[4]={0.f,0.f,0.f,0.f};
+    int r0=(tile/tc)<<4,n0=(tile%tc)*(8*Tiles);
+    float c[Tiles][4]={};
 #if __CUDA_ARCH__>=800
-    int ra=r0+g,rb=ra+8,nb=n0+g;bool va=ra<rows,vb=rb<rows,vn=nb<cols;
+    int ra=r0+g,rb=ra+8;bool va=ra<rows,vb=rb<rows;
     for(int k0=0;k0<K;k0+=8){int ka=k0+q,kb=ka+4;bool ok=ka<K,ok2=kb<K;
       float a0=va&&ok?A(ra,ka):0.f,a1=vb&&ok?A(rb,ka):0.f,a2=va&&ok2?A(ra,kb):0.f,a3=vb&&ok2?A(rb,kb):0.f;
-      float b0=vn&&ok?B(ka,nb):0.f,b1=vn&&ok2?B(kb,nb):0.f;
       // 3xTF32: each operand as a TF32 head plus a TF32 tail; the three
       // products other than tail x tail keep FP32-level accuracy, which
       // the parity tolerances need (one TF32 pass misses them by 5e-4).
-      unsigned hi[6],lo[6];float f[6]={a0,a1,a2,a3,b0,b1};
+      auto split=[](float v,unsigned& hi,unsigned& lo){
+        asm("cvt.rna.tf32.f32 %0, %1;":"=r"(hi):"f"(v));
+        float rest=v-__uint_as_float(hi);
+        asm("cvt.rna.tf32.f32 %0, %1;":"=r"(lo):"f"(rest));
+      };
+      unsigned hi[4],lo[4];float f[4]={a0,a1,a2,a3};
 #pragma unroll
-      for(int j=0;j<6;j++){asm("cvt.rna.tf32.f32 %0, %1;":"=r"(hi[j]):"f"(f[j]));
-        float rest=f[j]-__uint_as_float(hi[j]);asm("cvt.rna.tf32.f32 %0, %1;":"=r"(lo[j]):"f"(rest));}
-      gdn_mma(c,lo[0],lo[1],lo[2],lo[3],hi[4],hi[5]);
-      gdn_mma(c,hi[0],hi[1],hi[2],hi[3],lo[4],lo[5]);
-      gdn_mma(c,hi[0],hi[1],hi[2],hi[3],hi[4],hi[5]);}
-    int rr[4]={r0+g,r0+g,r0+g+8,r0+g+8},nn[4]={n0+2*q,n0+2*q+1,n0+2*q,n0+2*q+1};
-#else
-    int rr[4],nn[4];
-    for(int j=0;j<4;j++){rr[j]=r0+g+(j>>1)*8;nn[j]=n0+2*q+(j&1);
-      if(rr[j]<rows&&nn[j]<cols)for(int k=0;k<K;k++)c[j]+=A(rr[j],k)*B(k,nn[j]);}
+      for(int j=0;j<4;j++)split(f[j],hi[j],lo[j]);
+#pragma unroll
+      for(int i=0;i<Tiles;i++){
+        int nb=n0+8*i+g;unsigned h0,h1,l0,l1;
+        split(nb<cols&&ok?B(ka,nb):0.f,h0,l0);
+        split(nb<cols&&ok2?B(kb,nb):0.f,h1,l1);
+        gdn_mma(c[i],lo[0],lo[1],lo[2],lo[3],h0,h1);
+        gdn_mma(c[i],hi[0],hi[1],hi[2],hi[3],l0,l1);
+        gdn_mma(c[i],hi[0],hi[1],hi[2],hi[3],h0,h1);
+      }
+    }
 #endif
 #pragma unroll
-    for(int j=0;j<4;j++)if(rr[j]<rows&&nn[j]<cols)out(rr[j],nn[j],c[j]);
+    for(int i=0;i<Tiles;i++){
+#pragma unroll
+      for(int j=0;j<4;j++){
+        int r=r0+g+(j>>1)*8,n=n0+8*i+2*q+(j&1);
+        if(r>=rows||n>=cols)continue;
+#if __CUDA_ARCH__<800
+        for(int k=0;k<K;k++)c[i][j]+=A(r,k)*B(k,n);
+#endif
+        out(r,n,c[i][j]);
+      }
+    }
   }
 }
 extern "C" __global__ void gdn_chunk_prepare(float*u,float*w,float*m,float*cum_out,const float*q,
     const float*k,const float*v,int ldv,const float*beta,const float*log_alpha,int heads,int dk,int dv,
     int seq_len,int C,int chunks){
-  extern __shared__ float sh[];float*n=sh,*cum=sh+C*C,*bt=cum+C;
+  extern __shared__ float prep[];float*n=prep,*cum=prep+C*C,*bt=cum+C;
   int b=blockIdx.x,chunk=b%chunks,sh_=b/chunks,h=sh_%heads,seq=sh_/heads;
   int row0=seq*seq_len+chunk*C,count=min(C,seq_len-chunk*C),tid=threadIdx.x,nt=blockDim.x,qk=heads*dk;
   if(tid==0){float s=0.f;for(int t=0;t<C;t++){float bv=0.f;
@@ -523,29 +540,29 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
     __syncthreads();
     for(int t=tid;t<count;t+=nt)e[t]=expf(cum[last]-cum[t]);
     // N = strict lower (K K^T) o Gamma and D = U - W^ S_0^T.
-    gdn_mm(count,C,dk,[&](int t,int c){return KR(t)[c];},[&](int c,int i){return i<count?KR(i)[c]:0.f;},
+    gdn_mm<Full?2:1>(count,C,dk,[&](int t,int c){return KR(t)[c];},[&](int c,int i){return i<count?KR(i)[c]:0.f;},
       [&](int t,int i,float x){N[t*C+i]=i<t?x*BIG(t,i):0.f;});
-    gdn_mm(count,dv,dk,[&](int t,int c){return W[t*dk+c];},[&](int c,int a){return S0[a*dk+c];},
+    gdn_mm<Full?2:1>(count,dv,dk,[&](int t,int c){return W[t*dk+c];},[&](int c,int a){return S0[a*dk+c];},
       [&](int t,int a,float x){D[t*dv+a]=U[t*dv+a]-x;});
     __syncthreads();
     // S_C = gamma_C S_0 + D^T diag(e) K and O = diag(gamma) Q S_0^T + M D.
     // dD = diag(e) K dS^T + M^T dO, k running over dk and then the chunk.
-    gdn_mm(count,dv,dk+count,
+    gdn_mm<Full?2:1>(count,dv,dk+count,
       [&](int t,int j){return j<dk?e[t]*KR(t)[j]:(j-dk>=t?M[(j-dk)*C+t]:0.f);},
       [&](int j,int a){return j<dk?GS[a*dk+j]:GO(j-dk,a);},[&](int t,int a,float x){GD[t*dv+a]=x;});
-    gdn_mm(count,dk,dv,[&](int t,int a){return D[t*dv+a];},[&](int a,int c){return GS[a*dk+c];},
+    gdn_mm<Full?2:1>(count,dk,dv,[&](int t,int a){return D[t*dv+a];},[&](int a,int c){return GS[a*dk+c];},
       [&](int t,int c,float x){GP[t*dk+c]=x;});
-    gdn_mm(count,C,dv,[&](int t,int a){return GO(t,a);},[&](int a,int i){return i<count?D[i*dv+a]:0.f;},
+    gdn_mm<Full?2:1>(count,C,dv,[&](int t,int a){return GO(t,a);},[&](int a,int i){return i<count?D[i*dv+a]:0.f;},
       [&](int t,int i,float x){GM[t*C+i]=i<=t?x:0.f;});
     // gg, gb and gc are sums over many terms: shared atomics.
-    gdn_mm(count,dv,dk,[&](int t,int c){return QR(t)[c];},[&](int c,int a){return S0[a*dk+c];},
+    gdn_mm<Full?2:1>(count,dv,dk,[&](int t,int c){return QR(t)[c];},[&](int c,int a){return S0[a*dk+c];},
       [&](int t,int a,float x){float o=GO(t,a);if(o!=0.f)atomicAdd(&gg[t],o*x);});
     {float p=0.f;for(int idx=tid;idx<dv*dk;idx+=nt)p+=GS[idx]*S0[idx];atomicAdd(&gg[last],p);}
     __syncthreads();
     // D = U - W^ S_0^T: dW^'s right side -dD S_0, into D's room (D is
     // done with), and T = (I + diag(beta) N)^-1 into GN's (not yet used),
     // a row at a time: T_t = e_t - beta_t sum_{i<t} N_ti T_i.
-    gdn_mm(count,dk,dv,[&](int t,int a){return GD[t*dv+a];},[&](int a,int c){return S0[a*dk+c];},
+    gdn_mm<Full?2:1>(count,dk,dv,[&](int t,int a){return GD[t*dv+a];},[&](int a,int c){return S0[a*dk+c];},
       [&](int t,int c,float x){D[t*dk+c]=-x;});
     if(C!=64){
       for(int j=tid;j<C;j+=nt)GN[j]=j==0?1.f:0.f;
@@ -563,13 +580,13 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
       return GN[i*C+t];
     };
     // The solves' transposes: dW^ and dU are T^T times their right sides.
-    gdn_mm(count,dk,count,inverse_t,[&](int i,int c){return D[i*dk+c];},
+    gdn_mm<Full?2:1>(count,dk,count,inverse_t,[&](int i,int c){return D[i*dk+c];},
       [&](int t,int c,float x){GW[t*dk+c]=x;});
-    gdn_mm(count,dv,count,inverse_t,[&](int i,int a){return GD[i*dv+a];},
+    gdn_mm<Full?2:1>(count,dv,count,inverse_t,[&](int i,int a){return GD[i*dv+a];},
       [&](int t,int a,float x){RU[t*dv+a]=x;});
     __syncthreads();
     // The solves' gradients in N and beta; W^'s right side beta gamma K, U's beta V.
-    gdn_mm(count,C,dk+dv,[&](int t,int j){return j<dk?GW[t*dk+j]:RU[t*dv+j-dk];},
+    gdn_mm<Full?2:1>(count,C,dk+dv,[&](int t,int j){return j<dk?GW[t*dk+j]:RU[t*dv+j-dk];},
       [&](int j,int i){return i<count?(j<dk?W[i*dk+j]:U[i*dv+j-dk]):0.f;},
       [&](int t,int i,float x){float l=-x;if(i<t){GN[t*C+i]=bt[t]*l;atomicAdd(&gb[t],N[t*C+i]*l);}
         else GN[t*C+i]=0.f;});
@@ -582,23 +599,34 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
     __syncthreads();
     // dQ = diag(gamma) dO S_0 + (dM o Gamma) K; dK from dP, dW^, dM^T Q and
     // both sides of dN, the two dN terms sharing K's rows.
-    gdn_mm(count,dk,dv+count,
+    gdn_mm<Full?2:1>(count,dk,dv+count,
       [&](int t,int j){if(j<dv)return gam[t]*GO(t,j);int i=j-dv;return i<=t?GM[t*C+i]*BIG(t,i):0.f;},
       [&](int j,int c){return j<dv?S0[j*dk+c]:KR(j-dv)[c];},
       [&](int t,int c,float x){gq[(size_t)(row0+t)*qk+h*dk+c]=x;});
-    gdn_mm(count,dk,2*count,
+    gdn_mm<Full?2:1>(count,dk,2*count,
       [&](int t,int j){if(j<count)return j>=t?GM[j*C+t]*BIG(j,t):0.f;int i=j-count;
         return i<t?GN[t*C+i]*BIG(t,i):(i>t?GN[i*C+t]*BIG(i,t):0.f);},
       [&](int j,int c){return j<count?QR(j)[c]:KR(j-count)[c];},
       [&](int t,int c,float x){gk[(size_t)(row0+t)*qk+h*dk+c]=x+e[t]*GP[t*dk+c]+bt[t]*gam[t]*GW[t*dk+c];});
     // The gradient of Gamma, folded into the running sum c of log alpha: a
     // pair r > j adds its term to c_r and takes it from c_j. N already holds
-    // (K_r . K_j) Gamma_rj.
+    // (K_r . K_j) Gamma_rj, and the forward M stores the matching
+    // (Q_r . K_j) Gamma_rj below its diagonal. No extra Q K^T needed.
     for(int t=tid;t<count;t+=nt)atomicAdd(&gc[t],gg[t]*gam[t]);
-    gdn_mm(count,count,dk,[&](int r,int c){return QR(r)[c];},[&](int c,int j){return KR(j)[c];},
-      [&](int r,int j,float x){if(j>=r)return;float term=GM[r*C+j]*x*BIG(r,j)+GN[r*C+j]*N[r*C+j];
-        if(r==last){const float*kj=KR(j);float p=0.f;for(int c=0;c<dk;c++)p+=GP[j*dk+c]*kj[c];term+=p*BIG(r,j);}
-        atomicAdd(&gc[r],term);atomicAdd(&gc[j],-term);});
+    if(Full){
+      for(int idx=tid;idx<count*C;idx+=nt){
+        int r=idx/C,j=idx%C;
+        if(j>=r)continue;
+        float term=GM[idx]*M[idx]+GN[idx]*N[idx];
+        if(r==last){const float*kj=KR(j);float p=0.f;for(int c=0;c<dk;c++)p+=GP[j*dk+c]*kj[c];term+=p*e[j];}
+        atomicAdd(&gc[r],term);atomicAdd(&gc[j],-term);
+      }
+    }else{
+      gdn_mm(count,count,dk,[&](int r,int c){return QR(r)[c];},[&](int c,int j){return KR(j)[c];},
+        [&](int r,int j,float x){if(j>=r)return;float term=GM[r*C+j]*x*BIG(r,j)+GN[r*C+j]*N[r*C+j];
+          if(r==last){const float*kj=KR(j);float p=0.f;for(int c=0;c<dk;c++)p+=GP[j*dk+c]*kj[c];term+=p*BIG(r,j);}
+          atomicAdd(&gc[r],term);atomicAdd(&gc[j],-term);});
+    }
     __syncthreads();
     if(tid==0){float sum=0.f;for(int t=last;t>=0;t--){sum+=gc[t];size_t at=(size_t)(row0+t)*heads+h;
       bool ok=valid[row0+t];glog[at]=ok?sum:0.f;gbeta[at]=ok?gb[t]:0.f;}}
