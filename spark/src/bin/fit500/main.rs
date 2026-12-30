@@ -2,6 +2,7 @@
 mod stream;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use rusting_brain::gpu_transformer as gpu;
 use rusting_brain::{NgramMemory, TokenBatch, TransformerLm, causal_lm_loss_batch};
 #[cfg(test)]
 use spark_training::fit500::BRIDGE;
@@ -45,6 +46,9 @@ struct Args {
     /// GPU batching and activation checkpointing policy.
     #[arg(long, value_enum, default_value_t=Execution::Serial)]
     execution: Execution,
+    /// Experimental E4M3 FFN training on CUDA device 0 (SM 12.0). Validation stays mixed BF16.
+    #[arg(long, value_parser = ["all", "gate", "down", "backward"])]
+    fp8: Option<String>,
     #[command(flatten)]
     tuning: spark_training::fit500::Tuning,
     /// Replay the next N updates from CURRENT in memory. Never save or append logs.
@@ -156,6 +160,16 @@ fn validate(
     step: usize,
     k: usize,
 ) -> Result<()> {
+    gpu::with_spark_fp8_disabled(|| validate_mixed(args, model, mem, step, k))
+}
+
+fn validate_mixed(
+    args: &Args,
+    model: &mut TransformerLm,
+    mem: &NgramMemory,
+    step: usize,
+    k: usize,
+) -> Result<()> {
     model.set_checkpoint(0..24);
     let mut scores = vec![];
     let mut report = String::from("step,domain,windows,loss,repeat\n");
@@ -198,6 +212,21 @@ fn validate(
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.device.gpu && args.device.mixed_precision);
+    // The benchmark environment variable must never opt a real run into FP8.
+    if let Some(mode) = &args.fp8 {
+        ensure!(
+            args.device.gpu_device == 0,
+            "experimental FP8 requires GPU 0"
+        );
+        gpu::enable_spark_fp8(mode)?;
+        println!("native FP8 train mode={mode}, mixed BF16 validation");
+    }
+    let result = run(args);
+    gpu::finish_fp8();
+    result
+}
+
+fn run(args: Args) -> Result<()> {
     ensure!((1..=TOTAL).contains(&args.until));
     check(&args.inputs, "SHA256SUMS")?;
     let train = Corpus::open(&args.inputs)?;
@@ -270,6 +299,7 @@ fn main() -> Result<()> {
                 args.tuning,
                 step,
             )?;
+            model.synchronize()?;
             let seconds = time.elapsed().as_secs_f64();
             let tau = model.depth_thresholds()[0];
             ensure!(tau.is_finite());
@@ -369,6 +399,17 @@ fn probes_require_a_checkpoint_and_positive_step_count() {
     assert!(parse(&["--probe-steps", "5"]).is_err());
     assert!(parse(&["--resume", "--probe-steps", "0"]).is_err());
     assert_eq!(parse(&[]).unwrap().execution, Execution::Serial);
+    let plain = parse(&[]).unwrap();
+    assert!(plain.fp8.is_none() && !plain.tuning.reuse_weights);
+    assert_eq!(plain.tuning.group_rows, None);
+    assert_eq!(plain.tuning.group_checkpoints, None);
+    assert!(parse(&["--fp8", "int8"]).is_err());
+    assert!(parse(&["--group-checkpoints", "25"]).is_err());
+    assert!(parse(&["--group-rows", "0"]).is_err());
+    assert_eq!(
+        parse(&["--fp8", "all"]).unwrap().fp8.as_deref(),
+        Some("all")
+    );
     let args = parse(&["--resume", "--probe-steps", "5", "--execution", "grouped"]).unwrap();
     assert_eq!(args.execution, Execution::Grouped);
     assert_eq!(args.probe_steps.unwrap().get(), 5);
