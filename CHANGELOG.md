@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a [Spark training comparison](spark/FRAMEWORKS.md) for RustingBrain,
+  TensorFlow and PyTorch with shared weights, trial timings and per-step losses.
+
 - Document [Spark pretraining throughput](docs/spark-training.md) from 10M
   to 500M on one RTX 3060. Add `scripts/spark_rates.py` to summarize
   training logs across restarts.

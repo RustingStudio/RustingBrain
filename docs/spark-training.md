@@ -25,6 +25,10 @@ saves and evaluation, or **6,176 positions/s** end to end. For the 50M
 release, chat and ranking added about 14 minutes of updates, bringing the
 total to 27.3 hours.
 
+For a comparison with TensorFlow and PyTorch using the same inputs and
+initial weights, see the [Spark framework benchmark](../spark/FRAMEWORKS.md).
+It fixes the number of passes per token and uses SGD for all three frameworks.
+
 ## What each run measured
 
 Model names refer to the transformer core. Each model also learns a separate

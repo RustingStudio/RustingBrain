@@ -5,6 +5,9 @@
 See [Spark training benchmarks](../docs/spark-training.md) for sustained
 rates, the 200M routing experiment and 500M validation results.
 
+[Compare RustingBrain, TensorFlow and PyTorch](FRAMEWORKS.md) on the
+10M, 50M, 200M and 500M models with identical initial weights.
+
 ## 200M reference
 
 This checkout contains the original `pretrain` CLI and a synchronous one- or two-GPU `curriculum` runner. Both use the local RustingBrain path. The model weights, training corpus and optimizer state stay outside Git.

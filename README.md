@@ -36,7 +36,25 @@ The [Spark trainers](spark/README.md) use the local library. For a
 same-checkpoint comparison, see how [grouping document fragments](spark/FIT500.md)
 raised throughput from 1,753 to 2,604 positions/s on the same five updates.
 
-## Framework comparison
+## Spark training across frameworks
+
+Median input positions per second on one RTX 3060 12 GB. All three
+implementations start from the same weights and run the same 512-token
+sequence with BF16 mixed precision, fixed depth and SGD. TensorFlow uses
+`tf.function` without XLA and PyTorch runs in eager mode.
+
+| Model | RustingBrain | TensorFlow | PyTorch |
+|---|---:|---:|---:|
+| SparkV1 10M | 25,003 | 9,921 | 7,273 |
+| SparkV1.1 50M | 14,249 | 7,468 | 8,518 |
+| SparkV1.2 200M | 5,249 | 2,895 | 3,459 |
+| SparkV1.2 500M | 2,750 | 1,521 | 1,821 |
+
+The [benchmark and loss checks](spark/FRAMEWORKS.md) cover five timed
+trials per model and framework. The pretraining figures above use the
+original training recipes, including dynamic routing and lookup updates.
+
+## Dense transformer comparison
 
 Training tokens per second for the same 101.7M-parameter transformer, mixed
 precision on every side, `torch.compile` for PyTorch and XLA for TensorFlow, on

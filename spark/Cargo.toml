@@ -32,3 +32,8 @@ debug = 0
 name = "fit500"
 path = "src/bin/fit500/main.rs"
 required-features = ["cuda"]
+
+[[bin]]
+name = "frameworks"
+path = "src/bin/frameworks.rs"
+required-features = ["cuda"]
