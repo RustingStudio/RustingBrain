@@ -5077,7 +5077,10 @@ pub(crate) fn forward_swiglu(
     let inner = ffn.d_model();
     let narrow = input.is_narrow();
     // `decode_pack` is `pack_gate_up` and `pack_down` outside an int8 decode.
-    let weights = gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow)?;
+    let key = std::ptr::from_ref(ffn) as usize;
+    let weights = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, false), || {
+        gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow)
+    })?;
     let mut gate_up = gpu.uninit(rows * 2 * width)?;
     gpu.project(
         &weights,
@@ -5090,7 +5093,9 @@ pub(crate) fn forward_swiglu(
         0.0,
     )?;
     let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
-    let down = gpu.decode_pack(&[&ffn.down], narrow)?;
+    let down = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, true), || {
+        gpu.decode_pack(&[&ffn.down], narrow)
+    })?;
     gpu.project(
         &down,
         inner,

@@ -2,8 +2,14 @@
 mod stream;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use rusting_brain::gpu_transformer as gpu;
 use rusting_brain::{NgramMemory, TokenBatch, TransformerLm, causal_lm_loss_batch};
-use spark_training::spark500::{self, Execution, checkpoint_count, groups};
+#[cfg(test)]
+use spark_training::fit500::BRIDGE;
+use spark_training::fit500::{BATCH, TOTAL, rate, update};
+#[cfg(test)]
+use spark_training::spark500::groups;
+use spark_training::spark500::{self, Execution};
 use spark_training::{
     tokens::TokenFile,
     training::{self, gather_memory},
@@ -17,9 +23,6 @@ use std::{
 };
 use stream::{Corpus, LENGTHS, POSITIONS, cursor, group};
 
-const BATCH: usize = 16384;
-const TOTAL: usize = 244141;
-const BRIDGE: usize = 1000;
 const DOMAIN: [&str; 6] = [
     "web_2048",
     "de_wiki_2048",
@@ -43,19 +46,16 @@ struct Args {
     /// GPU batching and activation checkpointing policy.
     #[arg(long, value_enum, default_value_t=Execution::Serial)]
     execution: Execution,
+    /// Experimental E4M3 FFN training on CUDA device 0 (SM 12.0). Validation stays mixed BF16.
+    #[arg(long, value_parser = ["all", "gate", "down", "backward"])]
+    fp8: Option<String>,
+    #[command(flatten)]
+    tuning: spark_training::fit500::Tuning,
     /// Replay the next N updates from CURRENT in memory. Never save or append logs.
     #[arg(long, requires="resume", value_parser=clap::value_parser!(std::num::NonZeroUsize))]
     probe_steps: Option<std::num::NonZeroUsize>,
 }
 
-fn rate(step: usize) -> f32 {
-    let peak = 0.00015;
-    if step < BRIDGE {
-        return peak * ((step + 1) as f32 / BRIDGE as f32);
-    }
-    let x = (step + 1 - BRIDGE) as f32 / (TOTAL - BRIDGE) as f32;
-    peak * (0.55 + 0.45 * (std::f32::consts::PI * x).cos())
-}
 fn check(dir: &Path, record: &str) -> Result<()> {
     ensure!(
         Command::new("sha256sum")
@@ -153,50 +153,17 @@ fn save(args: &Args, model: &mut TransformerLm, mem: &NgramMemory) -> Result<()>
     Ok(())
 }
 
-fn update(
+fn validate(
+    args: &Args,
     model: &mut TransformerLm,
-    mem: &mut NgramMemory,
-    train: &Corpus,
-    mode: Execution,
+    mem: &NgramMemory,
     step: usize,
-) -> Result<(f64, f32, usize, usize, usize, usize)> {
-    let docs = train.read(step)?;
-    let targets = docs.iter().map(|x| x.len() - 1).sum::<usize>();
-    ensure!(targets > 0 && model.optimizer_step() == step);
-    model.zero_grad();
-    let mut total = 0.;
-    let mut used = 0;
-    let batches = groups(&docs, mode);
-    let mut processed_rows = 0;
-    for sequences in &batches {
-        let batch = TokenBatch::new(sequences)?;
-        ensure!(batch.predicted() == sequences.iter().map(|s| s.len() - 1).sum::<usize>());
-        processed_rows += batch.rows();
-        model.set_checkpoint(0..checkpoint_count(mode, batch.rows()));
-        let (rows, read) = gather_memory(mem, &batch);
-        let (loss, grad) = model.accumulate_spark_fragment(&batch, &read, targets)?;
-        ensure!(loss.lm_loss.is_finite() && loss.auxiliary_loss.is_finite() && loss.mtp_loss == 0.);
-        total += loss.lm_loss as f64 * batch.predicted() as f64;
-        used += batch.predicted();
-        mem.accumulate(&rows, &grad)?;
-    }
-    ensure!(used == targets);
-    // Each fragment used the full denominator before backward. Clip only once.
-    let lr = rate(step);
-    let norm = training::step(model, lr, 1, 1.)?;
-    ensure!(norm.is_finite() && model.optimizer_step() == step + 1);
-    mem.step(5. * lr.max(0.000015))?;
-    Ok((
-        total / targets as f64,
-        norm,
-        targets,
-        docs.len(),
-        batches.len(),
-        processed_rows,
-    ))
+    k: usize,
+) -> Result<()> {
+    gpu::with_spark_fp8_disabled(|| validate_mixed(args, model, mem, step, k))
 }
 
-fn validate(
+fn validate_mixed(
     args: &Args,
     model: &mut TransformerLm,
     mem: &NgramMemory,
@@ -245,6 +212,21 @@ fn validate(
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.device.gpu && args.device.mixed_precision);
+    // The benchmark environment variable must never opt a real run into FP8.
+    if let Some(mode) = &args.fp8 {
+        ensure!(
+            args.device.gpu_device == 0,
+            "experimental FP8 requires GPU 0"
+        );
+        gpu::enable_spark_fp8(mode)?;
+        println!("native FP8 train mode={mode}, mixed BF16 validation");
+    }
+    let result = run(args);
+    gpu::finish_fp8();
+    result
+}
+
+fn run(args: Args) -> Result<()> {
     ensure!((1..=TOTAL).contains(&args.until));
     check(&args.inputs, "SHA256SUMS")?;
     let train = Corpus::open(&args.inputs)?;
@@ -302,15 +284,22 @@ fn main() -> Result<()> {
     );
     println!("{}", metadata(start));
     ensure!(start < args.until);
-    println!("execution={:?}", args.execution);
+    println!("execution={:?} tuning={:?}", args.execution, args.tuning);
     if let Some(steps) = args.probe_steps {
         ensure!(steps.get() <= args.until - start);
         let end = start + steps.get();
         println!("mode,step,length,targets,fragments,batches,rows,seconds,loss,norm,threshold");
         for step in start..end {
             let time = Instant::now();
-            let (loss, norm, targets, docs, batches, rows) =
-                update(&mut model, &mut memory, &train, args.execution, step)?;
+            let (loss, norm, targets, docs, batches, rows) = update(
+                &mut model,
+                &mut memory,
+                &train.read(step)?,
+                args.execution,
+                args.tuning,
+                step,
+            )?;
+            model.synchronize()?;
             let seconds = time.elapsed().as_secs_f64();
             let tau = model.depth_thresholds()[0];
             ensure!(tau.is_finite());
@@ -342,8 +331,14 @@ fn main() -> Result<()> {
         let now = Instant::now();
         let (k, _, count) = group(step);
         let n = LENGTHS[k];
-        let (loss, norm, targets, docs, _, _) =
-            update(&mut model, &mut memory, &train, args.execution, step)?;
+        let (loss, norm, targets, docs, _, _) = update(
+            &mut model,
+            &mut memory,
+            &train.read(step)?,
+            args.execution,
+            args.tuning,
+            step,
+        )?;
         let done = step + 1;
         let tau = model.depth_thresholds()[0];
         let speed = (n * count) as f64 / now.elapsed().as_secs_f64();
@@ -404,6 +399,17 @@ fn probes_require_a_checkpoint_and_positive_step_count() {
     assert!(parse(&["--probe-steps", "5"]).is_err());
     assert!(parse(&["--resume", "--probe-steps", "0"]).is_err());
     assert_eq!(parse(&[]).unwrap().execution, Execution::Serial);
+    let plain = parse(&[]).unwrap();
+    assert!(plain.fp8.is_none() && !plain.tuning.reuse_weights);
+    assert_eq!(plain.tuning.group_rows, None);
+    assert_eq!(plain.tuning.group_checkpoints, None);
+    assert!(parse(&["--fp8", "int8"]).is_err());
+    assert!(parse(&["--group-checkpoints", "25"]).is_err());
+    assert!(parse(&["--group-rows", "0"]).is_err());
+    assert_eq!(
+        parse(&["--fp8", "all"]).unwrap().fp8.as_deref(),
+        Some("all")
+    );
     let args = parse(&["--resume", "--probe-steps", "5", "--execution", "grouped"]).unwrap();
     assert_eq!(args.execution, Execution::Grouped);
     assert_eq!(args.probe_steps.unwrap().get(), 5);

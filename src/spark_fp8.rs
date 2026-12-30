@@ -4,13 +4,16 @@ use super::*;
 use cudarc::cublaslt::sys as lt;
 
 use std::{cell::RefCell, collections::HashMap, mem::size_of_val, ptr::null_mut};
+// Limit conversion and launch overhead for the shortest groups.
+// Keep small fragments in ordinary mixed precision.
+pub(super) const MIN_ROWS: usize = 512;
 const INITIAL: usize = 2048 * 7936;
 const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
 const PACK: &str = r#"
 extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b,
-    unsigned *peaks,int na,int nb){
- int y=blockIdx.y; const uint4* src=(const uint4*)(y?b:a);
+    unsigned *peaks,int na,int nb,int skip_a){
+ int y=blockIdx.y+skip_a; const uint4* src=(const uint4*)(y?b:a);
  int n=(y?nb:na)/8;
  unsigned val=0;
  for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256){
@@ -29,20 +32,20 @@ __device__ __forceinline__ unsigned short round8(unsigned short a,unsigned short
  asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(q) : "f"(y),"f"(x));
  return q;
 }
-// A backward pass needs dY in two layouts. One 64x64 tile converts it
-// once, writes the row-major operand for dX and transposes in shared
-// memory for dW. Both consumers see exactly the same bytes and scale.
-extern "C" __global__ void pack_dy8(const unsigned short* src, unsigned short* plain,
+// Tiled transpose of any projection operand. For dY also emit its
+// plain layout in the same pass. Only transposed storage rounds the
+// length up to 32. Padding is zero and never enters amax or the model.
+extern "C" __global__ void pack_transpose8(const unsigned short* src, unsigned short* plain,
  unsigned short* transposed, const unsigned* peaks, float* scales, unsigned* history,
- int rows, int cols){
- unsigned raw=peaks[1];
+ int rows, int cols,int side,int both){
+ unsigned raw=peaks[side];
  float amax=__uint_as_float(raw<<16);
  float scale=raw>=32640u?__uint_as_float(0x7fc00000u):fmaxf(amax*(1.f/448.f),1e-30f);
- if(blockIdx.x==0&&threadIdx.x==0){ scales[1]=scale; atomicMax(history+1,raw); }
+ if(blockIdx.x==0&&threadIdx.x==0){ scales[side]=scale; atomicMax(history+side,raw); }
  // Each lane converts a 4x4 block, then transposes its bytes with
  // register permutes. The padded shared stride reduces bank conflicts.
- // Both projection widths are multiples of 64. A final half tile has
- // inactive source rows, but every lane must reach the barrier.
+ // Every width is a multiple of 64. Inactive rows participate
+ // in the shared-memory transpose so all dW tail bytes are defined.
  __shared__ unsigned tile[64][17];
  int tx=threadIdx.x&15, ty=threadIdx.x>>4;
  int r=blockIdx.x/(cols/64)*64, c=blockIdx.x%(cols/64)*64;
@@ -50,10 +53,10 @@ extern "C" __global__ void pack_dy8(const unsigned short* src, unsigned short* p
  #pragma unroll
  for(int j=0;j<4;j++){
     int index=((r+ty*4+j)*cols+c)/4+tx;
-    if(r+ty*4>=rows){v[j]=0;continue;}
+    if(r+ty*4+j>=rows){v[j]=0;continue;}
     uint2 x=((const uint2*)src)[index];
     v[j]=round8(x.x,x.x>>16,1.f/scale)|((unsigned)round8(x.y,x.y>>16,1.f/scale)<<16);
-    ((unsigned*)plain)[index]=v[j];
+    if(both)((unsigned*)plain)[index]=v[j];
  }
  #pragma unroll
  for(int j=0;j<4;j++){
@@ -62,42 +65,27 @@ extern "C" __global__ void pack_dy8(const unsigned short* src, unsigned short* p
     tile[tx*4+j][ty]=__byte_perm(lo,hi,0x5410);
  }
  __syncthreads();
- if(r+tx*4>=rows)return;
+ int stride=(rows+31)&~31;
+ if(r+tx*4>=stride)return;
  #pragma unroll
  for(int j=0;j<4;j++)
-   ((unsigned*)transposed)[((c+ty*4+j)*rows+r)/4+tx]=tile[ty*4+j][tx];
+   ((unsigned*)transposed)[((c+ty*4+j)*stride+r)/4+tx]=tile[ty*4+j][tx];
 }
 // A and B have independent current tensor scales. The last two slots
 // retain high-water observations across the entire run for the audit.
 extern "C" __global__ void pack8(const unsigned short* src,unsigned short* dst,
- const unsigned* peaks,float* scales,unsigned* history,int side,int rows,int cols,int trans){
+ const unsigned* peaks,float* scales,unsigned* history,int side,int rows,int cols){
  unsigned raw=peaks[side];
  float amax=__uint_as_float(raw<<16);
  float scale=raw>=32640u?__uint_as_float(0x7fc00000u):fmaxf(amax*(1.f/448.f),1e-30f);
  float inv=1.f/scale;
  int i=blockIdx.x*256+threadIdx.x;
  if(i==0){ scales[side]=scale; atomicMax(history+side,raw); }
- if(!trans){
    if(i>=rows*cols/8)return;
    uint4 x=((const uint4*)src)[i];
    ushort4 q=make_ushort4(round8(x.x,x.x>>16,inv),round8(x.y,x.y>>16,inv),
        round8(x.z,x.z>>16,inv),round8(x.w,x.w>>16,inv));
-   ((ushort4*)dst)[i]=q;return;
- }
- // Transpose at conversion time for the TN-only FP8 layout required by SM120.
- __shared__ unsigned char tile[32][36];
- int tx=threadIdx.x&15, ty=threadIdx.x>>4;
- int r=blockIdx.x/(cols/32)*32, c=blockIdx.x%(cols/32)*32;
- #pragma unroll
- for(int j=0;j<32;j+=16){
-    unsigned x=((const unsigned*)src)[((r+ty+j)*cols+c)/2+tx];
-    unsigned short q=round8(x,x>>16,inv);
-    tile[ty+j][tx*2]=q;tile[ty+j][tx*2+1]=q>>8;
- }
- __syncthreads();
- #pragma unroll
- for(int j=0;j<32;j+=16)
-    dst[((c+ty+j)*rows+r)/2+tx]=tile[tx*2][ty+j]|(tile[tx*2+1][ty+j]<<8);
+   ((ushort4*)dst)[i]=q;
 }
 "#;
 
@@ -246,7 +234,7 @@ struct Engine {
     plans: HashMap<(usize, usize, usize), Plan>,
     peak: CudaFunction,
     pack: CudaFunction,
-    pack_dy: CudaFunction,
+    pack_transpose: CudaFunction,
     qt: CudaSlice<u8>,
     pairs: usize,
     stream: Arc<CudaStream>,
@@ -321,8 +309,8 @@ impl Engine {
             stream: stream.clone(),
             peak,
             pack,
-            pack_dy: module
-                .load_function("pack_dy8")
+            pack_transpose: module
+                .load_function("pack_transpose8")
                 .map_err(cuda_err("FP8 dual pack"))?,
             qt: stream
                 .alloc_zeros(INITIAL)
@@ -344,24 +332,41 @@ impl Engine {
         b: &CudaView<'_, u8>,
         kind: usize,
         pair: bool,
-    ) -> Result<(), NetworkError> {
+    ) -> Result<Option<Arc<CudaSlice<u8>>>, NetworkError> {
         let (m, n, k) = shape;
         let reuse = pair && kind == 2;
         let stream = &self.stream;
+        let (addr, _guard) = a.device_ptr(stream);
+        let cached = if kind < 2 {
+            fp8_weights::find(addr, kind, stream, &mut self.scales)?
+        } else {
+            None
+        };
+        let skip_a = cached.is_some();
+        let peak_time = fp8_profile::time(stream, "amax");
         stream
             .memset_zeros(&mut self.peaks)
             .map_err(cuda_err("clear amax"))?;
         let na = m * k;
         let nb = n * k;
-        if na > self.qa.len() {
-            self.qa = stream.alloc_zeros(na).map_err(cuda_err("grow FP8 A"))?;
+        // The dW reduction dimension is the (possibly ragged) token
+        // count. Both transposes have the same aligned pitch. The dX
+        // call creates the second one up front when pairing products.
+        let pitch = if kind == 2 { k.next_multiple_of(32) } else { k };
+        if m * pitch > self.qa.len() {
+            self.qa = stream
+                .alloc_zeros(m * pitch)
+                .map_err(cuda_err("grow FP8 A"))?;
         }
-        if nb > self.qb.len() {
-            self.qb = stream.alloc_zeros(nb).map_err(cuda_err("grow FP8 B"))?;
+        if !reuse && n * pitch > self.qb.len() {
+            self.qb = stream
+                .alloc_zeros(n * pitch)
+                .map_err(cuda_err("grow FP8 B"))?;
         }
-        if pair && nb > self.qt.len() {
+        let transpose_len = n.next_multiple_of(32) * k;
+        if pair && kind == 1 && transpose_len > self.qt.len() {
             self.qt = stream
-                .alloc_zeros(nb)
+                .alloc_zeros(transpose_len)
                 .map_err(cuda_err("grow FP8 transpose"))?;
         }
         // All lengths and strides were validated by run(). No host scalar readback
@@ -374,12 +379,14 @@ impl Engine {
                 .arg(&mut self.peaks)
                 .arg(&(na as i32))
                 .arg(&(nb as i32))
+                .arg(&i32::from(skip_a))
                 .launch(LaunchConfig {
-                    grid_dim: (256, if reuse { 1 } else { 2 }, 1),
+                    grid_dim: (256, if reuse || skip_a { 1 } else { 2 }, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })
                 .map_err(cuda_err("amax"))?;
+            drop(peak_time);
             for (src, out, r, c, tr, side) in [
                 (
                     a,
@@ -398,22 +405,49 @@ impl Engine {
                     1i32,
                 ),
             ] {
+                if side == 0 && skip_a {
+                    continue;
+                }
                 if side == 1 && reuse {
                     // This call follows dX on the same stream. A was just
                     // repacked, but B's scale and transpose are still live.
                     continue;
                 }
-                if pair && side == 1 && kind == 1 {
+                let _timer = fp8_profile::time(
+                    stream,
+                    if pair && side == 1 && kind == 1 {
+                        "pack_dy"
+                    } else if side == 0 && kind == 0 {
+                        "pack_weights"
+                    } else if side == 0 && kind == 1 {
+                        "pack_weights_t"
+                    } else if tr {
+                        "pack_transpose"
+                    } else {
+                        "pack_linear"
+                    },
+                );
+                let both = pair && side == 1 && kind == 1;
+                if tr || both {
+                    // For a transpose-only call the kernel never touches plain.
+                    // Give it the unused scratch buffer, not an alias of out.
+                    let (plain, transposed) = if both {
+                        (out, &mut self.qt)
+                    } else {
+                        (&mut self.qt, out)
+                    };
                     stream
-                        .launch_builder(&self.pack_dy)
+                        .launch_builder(&self.pack_transpose)
                         .arg(src)
-                        .arg(out)
-                        .arg(&mut self.qt)
+                        .arg(plain)
+                        .arg(transposed)
                         .arg(&self.peaks)
                         .arg(&mut self.scales)
                         .arg(&mut self.history)
                         .arg(&(r as i32))
                         .arg(&(c as i32))
+                        .arg(&side)
+                        .arg(&i32::from(both))
                         .launch(LaunchConfig {
                             grid_dim: ((r.div_ceil(64) * (c / 64)) as u32, 1, 1),
                             block_dim: (256, 1, 1),
@@ -422,11 +456,7 @@ impl Engine {
                         .map_err(cuda_err("FP8 dual layout"))?;
                     continue;
                 }
-                let blocks = if tr {
-                    r * c / 1024
-                } else {
-                    (r * c).div_ceil(2048)
-                };
+                let blocks = (r * c).div_ceil(2048);
                 stream
                     .launch_builder(&self.pack)
                     .arg(src)
@@ -437,7 +467,6 @@ impl Engine {
                     .arg(&side)
                     .arg(&(r as i32))
                     .arg(&(c as i32))
-                    .arg(&(tr as i32))
                     .launch(LaunchConfig {
                         grid_dim: (blocks as u32, 1, 1),
                         block_dim: (256, 1, 1),
@@ -446,7 +475,10 @@ impl Engine {
                     .map_err(cuda_err("pack E4M3"))?;
             }
         }
-        Ok(())
+        if kind < 2 && !skip_a {
+            fp8_weights::save(addr, kind, stream, &self.qa, na, &self.scales)?;
+        }
+        Ok(cached)
     }
     #[allow(clippy::too_many_arguments)]
     fn matmul(
@@ -457,8 +489,10 @@ impl Engine {
         beta: f32,
         kind: usize,
         transpose_offset: Option<usize>,
+        cached: Option<&CudaSlice<u8>>,
     ) -> Result<(), NetworkError> {
         let (m, n, k) = shape;
+        let k = if kind == 2 { k.next_multiple_of(32) } else { k };
         let stream = &self.stream;
         let source = if transpose_offset.is_some() {
             &self.qt
@@ -466,7 +500,8 @@ impl Engine {
             &self.qb
         };
         let offset = transpose_offset.unwrap_or_default();
-        if offset + n * k > source.len() || m * k > self.qa.len() {
+        let a = cached.unwrap_or(&self.qa);
+        if offset + n * k > source.len() || m * k > a.len() {
             return Err(NetworkError::Cuda("FP8 operand bounds".into()));
         }
         unsafe {
@@ -476,7 +511,8 @@ impl Engine {
             }
             let plan = &self.plans[&(m, n, k)];
             let [la, lb, lc] = plan.layout;
-            let (pa, _ga) = self.qa.device_ptr(stream);
+            let _timer = fp8_profile::time(stream, ["fwd", "dx", "dw"][kind]);
+            let (pa, _ga) = a.device_ptr(stream);
             let (pb, _gb) = source.device_ptr(stream);
             let (work, _gw) = self.work.device_ptr_mut(stream);
             ok(
@@ -522,8 +558,22 @@ pub fn enable(mode: &str) -> Result<(), NetworkError> {
     }
     Ok(())
 }
+thread_local! { static DISABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+/// Evaluate different training paths with the same original mixed kernels.
+/// The override is local to this thread and nests across validation calls.
+pub fn with_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISABLED.set(self.0);
+        }
+    }
+    let _restore = Restore(DISABLED.replace(true));
+    f()
+}
 fn mode() -> Option<&'static str> {
-    MODE.get().map(String::as_str)
+    let mode = MODE.get()?;
+    (!DISABLED.get()).then_some(mode.as_str())
 }
 
 /// An input-gradient and its weight-gradient products are adjacent in
@@ -552,8 +602,7 @@ pub(crate) fn backward_pair(
     };
     if !ctx.mixed_precision
         || ctx.half_accumulate
-        || !rows.is_multiple_of(32)
-        || !(1024..=8192).contains(&rows)
+        || !(MIN_ROWS..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
         || x.len() != rows * cols * 2
@@ -578,8 +627,8 @@ pub(crate) fn backward_pair(
         if !Arc::ptr_eq(&ctx.stream, &engine.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        engine.prepare((cols, rows, units), weights, dy, 1, true)?;
-        engine.matmul((cols, rows, units), dst, 1., 0., 1, None)?;
+        let packed = engine.prepare((cols, rows, units), weights, dy, 1, true)?;
+        engine.matmul((cols, rows, units), dst, 1., 0., 1, None, packed.as_deref())?;
         engine.prepare((cols, units, rows), x, dy, 2, true)?;
         let mut offset = 0;
         for part in parts {
@@ -592,8 +641,8 @@ pub(crate) fn backward_pair(
             let (addr, _g) = grad.device_ptr_mut(&ctx.stream);
             // Gate and up are consecutive bands of dY transposed. Writing
             // directly avoids a 40 MiB FP32 scratch matrix and two add passes.
-            engine.matmul((cols, count, rows), addr, -1., beta, 2, Some(offset))?;
-            offset += count * rows;
+            engine.matmul((cols, count, rows), addr, -1., beta, 2, Some(offset), None)?;
+            offset += count * rows.next_multiple_of(32);
         }
         engine.pairs += 1;
         Ok(true)
@@ -620,8 +669,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
     if !(gate || down)
-        || !(1024..=8192).contains(&rows)
-        || !rows.is_multiple_of(32)
+        || !(MIN_ROWS..=8192).contains(&rows)
         || mode == "gate" && !gate
         || mode == "down" && !down
         || mode == "backward" && kind == 0
@@ -649,8 +697,16 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
         if !Arc::ptr_eq(&ctx.stream, &e.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        e.prepare((m, n, k), a, b, kind, false)?;
-        e.matmul((m, n, k), dst, conf.alpha, conf.beta, kind, None)?;
+        let packed = e.prepare((m, n, k), a, b, kind, false)?;
+        e.matmul(
+            (m, n, k),
+            dst,
+            conf.alpha,
+            conf.beta,
+            kind,
+            None,
+            packed.as_deref(),
+        )?;
         Ok(true)
     })
 }
@@ -689,6 +745,14 @@ pub fn verify_products() -> Result<(), NetworkError> {
         (2048, 1280, 3968),
         (1056, 7936, 1280),
         (1056, 1280, 3968),
+        // Non-multiple of four with a nearly empty last tile, and a
+        // nearly full tile. Stale bytes would perturb the dW references.
+        (513, 7936, 1280),
+        (513, 1280, 3968),
+        (1025, 7936, 1280),
+        (1025, 1280, 3968),
+        (1535, 7936, 1280),
+        (1535, 1280, 3968),
     ] {
         for (kind, (m, n, k)) in [(units, r, cols), (cols, r, units), (cols, units, r)]
             .into_iter()
@@ -712,6 +776,29 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 .map_err(cuda_err("probe output"))?;
             assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
             let got = stream.clone_dtoh(&out).map_err(cuda_err("probe result"))?;
+            if kind < 2 && r == 1025 {
+                // Force the next call to restore both E4M3 bytes and scale.
+                let (addr, _g) = a.device_ptr(stream);
+                fp8_weights::probe(addr, kind, || {
+                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    ENGINE
+                        .with(|state| {
+                            let mut state = state.borrow_mut();
+                            let e = state.as_mut().unwrap();
+                            stream.memset_zeros(&mut e.qa)?;
+                            stream.memset_zeros(&mut e.scales)
+                        })
+                        .map_err(cuda_err("clear probe scratch"))?;
+                    stream
+                        .memset_zeros(&mut out)
+                        .map_err(cuda_err("clear cached product"))?;
+                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    let reused = stream.clone_dtoh(&out).map_err(cuda_err("cached probe"))?;
+                    assert!(got == reused, "cached FP8 product changed");
+                    Ok(())
+                })?;
+                println!("cached FP8 product={kind} m={m} n={n} k={k} exact");
+            }
             let mut max_err = 0f32;
             for sample in 0..257usize {
                 let i = sample * 541 % m;

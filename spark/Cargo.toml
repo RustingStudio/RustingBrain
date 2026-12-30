@@ -29,6 +29,11 @@ nccl = ["cuda", "rusting_brain/nccl"]
 debug = 0
 
 [[bin]]
+name = "bench_fit500"
+path = "src/bin/bench_fit500.rs"
+required-features = ["cuda"]
+
+[[bin]]
 name = "fit500"
 path = "src/bin/fit500/main.rs"
 required-features = ["cuda"]

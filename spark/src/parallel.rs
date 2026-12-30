@@ -57,6 +57,9 @@ impl Replica {
         totals: Vec<usize>,
         #[cfg(feature = "cuda")] mut peer: Option<pipeline::Endpoint>,
     ) -> Result<Local> {
+        #[cfg(feature = "cuda")]
+        let _profile =
+            rusting_brain::gpu_transformer::fp8_profile::begin(self.model.optimizer_step() + 1);
         let start = Instant::now();
         self.model.zero_grad();
         let mut local = Local::default();
