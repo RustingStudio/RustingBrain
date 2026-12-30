@@ -8,6 +8,9 @@ use rayon::prelude::*;
 #[cfg(feature = "cuda")]
 use crate::cuda_training::cuda_err;
 
+#[cfg(feature = "cuda")]
+pub mod pipeline;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tensor {
     /// Index in the optimizer/checkpoint order (tied weights occur once).
@@ -30,6 +33,29 @@ pub fn inventory(model: &mut TransformerLm) -> Vec<Tensor> {
             device: p.is_on_device(),
         })
         .collect()
+}
+
+/// Estimate the whole-window split that minimizes the slower worker's time.
+/// Use compute times only (no transfer waits), and keep the current assignment
+/// unless the predicted improvement exceeds 5%. Feed it warmup measurements,
+/// then freeze the split so later updates and restarts are reproducible.
+pub fn balanced_split(windows: usize, first: usize, compute: [std::time::Duration; 2]) -> usize {
+    if first == 0 || first >= windows || compute.iter().any(|d| d.is_zero()) {
+        return first;
+    }
+    let a = compute[0].as_secs_f64() / first as f64;
+    let b = compute[1].as_secs_f64() / (windows - first) as f64;
+    let cost = |n: usize| (a * n as f64).max(b * (windows - n) as f64);
+    // The maximum of two affine times attains its discrete minimum
+    // on one side of their intersection.
+    let lo = ((windows as f64 * b / (a + b)) as usize).clamp(1, windows - 1);
+    let hi = (lo + 1).min(windows - 1);
+    let best = if cost(lo) <= cost(hi) { lo } else { hi };
+    if cost(best) < 0.95 * cost(first) {
+        best
+    } else {
+        first
+    }
 }
 
 /// Change the unit of an accumulated sum of local means. Before adding a
@@ -436,4 +462,21 @@ pub fn samples(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn balance_uses_whole_windows_on_both_devices() {
+        let split = |n, first, times: [u64; 2]| {
+            balanced_split(n, first, times.map(std::time::Duration::from_millis))
+        };
+        assert_eq!(split(8, 4, [300, 500]), 5);
+        assert_eq!(split(4, 2, [900, 200]), 1);
+        assert_eq!(split(4, 2, [200, 900]), 3);
+        assert_eq!(split(2, 1, [1, 2000]), 1);
+        assert_eq!(split(1, 1, [100, 0]), 1);
+        assert_eq!(split(8, 4, [400, 460]), 4);
+    }
 }

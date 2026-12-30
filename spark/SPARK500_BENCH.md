@@ -1,5 +1,7 @@
 # SparkV1.2 500M CUDA benchmarks
 
+The [two-GPU benchmark report](DUAL_GPU_BENCH.md) compares both single GPUs with the original host reducer and the new FP32 and BF16 transports at 2048, 4096 and 8192. It includes timings, memory, losses, parity results and the exact device settings.
+
 The `spark500` binary runs synthetic, synchronized optimizer updates with one model on one or two GPUs. It does not write a model. The [fit500 trainer](FIT500.md) still owns the original single-device pack format and the [200M curriculum](MULTI_GPU_RESULTS.md) uses its own schedule. All three use the local library.
 
 The 500M benchmark uses the same [model definition](src/spark500.rs) as fit500. The default adds a shared prediction head of 22,615,040 weights to the 496,790,600-weight trunk. MTP depth 1 predicts t+2 and has weight 0.1. Depth 2 reuses the same head for t+3. Depth 0 initializes and then drops the head to preserve the trunk's seeded initialization. All configurations have 300,004,992 additional host lookup values.

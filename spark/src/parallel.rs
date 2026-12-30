@@ -1,5 +1,8 @@
-//! One persistent owner for each CUDA context. No worker waits for another
-//! worker in the host transport. All phases have a bounded coordinator wait.
+//! One persistent owner per CUDA context. The coordinator bounds phase waits.
+//! The optional CUDA pipeline also bounds direct worker-to-worker waits.
+
+#[cfg(feature = "cuda")]
+use rusting_brain::multi_gpu::pipeline::{self, Pipeline, Wire};
 
 use crate::training::gather_memory;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -24,6 +27,8 @@ struct Replica {
     model: TransformerLm,
     buffer: Option<GradientBuffer>,
     spare: Option<GradientBuffer>,
+    #[cfg(feature = "cuda")]
+    exchange: Option<Pipeline>,
     #[cfg(feature = "nccl")]
     comm: Option<multi_gpu::nccl::Comm>,
 }
@@ -46,21 +51,44 @@ impl Replica {
         Ok(())
     }
 
-    fn backward(&mut self, work: Vec<Micro>, totals: Vec<usize>) -> Result<Local> {
+    fn backward(
+        &mut self,
+        work: Vec<Micro>,
+        totals: Vec<usize>,
+        #[cfg(feature = "cuda")] mut peer: Option<pipeline::Endpoint>,
+    ) -> Result<Local> {
         let start = Instant::now();
         self.model.zero_grad();
         let mut local = Local::default();
-        for Micro {
+        let mut work = work.into_iter();
+        while let Some(Micro {
             batch,
             rows,
             values,
-        } in work
+        }) = work.next()
         {
             let n = batch.predicted();
             ensure!(n > 0, "empty microbatch");
             if local.unit != 0 {
                 multi_gpu::rescale(&mut self.model, local.unit as f32 / n as f32)?;
             }
+            #[cfg(feature = "cuda")]
+            let exchange = if work.len() == 0 { peer.take() } else { None };
+            #[cfg(feature = "cuda")]
+            let (loss, mut grad, stats) =
+                if let Some(peer) = exchange {
+                    let (loss, grad, stats, ready) = self
+                        .exchange
+                        .as_mut()
+                        .unwrap()
+                        .finish_window(&mut self.model, peer, &batch, &values, &totals)?;
+                    local.exchange = Some((ready, Instant::now()));
+                    (loss, grad, stats)
+                } else {
+                    self.model
+                        .accumulate_global_window(&batch, &values, &totals)?
+                };
+            #[cfg(not(feature = "cuda"))]
             let (loss, mut grad, stats) = self
                 .model
                 .accumulate_global_window(&batch, &values, &totals)?;
@@ -83,8 +111,12 @@ impl Replica {
             }
             local.sparse.push((rows, grad));
         }
-        multi_gpu::synchronize(&self.model)?;
-        local.compute = start.elapsed();
+        local.compute = if let Some((ready, _)) = local.exchange {
+            ready.duration_since(start)
+        } else {
+            multi_gpu::synchronize(&self.model)?;
+            start.elapsed()
+        };
         Ok(local)
     }
 }
@@ -98,6 +130,7 @@ struct Micro {
 #[derive(Default)]
 struct Local {
     compute: Duration,
+    exchange: Option<(Instant, Instant)>,
     mtp: f64,
     aux: f64,
     loss: f64,
@@ -139,6 +172,8 @@ impl Worker {
                     model,
                     buffer: None,
                     spare: None,
+                    #[cfg(feature = "cuda")]
+                    exchange: None,
                     #[cfg(feature = "nccl")]
                     comm: None,
                 };
@@ -191,6 +226,8 @@ impl Worker {
 pub struct Team {
     workers: Vec<Worker>,
     nccl: bool,
+    #[cfg(feature = "cuda")]
+    pipeline: bool,
     stale: bool,
     failed: bool,
     step: usize,
@@ -227,11 +264,44 @@ pub struct Report {
 
 impl Team {
     pub fn new(
-        mut model: TransformerLm,
+        model: TransformerLm,
         placements: &[Placement],
         nccl: bool,
         timeout: Duration,
     ) -> Result<Self> {
+        Self::with_transport(
+            model,
+            placements,
+            if nccl { "nccl" } else { "host" },
+            timeout,
+        )
+    }
+
+    pub fn with_transport(
+        mut model: TransformerLm,
+        placements: &[Placement],
+        transport: &str,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let nccl = transport == "nccl";
+        let pipeline = matches!(transport, "pipeline" | "bf16");
+        ensure!(
+            nccl || pipeline || transport == "host",
+            "unknown gradient transport"
+        );
+        ensure!(
+            !pipeline
+                || (cfg!(feature = "cuda")
+                    && placements.len() == 2
+                    && placements[0].device.is_some()),
+            "pipelined exchange requires two CUDA devices"
+        );
+        #[cfg(feature = "cuda")]
+        let wire = if transport == "bf16" {
+            Wire::Bf16
+        } else {
+            Wire::F32
+        };
         ensure!(
             !model.on_device() && (1..=2).contains(&placements.len()),
             "expected one or two replicas of a host model"
@@ -275,6 +345,8 @@ impl Team {
         let team = Self {
             workers,
             nccl,
+            #[cfg(feature = "cuda")]
+            pipeline,
             stale: false,
             failed: false,
             step,
@@ -283,6 +355,7 @@ impl Team {
             audit: false,
             duplex: cfg!(feature = "cuda")
                 && !nccl
+                && !pipeline
                 && placements[0].device.is_some()
                 && std::env::var_os("SPARK_DUPLEX").is_some(),
             samples: vec![],
@@ -300,7 +373,17 @@ impl Team {
                 if duplex && rank == 0 {
                     r.spare = Some(GradientBuffer::new(&mut r.model, false)?);
                 }
-                r.buffer = Some(GradientBuffer::new(&mut r.model, nccl)?);
+                r.buffer = Some(GradientBuffer::new(&mut r.model, nccl || pipeline)?);
+                #[cfg(feature = "cuda")]
+                if pipeline {
+                    let bytes = if std::env::var_os("SPARK_SMALL_BUCKETS").is_some() {
+                        // Exercise early downloads even on the compact fixture.
+                        8 << 10
+                    } else {
+                        32 << 20
+                    };
+                    r.exchange = Some(Pipeline::new(&mut r.model, wire, bytes)?);
+                }
                 Ok(())
             })?;
             #[cfg(feature = "nccl")]
@@ -348,7 +431,12 @@ impl Team {
         let placement = self.workers[1].placement;
         self.workers[1].call(move |r| {
             r.model = snapshot;
-            r.place(placement)
+            r.place(placement)?;
+            #[cfg(feature = "cuda")]
+            if let Some(exchange) = &mut r.exchange {
+                exchange.rebind(&mut r.model)?;
+            }
+            Ok(())
         })?;
         self.verify()?;
         self.stale = false;
@@ -470,6 +558,12 @@ impl Team {
                 );
             }
         }
+        #[cfg(feature = "cuda")]
+        let mut peers = if dual && self.pipeline {
+            pipeline::pair(self.workers[0].timeout).map(Some)
+        } else {
+            [None, None]
+        };
         let mut pending = Vec::new();
         let mut offset = 0;
         let mut lookup = Duration::ZERO;
@@ -507,12 +601,21 @@ impl Team {
             #[cfg(test)]
             let fail = self.inject == Some(rank);
             let counts = totals.clone();
+            #[cfg(feature = "cuda")]
+            let exchange = peers[rank].take();
+
             pending.push(worker.submit(move |r| {
                 #[cfg(test)]
                 ensure!(!fail, "deliberate worker failure");
-                r.backward(work, counts)
+                r.backward(
+                    work,
+                    counts,
+                    #[cfg(feature = "cuda")]
+                    exchange,
+                )
             })?);
         }
+        let mut exchanges = Vec::new();
         let mut stats = Vec::new();
         let mut loss = 0.;
         let (mut mtp, mut aux, mut compute) = (0., 0., [Duration::ZERO; 2]);
@@ -520,6 +623,7 @@ impl Team {
         let mut counts = [0; 2];
         for (rank, rx) in pending.into_iter().enumerate() {
             let local = self.workers[rank].wait(rx)?;
+            exchanges.extend(local.exchange);
             let then = Instant::now();
             for (rows, grad) in local.sparse {
                 memory.accumulate(&rows, &grad)?;
@@ -553,9 +657,19 @@ impl Team {
                 Ok(())
             })?;
         }
-        let begin_sync = Instant::now();
+        // Count only exchange time exposed after the last backward.
+        // Earlier copies can run during the other GPU's compute.
+        let begin_sync = exchanges
+            .iter()
+            .map(|e| e.0)
+            .max()
+            .unwrap_or_else(Instant::now);
         let factors = units.map(|n| n as f32 / predicted as f32);
-        let mut transfer = Duration::ZERO;
+        let mut transfer = exchanges
+            .iter()
+            .map(|e| e.1)
+            .max()
+            .map_or(Duration::ZERO, |end| end.duration_since(begin_sync));
         let (norm, scale) = if dual {
             let nccl = self.nccl;
             let mut start = 0;

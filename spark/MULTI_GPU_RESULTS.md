@@ -1,6 +1,8 @@
 # SparkV1.2 training on one or two CUDA devices
 
-On this machine **GPU 0 alone was fastest**. The RTX 5060 Ti measured 11,020 positions/s at 2K, 9,974 at 4K and 8,489 at 8K. At the best tested settings the 122,070 updates project to **26.3 hours single** or **30.5 hours dual with single 8K**. These estimates weight the three lengths by 95,000, 15,000 and 12,070 updates. Allow extra time for checkpoints, pack verification, evaluation and phase changes. No private training job was started.
+See the [updated 200M and 500M benchmarks](DUAL_GPU_BENCH.md) for the opt-in CUDA pipeline, BF16 gradient transfers, workload tuning and repeated single-device controls. The 8K paired test there uses two windows. The curriculum still runs its single 8K window on the primary.
+
+In the original host-reduction comparison, **GPU 0 alone was fastest**. The RTX 5060 Ti measured 11,020 positions/s at 2K, 9,974 at 4K and 8,489 at 8K. At the best tested settings the 122,070 updates project to **26.3 hours single** or **30.5 hours dual with single 8K**. These estimates weight the three lengths by 95,000, 15,000 and 12,070 updates. Allow extra time for checkpoints, pack verification, evaluation and phase changes. No private training job was started.
 
 ## PowerShell from the repository root
 

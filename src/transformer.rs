@@ -4482,8 +4482,14 @@ impl TransformerLm {
     /// different halves rather than against the whole. The language-modelling
     /// gradient is unaffected; only the auxiliary term shifts.
     pub fn accumulate_step(&mut self, batch: &TokenBatch) -> Result<TotalLoss, NetworkError> {
-        self.accumulate_step_with(batch, None, None)
-            .map(|(loss, ..)| loss)
+        self.accumulate_step_with(
+            batch,
+            None,
+            None,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+        .map(|(loss, ..)| loss)
     }
 
     /// [`TransformerLm::accumulate_step`] for a model with an n-gram memory,
@@ -4494,8 +4500,14 @@ impl TransformerLm {
         batch: &TokenBatch,
         memory: &Matrix,
     ) -> Result<(TotalLoss, Matrix), NetworkError> {
-        self.accumulate_step_with(batch, Some(memory), None)
-            .map(|(loss, grad, _)| (loss, grad))
+        self.accumulate_step_with(
+            batch,
+            Some(memory),
+            None,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+        .map(|(loss, grad, _)| (loss, grad))
     }
 
     /// Accumulate one CUDA batch of isolated document fragments. The LM loss
@@ -4534,6 +4546,7 @@ impl TransformerLm {
             Some(memory),
             None,
             targets,
+            None,
         )?;
         self.check_device()?;
         Ok((
@@ -4556,8 +4569,14 @@ impl TransformerLm {
         carry: &[Vec<MixerState>],
         memory: Option<&Matrix>,
     ) -> Result<(TotalLoss, Matrix, Vec<Vec<MixerState>>), NetworkError> {
-        self.accumulate_step_with(batch, memory, Some(carry))
-            .map(|(loss, grad, states)| (loss, grad, states.unwrap_or_default()))
+        self.accumulate_step_with(
+            batch,
+            memory,
+            Some(carry),
+            #[cfg(feature = "cuda")]
+            None,
+        )
+        .map(|(loss, grad, states)| (loss, grad, states.unwrap_or_default()))
     }
 
     #[allow(clippy::type_complexity)]
@@ -4566,6 +4585,7 @@ impl TransformerLm {
         batch: &TokenBatch,
         memory: Option<&Matrix>,
         carry: Option<&[Vec<MixerState>]>,
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
     ) -> Result<(TotalLoss, Matrix, Option<Vec<Vec<MixerState>>>), NetworkError> {
         self.check_not_quantized("be trained")?;
         if let Some(carry) = carry {
@@ -4602,6 +4622,7 @@ impl TransformerLm {
                 memory,
                 carry.as_deref_mut(),
                 batch.predicted(),
+                prefetch,
             )?;
             self.check_device()?;
 
@@ -4722,10 +4743,30 @@ impl TransformerLm {
         batch: &TokenBatch,
         memory: &Matrix,
     ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
+        self.window_with(
+            batch,
+            memory,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+    }
+
+    fn window_with(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
+    ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
         if self.config.mor.is_none() {
             return self
-                .accumulate_step_memory(batch, memory)
-                .map(|(loss, g)| (loss, g, vec![]));
+                .accumulate_step_with(
+                    batch,
+                    Some(memory),
+                    None,
+                    #[cfg(feature = "cuda")]
+                    prefetch,
+                )
+                .map(|(loss, g, _)| (loss, g, vec![]));
         }
         if self.depth_thresholds.len() != 1
             || self.depth_policy != DepthPolicy::Threshold
@@ -4736,9 +4777,15 @@ impl TransformerLm {
             ));
         }
         self.window_quantiles = Some(std::sync::OnceLock::new());
-        let result = self.accumulate_step_memory(batch, memory);
+        let result = self.accumulate_step_with(
+            batch,
+            Some(memory),
+            None,
+            #[cfg(feature = "cuda")]
+            prefetch,
+        );
         let recorded = self.window_quantiles.take().unwrap().into_inner();
-        let (loss, grad) = result?;
+        let (loss, grad, _) = result?;
         let quantiles = recorded.ok_or_else(|| {
             NetworkError::InvalidConfig("missing training routing statistics".into())
         })?;
@@ -4760,6 +4807,22 @@ impl TransformerLm {
         memory: &Matrix,
         counts: &[usize],
     ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
+        self.global_window_with(
+            batch,
+            memory,
+            counts,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+    }
+
+    pub(crate) fn global_window_with(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+        counts: &[usize],
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
+    ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
         if counts.len() != 1 + self.config.mtp.as_ref().map_or(0, |h| h.depth)
             || (0..counts.len()).any(|d| batch.horizon_count(d) > counts[d])
             || batch.predicted() == 0
@@ -4769,7 +4832,12 @@ impl TransformerLm {
             ));
         }
         self.horizon_counts.extend_from_slice(counts);
-        let result = self.accumulate_window_gradients(batch, memory);
+        let result = self.window_with(
+            batch,
+            memory,
+            #[cfg(feature = "cuda")]
+            prefetch,
+        );
         self.horizon_counts.clear();
         result
     }

@@ -63,7 +63,14 @@ fn team(m: TransformerLm, devices: &[Option<usize>], micro: usize) -> Result<Tea
             budget: 2048,
         })
         .collect();
-    Team::new(m, &placements, false, Duration::from_secs(60))
+    // Run the same fixtures, tolerances and recovery checks on either wire
+    // format. Single-GPU and CPU references never enter a CUDA exchange.
+    let transport = if devices.len() == 2 && devices[0].is_some() {
+        std::env::var("RB_TEST_TRANSPORT").unwrap_or_else(|_| "host".into())
+    } else {
+        "host".into()
+    };
+    Team::with_transport(m, &placements, &transport, Duration::from_secs(60))
 }
 
 fn data(i: usize) -> Vec<Vec<u32>> {

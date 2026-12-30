@@ -26,9 +26,9 @@ pub struct Devices {
     #[arg(long, value_delimiter = ',', default_value = "10000")]
     pub budget: Vec<usize>,
     /// First worker's share of the four 2K windows.
-    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(2..=3))]
+    #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=3))]
     pub split: u8,
-    #[arg(long,default_value="host",value_parser=["host","nccl"])]
+    #[arg(long,default_value="host",value_parser=["host","pipeline","bf16","nccl"])]
     pub transport: String,
     #[arg(long, default_value_t = 180)]
     pub timeout: u64,
@@ -59,8 +59,11 @@ impl Devices {
             "provide one setting or one per GPU"
         );
         ensure!(
-            self.transport == "host" || (cfg!(feature = "nccl") && n == 2),
-            "NCCL requires --features nccl and two GPUs"
+            self.transport == "host"
+                || (n == 2
+                    && (matches!(self.transport.as_str(), "pipeline" | "bf16")
+                        || (self.transport == "nccl" && cfg!(feature = "nccl")))),
+            "pipeline and bf16 require two devices, nccl also requires --features nccl"
         );
         #[cfg(feature = "nccl")]
         ensure!(
