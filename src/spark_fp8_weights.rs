@@ -115,7 +115,9 @@ pub(crate) fn gated_delta(
         if let Some(weights) = cache.gdn.get(&key) {
             return Ok(weights.clone());
         }
-        let weights = make()?;
+        let mut packed = DeviceGatedDelta::from_params(gpu, layer)?;
+        packed.pack_projections(gpu)?;
+        let weights = Arc::new(packed);
         cache.gdn.insert(key, weights.clone());
         Ok(weights)
     })
