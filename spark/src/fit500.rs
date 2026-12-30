@@ -28,7 +28,7 @@ pub struct Tuning {
     /// Fixed number of checkpointed blocks instead of the adaptive 2K policy.
     #[arg(long, value_parser=clap::value_parser!(u32).range(0..=24))]
     pub group_checkpoints: Option<u32>,
-    /// Retain packed FFN weights across fragments of one update (extra VRAM).
+    /// Retain packed FFN and GDN weights across fragments of one update (extra VRAM).
     #[arg(long)]
     pub reuse_weights: bool,
 }
@@ -63,7 +63,7 @@ pub fn update(
         .and_then(|v| v.parse::<usize>().ok())
         == Some(step + 1);
     let mut lookup_time = 0.;
-    let mut backward_time = 0.;
+    let mut fragment_time = 0.;
     model.zero_grad();
     let mut total = 0.;
     let mut used = 0;
@@ -92,7 +92,7 @@ pub fn update(
         mem.accumulate(&rows, &grad)?;
         if let (Some(a), Some(b), Some(c)) = (start, launch, finished) {
             lookup_time += ((b - a) + c.elapsed()).as_secs_f64();
-            backward_time += (c - b).as_secs_f64();
+            fragment_time += (c - b).as_secs_f64();
         }
     }
     drop(fragments);
@@ -108,7 +108,7 @@ pub fn update(
         eprintln!(
             "fit_profile step={} fragment_ms={:.3} lookup_ms={:.3} optimizer_ms={:.3}",
             step + 1,
-            backward_time * 1e3,
+            fragment_time * 1e3,
             lookup_time * 1e3,
             opt.elapsed().as_secs_f64() * 1e3
         );

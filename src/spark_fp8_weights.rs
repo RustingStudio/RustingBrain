@@ -100,16 +100,15 @@ pub(super) fn probe(
 }
 
 // GDN does not mutate layer weights during fragment accumulation. Share
-// its assembled FP32 projections across both directions and repeated passes.
+// the assembled weights and optional BF16 projections in both directions.
 pub(crate) fn gated_delta(
     gpu: &Gpu<'_>,
     layer: &GatedDeltaNet,
 ) -> Result<Arc<DeviceGatedDelta>, NetworkError> {
     ACTIVE.with(|cell| {
         let mut active = cell.borrow_mut();
-        let make = || DeviceGatedDelta::from_params(gpu, layer).map(Arc::new);
         let Some(cache) = active.as_mut() else {
-            return make();
+            return DeviceGatedDelta::from_params(gpu, layer).map(Arc::new);
         };
         let key = std::ptr::from_ref(layer) as usize;
         if let Some(weights) = cache.gdn.get(&key) {
