@@ -4486,6 +4486,14 @@ fn forward_mixer(
     carry: Option<&mut [MixerState]>,
     holes: bool,
 ) -> Result<MixerCache, NetworkError> {
+    let _timer = crate::gpu_transformer::fp8_profile::section(
+        &gpu.context.stream,
+        match &block.mixer {
+            Mixer::Attention(_) => "attn_fwd",
+            Mixer::Mla(_) => "mla_fwd",
+            Mixer::GatedDelta(_) => "gdn_fwd",
+        },
+    );
     match &block.mixer {
         Mixer::Attention(attention) => forward_attention(
             gpu,
@@ -5073,6 +5081,7 @@ pub(crate) fn forward_swiglu(
     out: &mut CudaSlice<f32>,
     rows: usize,
 ) -> Result<SwiGluCache, NetworkError> {
+    let _timer = crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "ffn_fwd");
     let width = ffn.d_ff();
     let inner = ffn.d_model();
     let narrow = input.is_narrow();
@@ -5688,7 +5697,9 @@ pub(crate) fn train_step(
     }
     let targets = causal_targets(batch, vocab)?;
 
+    let forward = crate::gpu_transformer::fp8_profile::section(&context.stream, "forward");
     let cache = forward_hidden(model, context, batch, memory, true, carry)?;
+    drop(forward);
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
     let pass = if mtp {
@@ -5711,6 +5722,7 @@ pub(crate) fn train_step(
         .map(|(i, d)| model.horizon_factor(i + 1, predicted, d.predicted))
         .collect();
     let (grad_final, grad_depths) = {
+        let _timer = crate::gpu_transformer::fp8_profile::section(&context.stream, "lm_head");
         let z_loss = model.z_loss;
         let head = head_of_mut(model)?;
         let mut reduced = gpu
@@ -5755,6 +5767,7 @@ pub(crate) fn train_step(
     };
     // After the backward pass, not before: this download drains the stream,
     // and the backward pass does not need the value.
+    let _timer = crate::gpu_transformer::fp8_profile::section(&context.stream, "backward");
     let grad_memory = backward_from_final(
         model,
         context,
@@ -8794,6 +8807,14 @@ fn backward_mixer(
     grad_output: &Act,
     batch: &GpuStack,
 ) -> Result<CudaSlice<f32>, NetworkError> {
+    let _timer = crate::gpu_transformer::fp8_profile::section(
+        &gpu.context.stream,
+        match &block.mixer {
+            Mixer::Attention(_) => "attn_bwd",
+            Mixer::Mla(_) => "mla_bwd",
+            Mixer::GatedDelta(_) => "gdn_bwd",
+        },
+    );
     match (&mut block.mixer, &cache.mixer) {
         (Mixer::Attention(attention), MixerCache::Attention(mixer)) => backward_attention(
             gpu,
@@ -9224,6 +9245,7 @@ pub(crate) fn backward_swiglu(
     grad_input: &mut CudaSlice<f32>,
     rows: usize,
 ) -> Result<(), NetworkError> {
+    let _timer = crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "ffn_bwd");
     let width = ffn.d_ff();
     let inner = ffn.d_model();
     let narrow = input.is_narrow();

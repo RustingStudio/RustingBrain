@@ -156,6 +156,10 @@ impl<'a> Gdn<'a> {
         rows: usize,
     ) -> Result<CudaSlice<f32>, NetworkError> {
         let mut out = self.gpu.uninit(rows * out_features)?;
+        let _timer = crate::gpu_transformer::fp8_profile::section(
+            &self.gpu.context.stream,
+            "gdn_project_fwd",
+        );
         gemm_rhs_transposed(
             self.gpu.context,
             x,
@@ -633,6 +637,8 @@ impl<'a> Gdn<'a> {
         ),
         NetworkError,
     > {
+        let _timer =
+            crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_prepare");
         let c = shape.chunk;
         // The 64-row kernel uses a separate shared inverse for independent columns.
         let shared = (c * c + 2 * c + if c == 64 { 64 * 64 } else { 0 }) * 4;
@@ -696,6 +702,8 @@ impl<'a> Gdn<'a> {
         valid: &CudaSlice<i32>,
         initial: Option<&[f32]>,
     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>), NetworkError> {
+        let _timer =
+            crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_scan");
         let (heads, dk, dv, c) = (shape.heads, shape.key_dim, shape.value_dim, shape.chunk);
         let chunks = shape.chunks();
         let pairs = shape.sequences * heads;
@@ -758,6 +766,10 @@ impl<'a> Gdn<'a> {
         grad_in: &mut CudaSlice<f32>,
         keep: f32,
     ) -> Result<(), NetworkError> {
+        let _timer = crate::gpu_transformer::fp8_profile::section(
+            &self.gpu.context.stream,
+            "gdn_project_bwd",
+        );
         let ctx = self.gpu.context;
         gemm_lhs_transposed(
             ctx,
@@ -802,6 +814,8 @@ impl<'a> Gdn<'a> {
         v_offset: usize,
         v_stride: usize,
     ) -> Result<[CudaSlice<f32>; 4], NetworkError> {
+        let _timer =
+            crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_chunk_bwd");
         let (heads, dk, dv, c) = (shape.heads, shape.key_dim, shape.value_dim, shape.chunk);
         let pairs = shape.sequences * heads;
         let rows = shape.sequences * shape.seq_len;
@@ -815,6 +829,10 @@ impl<'a> Gdn<'a> {
         let tile = VALUE_TILE.min(dv);
         let dims = [heads, dk, dv, shape.seq_len, c, chunks].map(|v| v as i32);
         unsafe {
+            let _dstate = crate::gpu_transformer::fp8_profile::section(
+                &self.gpu.context.stream,
+                "gdn_dstate",
+            );
             let mut b = self
                 .gpu
                 .context
@@ -1520,6 +1538,8 @@ impl DeviceGatedDelta {
     /// The layer's weights, copied out of their device parameters: the
     /// training path, where the optimizer moves them between steps.
     pub(crate) fn from_params(gpu: &Gpu<'_>, layer: &GatedDeltaNet) -> Result<Self, NetworkError> {
+        let _timer =
+            crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "gdn_weights");
         let linears = [
             &layer.query,
             &layer.key,
@@ -1578,6 +1598,8 @@ impl DeviceGatedDelta {
         gpu: &Gpu<'_>,
         layer: &mut GatedDeltaNet,
     ) -> Result<(), NetworkError> {
+        let _timer =
+            crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "gdn_grad_add");
         let stream = &gpu.context.stream;
         let (q, k) = (
             layer.query.weight.value.data.len(),

@@ -1,4 +1,4 @@
-//! Optional single-update CUDA event trace of Spark FFN work. Resolve events
+//! Optional single-update CUDA event traces of Spark training. Resolve events
 //! after the step, never between the kernels being compared.
 use super::{CudaStream, GemmConfig, cublasOperation_t::*};
 use cudarc::driver::{CudaEvent, sys::CUevent_flags::CU_EVENT_DEFAULT};
@@ -6,21 +6,27 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 type Sample = (&'static str, CudaEvent, CudaEvent);
 thread_local! {
+    static STEP:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static SAMPLES:RefCell<Option<Vec<Sample>>>=const{RefCell::new(None)};
 }
 
 /// Profile the one-based update selected by SPARK_FP8_PROFILE on this thread.
+/// Use SPARK_STEP_PROFILE instead for inclusive model sections and GDN
+/// subphases. That mode skips the fine-grained FP8 events.
 /// Keep the returned guard alive until backward has completed.
 #[must_use]
 pub fn begin(step: usize) -> Option<Trace> {
-    if std::env::var("SPARK_FP8_PROFILE")
-        .ok()?
-        .parse::<usize>()
-        .ok()?
-        != step
-    {
+    let selected = |key| {
+        std::env::var(key)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            == Some(step)
+    };
+    let whole = selected("SPARK_STEP_PROFILE");
+    if !whole && !selected("SPARK_FP8_PROFILE") {
         return None;
     }
+    STEP.set(whole);
     SAMPLES.with(|s| *s.borrow_mut() = Some(Vec::new()));
     Some(Trace(step, std::marker::PhantomData))
 }
@@ -28,6 +34,7 @@ pub fn begin(step: usize) -> Option<Trace> {
 pub struct Trace(usize, std::marker::PhantomData<*const ()>);
 impl Drop for Trace {
     fn drop(&mut self) {
+        STEP.set(false);
         let Some(samples) = SAMPLES.with(|s| s.borrow_mut().take()) else {
             return;
         };
@@ -50,7 +57,7 @@ impl Drop for Trace {
     }
 }
 
-pub(super) struct Timer<'a>(&'a Arc<CudaStream>, &'static str, Option<CudaEvent>);
+pub(crate) struct Timer<'a>(&'a Arc<CudaStream>, &'static str, Option<CudaEvent>);
 impl Drop for Timer<'_> {
     fn drop(&mut self) {
         if let Ok(end) = self.0.record_event(Some(CU_EVENT_DEFAULT)) {
@@ -64,6 +71,19 @@ impl Drop for Timer<'_> {
 }
 
 pub(super) fn time<'a>(stream: &'a Arc<CudaStream>, name: &'static str) -> Option<Timer<'a>> {
+    if STEP.get() {
+        return None;
+    }
+    record(stream, name)
+}
+
+pub(crate) fn section<'a>(stream: &'a Arc<CudaStream>, name: &'static str) -> Option<Timer<'a>> {
+    if !STEP.get() {
+        return None;
+    }
+    record(stream, name)
+}
+fn record<'a>(stream: &'a Arc<CudaStream>, name: &'static str) -> Option<Timer<'a>> {
     if !SAMPLES.with(|s| s.borrow().is_some()) {
         return None;
     }
@@ -77,7 +97,7 @@ pub(super) fn time<'a>(stream: &'a Arc<CudaStream>, name: &'static str) -> Optio
 // Same three operand layouts as the FP8 dispatcher. Do not charge
 // attention or other narrow GEMMs to the FFN fallback.
 pub(super) fn fallback<'a>(stream: &'a Arc<CudaStream>, c: &GemmConfig<f32>) -> Option<Timer<'a>> {
-    if !SAMPLES.with(|s| s.borrow().is_some()) {
+    if STEP.get() || !SAMPLES.with(|s| s.borrow().is_some()) {
         return None;
     }
     let (u, d, rows) = match (c.transa, c.transb) {
