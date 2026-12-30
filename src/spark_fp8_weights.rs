@@ -1,7 +1,12 @@
 //! Per-update storage. The only owner holds the model mutably and exposes
 //! fragment accumulation only. No entry lives through an optimizer update.
 use super::*;
-use crate::{Matrix, TokenBatch, TotalLoss, TransformerLm, gpu_model::Act};
+use crate::{
+    Matrix, TokenBatch, TotalLoss, TransformerLm,
+    gated_delta::GatedDeltaNet,
+    gpu_gated_delta::DeviceGatedDelta,
+    gpu_model::{Act, Gpu},
+};
 use std::{cell::RefCell, collections::HashMap};
 
 struct Packed {
@@ -13,6 +18,7 @@ struct Packed {
 struct Cache {
     // All keys point into the same, exclusively borrowed model. Keep the
     // immutable BF16 source alive as long as its device address is a key.
+    gdn: HashMap<usize, Arc<DeviceGatedDelta>>,
     sources: HashMap<(usize, bool), Arc<Act>>,
     layouts: HashMap<u64, [Option<Packed>; 2]>,
 }
@@ -91,6 +97,28 @@ pub(super) fn probe(
     assert!(store.unwrap().layouts[&addr][kind].is_some());
     assert!(ACTIVE.with(|c| c.borrow().is_none()));
     Ok(())
+}
+
+// GDN does not mutate layer weights during fragment accumulation. Share
+// its assembled FP32 projections across both directions and repeated passes.
+pub(crate) fn gated_delta(
+    gpu: &Gpu<'_>,
+    layer: &GatedDeltaNet,
+) -> Result<Arc<DeviceGatedDelta>, NetworkError> {
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let make = || DeviceGatedDelta::from_params(gpu, layer).map(Arc::new);
+        let Some(cache) = active.as_mut() else {
+            return make();
+        };
+        let key = std::ptr::from_ref(layer) as usize;
+        if let Some(weights) = cache.gdn.get(&key) {
+            return Ok(weights.clone());
+        }
+        let weights = make()?;
+        cache.gdn.insert(key, weights.clone());
+        Ok(weights)
+    })
 }
 
 pub(crate) fn pack(

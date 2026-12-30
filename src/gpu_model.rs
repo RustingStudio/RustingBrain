@@ -1957,6 +1957,17 @@ impl Gpu<'_> {
         a: f32,
         b: f32,
     ) -> Result<(), NetworkError> {
+        self.axpby_view(dst, &src.slice(..), n, a, b)
+    }
+
+    pub(crate) fn axpby_view(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaView<'_, f32>,
+        n: usize,
+        a: f32,
+        b: f32,
+    ) -> Result<(), NetworkError> {
         unsafe {
             self.context
                 .stream
@@ -4510,7 +4521,7 @@ fn forward_mixer(
         .map(MixerCache::Attention),
         Mixer::GatedDelta(layer) => {
             let gdn = gated_delta_gpu(gpu)?;
-            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
+            let weights = crate::gpu_transformer::fp8_weights::gated_delta(gpu, layer)?;
             // One FP32 copy of the normed input per layer, widened
             // from BF16 under mixed precision, because the layer's kernels
             // are FP32 only; BF16 kernels if a profile ever shows the casts.
@@ -8826,7 +8837,7 @@ fn backward_mixer(
         ),
         (Mixer::GatedDelta(layer), MixerCache::GatedDelta(cache)) => {
             let gdn = gated_delta_gpu(gpu)?;
-            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
+            let weights = crate::gpu_transformer::fp8_weights::gated_delta(gpu, layer)?;
             let mut grads = weights.zeros_like(gpu)?;
             let grad_output = gpu
                 .context
