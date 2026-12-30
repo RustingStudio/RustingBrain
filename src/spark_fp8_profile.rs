@@ -91,7 +91,7 @@ pub(super) fn fallback<'a>(stream: &'a Arc<CudaStream>, c: &GemmConfig<f32>) -> 
     }
     time(
         stream,
-        if rows < 1024 {
+        if rows < super::spark_fp8::MIN_ROWS as i32 {
             "bf16_short"
         } else if rows % 32 != 0 {
             "bf16_irregular"

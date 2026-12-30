@@ -4,6 +4,9 @@ use super::*;
 use cudarc::cublaslt::sys as lt;
 
 use std::{cell::RefCell, collections::HashMap, mem::size_of_val, ptr::null_mut};
+// Limit conversion and launch overhead for the shortest groups.
+// Keep small fragments in ordinary mixed precision.
+pub(super) const MIN_ROWS: usize = 512;
 const INITIAL: usize = 2048 * 7936;
 const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
@@ -599,7 +602,7 @@ pub(crate) fn backward_pair(
     };
     if !ctx.mixed_precision
         || ctx.half_accumulate
-        || !(1024..=8192).contains(&rows)
+        || !(MIN_ROWS..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
         || x.len() != rows * cols * 2
@@ -666,7 +669,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
     if !(gate || down)
-        || !(1024..=8192).contains(&rows)
+        || !(MIN_ROWS..=8192).contains(&rows)
         || mode == "gate" && !gate
         || mode == "down" && !down
         || mode == "backward" && kind == 0
@@ -744,6 +747,8 @@ pub fn verify_products() -> Result<(), NetworkError> {
         (1056, 1280, 3968),
         // Non-multiple of four with a nearly empty last tile, and a
         // nearly full tile. Stale bytes would perturb the dW references.
+        (513, 7936, 1280),
+        (513, 1280, 3968),
         (1025, 7936, 1280),
         (1025, 1280, 3968),
         (1535, 7936, 1280),
@@ -771,6 +776,29 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 .map_err(cuda_err("probe output"))?;
             assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
             let got = stream.clone_dtoh(&out).map_err(cuda_err("probe result"))?;
+            if kind < 2 && r == 1025 {
+                // Force the next call to restore both E4M3 bytes and scale.
+                let (addr, _g) = a.device_ptr(stream);
+                fp8_weights::probe(addr, kind, || {
+                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    ENGINE
+                        .with(|state| {
+                            let mut state = state.borrow_mut();
+                            let e = state.as_mut().unwrap();
+                            stream.memset_zeros(&mut e.qa)?;
+                            stream.memset_zeros(&mut e.scales)
+                        })
+                        .map_err(cuda_err("clear probe scratch"))?;
+                    stream
+                        .memset_zeros(&mut out)
+                        .map_err(cuda_err("clear cached product"))?;
+                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    let reused = stream.clone_dtoh(&out).map_err(cuda_err("cached probe"))?;
+                    assert!(got == reused, "cached FP8 product changed");
+                    Ok(())
+                })?;
+                println!("cached FP8 product={kind} m={m} n={n} k={k} exact");
+            }
             let mut max_err = 0f32;
             for sample in 0..257usize {
                 let i = sample * 541 % m;

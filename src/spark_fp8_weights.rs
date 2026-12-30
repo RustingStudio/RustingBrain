@@ -44,28 +44,53 @@ impl<'a> SparkFragments<'a> {
     ) -> Result<(TotalLoss, Matrix), NetworkError> {
         // Expose the cache only during this synchronous call into the graph.
         // Nothing from another model on this thread can see its contents.
-        struct Guard<'a>(&'a mut Option<Cache>);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                *self.0 = ACTIVE.with(|c| c.borrow_mut().take());
-            }
-        }
-        let _scope = if self.cache.is_some() {
-            ACTIVE.with(|c| {
-                let mut active = c.borrow_mut();
-                if active.is_some() {
-                    return Err(NetworkError::InvalidConfig("nested fragment cache".into()));
-                }
-                *active = self.cache.take();
-                Ok(())
-            })?;
-            Some(Guard(&mut self.cache))
-        } else {
-            None
-        };
-        self.model.set_checkpoint(0..checkpoints);
-        self.model.accumulate_spark_fragment(batch, memory, targets)
+        scoped(&mut self.cache, || {
+            self.model.set_checkpoint(0..checkpoints);
+            self.model.accumulate_spark_fragment(batch, memory, targets)
+        })
     }
+}
+
+fn scoped<T>(
+    slot: &mut Option<Cache>,
+    f: impl FnOnce() -> Result<T, NetworkError>,
+) -> Result<T, NetworkError> {
+    struct Guard<'a>(&'a mut Option<Cache>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            *self.0 = ACTIVE.with(|c| c.borrow_mut().take());
+        }
+    }
+    let _scope = if slot.is_some() {
+        ACTIVE.with(|c| {
+            let mut active = c.borrow_mut();
+            if active.is_some() {
+                return Err(NetworkError::InvalidConfig("nested fragment cache".into()));
+            }
+            *active = slot.take();
+            Ok(())
+        })?;
+        Some(Guard(slot))
+    } else {
+        None
+    };
+    f()
+}
+
+// Exercise the same device layout cache in verify_fp8 without requiring a
+// full training model. The probe holds the allocation across both calls.
+pub(super) fn probe(
+    addr: u64,
+    kind: usize,
+    f: impl FnOnce() -> Result<(), NetworkError>,
+) -> Result<(), NetworkError> {
+    let mut cache = Cache::default();
+    cache.layouts.insert(addr, [None, None]);
+    let mut store = Some(cache);
+    scoped(&mut store, f)?;
+    assert!(store.unwrap().layouts[&addr][kind].is_some());
+    assert!(ACTIVE.with(|c| c.borrow().is_none()));
+    Ok(())
 }
 
 pub(crate) fn pack(
