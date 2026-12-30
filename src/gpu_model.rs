@@ -5663,7 +5663,7 @@ pub(crate) fn train_step(
     memory: Option<&Matrix>,
     carry: Option<&mut [Vec<MixerState>]>,
     gradient_targets: usize,
-    prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
+    prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
 ) -> Result<(f32, f32, f32, Matrix), NetworkError> {
     let vocab = model.embedding.vocab_size();
     let predicted = batch.predicted();
@@ -7491,7 +7491,7 @@ fn backward_from_final(
     cache: &GpuCache,
     grad_final: &CudaSlice<f32>,
     grad_trunk: Option<&CudaSlice<f32>>,
-    prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
+    mut prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
 ) -> Result<Matrix, NetworkError> {
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
@@ -7535,7 +7535,7 @@ fn backward_from_final(
         grad_memory.as_mut(),
     )?;
     if let Some(routed) = &cache.routed {
-        if let Some(pipeline) = prefetch {
+        if let Some(pipeline) = prefetch.as_deref_mut() {
             // Only stage blocks whose final contribution has been enqueued.
             // Neither tied embeddings nor host norm gradients are ready here.
             let mut ready = vec![false; model.blocks.len()];
@@ -7558,6 +7558,7 @@ fn backward_from_final(
             grad_hidden,
             &mut grad_norms,
             grad_memory.as_mut(),
+            prefetch,
         )?;
     }
     if let Some(quantiles) = cache.depth_quantiles() {
@@ -7605,6 +7606,7 @@ fn backward_routed(
     mut grad: CudaSlice<f32>,
     grad_norms: &mut CudaSlice<f32>,
     mut grad_memory: Option<&mut MemoryGrads<'_>>,
+    prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
 ) -> Result<CudaSlice<f32>, NetworkError> {
     if matches!(model.depth_policy(), crate::DepthPolicy::Random(_)) {
         return Err(NetworkError::InvalidConfig(
@@ -7711,6 +7713,13 @@ fn backward_routed(
             Gpu::accumulate_host_grad(router, &gpu.download(&grad_router)?);
         }
         grad = grad_input;
+    }
+    if let Some(pipeline) = prefetch {
+        let mut ready = vec![true; model.blocks.len()];
+        for &i in &routed.prelude.schedule {
+            ready[i] = false;
+        }
+        pipeline.prefetch(model, &ready)?;
     }
     backward_stack(
         gpu,

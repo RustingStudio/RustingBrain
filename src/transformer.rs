@@ -4585,7 +4585,7 @@ impl TransformerLm {
         batch: &TokenBatch,
         memory: Option<&Matrix>,
         carry: Option<&[Vec<MixerState>]>,
-        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
     ) -> Result<(TotalLoss, Matrix, Option<Vec<Vec<MixerState>>>), NetworkError> {
         self.check_not_quantized("be trained")?;
         if let Some(carry) = carry {
@@ -4755,7 +4755,7 @@ impl TransformerLm {
         &mut self,
         batch: &TokenBatch,
         memory: &Matrix,
-        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
     ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
         if self.config.mor.is_none() {
             return self
@@ -4821,7 +4821,7 @@ impl TransformerLm {
         batch: &TokenBatch,
         memory: &Matrix,
         counts: &[usize],
-        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
+        #[cfg(feature = "cuda")] prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
     ) -> Result<(TotalLoss, Matrix, Vec<f32>), NetworkError> {
         if counts.len() != 1 + self.config.mtp.as_ref().map_or(0, |h| h.depth)
             || (0..counts.len()).any(|d| batch.horizon_count(d) > counts[d])

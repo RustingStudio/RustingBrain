@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, NetworkError>;
 type Pages = PinnedHostSlice<u32>;
+const DEPTH: usize = 8;
 
 /// BF16 rounds *both* operands before weighting. FP32 is lossless.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,6 +128,33 @@ impl Drop for Upload {
     }
 }
 
+struct Round {
+    peer: Endpoint,
+    factors: [f32; 2],
+    received: usize,
+}
+
+impl Round {
+    fn new(peer: Endpoint, factor: f32) -> Self {
+        Self {
+            peer,
+            factors: [factor; 2],
+            received: 0,
+        }
+    }
+}
+
+pub(crate) struct Window<'a> {
+    pipe: &'a mut Pipeline,
+    round: Round,
+}
+
+impl Window<'_> {
+    pub(crate) fn prefetch(&mut self, model: &mut TransformerLm, ready: &[bool]) -> Result<()> {
+        self.pipe.prefetch(model, ready, &mut self.round)
+    }
+}
+
 struct Packet {
     index: usize,
     pages: Pages,
@@ -231,7 +259,7 @@ impl Pipeline {
             )
             .map_err(cuda_err("load gradient exchange"))?;
         let mut pages = Vec::new();
-        for _ in 0..plan.len().min(3) {
+        for _ in 0..plan.len().min(DEPTH) {
             // SAFETY: initialize the allocation before passing it to a stream.
             // Portable pages allow DMA from the peer's CUDA context.
             let mut pin = unsafe {
@@ -287,7 +315,8 @@ impl Pipeline {
                 .device
                 .as_ref()
                 .is_none_or(|d| !Arc::ptr_eq(&d.stream, &self.stream))
-            || self.pages.is_empty()
+            || self.pages.len() != self.plan.len().min(DEPTH)
+            || self.prefetched != 0
             || self.copying.is_some()
         {
             return Err(invalid("invalid gradient pipeline state"));
@@ -307,7 +336,18 @@ impl Pipeline {
         counts: &[usize],
     ) -> Result<(TotalLoss, Matrix, Vec<f32>, Instant)> {
         self.check(model)?;
-        let result = model.global_window_with(batch, memory, counts, Some(self));
+        let total = counts
+            .first()
+            .copied()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| invalid("missing global target count"))?;
+        let factor = batch.predicted() as f32 / total as f32;
+        let mut window = Window {
+            pipe: self,
+            round: Round::new(peer, factor),
+        };
+        let result = model.global_window_with(batch, memory, counts, Some(&mut window));
+        let round = window.round;
         let synced = super::synchronize(model);
         let ready = Instant::now();
         // Drain outstanding reads even on a failed backward. The model
@@ -318,7 +358,7 @@ impl Pipeline {
         }
         let (loss, grad, stats) = result?;
         synced?;
-        self.complete(model, peer, batch.predicted() as f32 / counts[0] as f32)?;
+        self.complete(model, round)?;
         Ok((loss, grad, stats, ready))
     }
 
@@ -331,10 +371,15 @@ impl Pipeline {
     ) -> Result<()> {
         self.check(model)?;
         super::synchronize(model)?;
-        self.complete(model, peer, factor)
+        self.complete(model, Round::new(peer, factor))
     }
 
-    pub(crate) fn prefetch(&mut self, model: &mut TransformerLm, ready: &[bool]) -> Result<()> {
+    fn prefetch(
+        &mut self,
+        model: &mut TransformerLm,
+        ready: &[bool],
+        round: &mut Round,
+    ) -> Result<()> {
         // Match TransformerLm::params_mut without assuming a fixed number
         // of tensors per block. Never enqueue a partially ready bucket.
         let mut eligible = vec![false; model.embedding.params_mut().len()];
@@ -347,10 +392,10 @@ impl Pipeline {
             .take(self.pages.len())
             .take_while(|b| b.spans.iter().all(|p| eligible.get(p.index) == Some(&true)))
             .count();
-        if count == 0 {
+        if count == 0 || count == round.received {
             return Ok(());
         }
-        // Fork after the coda so all producers precede the reads. Keep
+        // Fork after each stack so all producers precede the reads. Keep
         // only a completion event while the remaining blocks run. Holding
         // an extra stream open would turn on event waits for every kernel
         // argument throughout the rest of backward.
@@ -358,6 +403,13 @@ impl Pipeline {
             .stream
             .fork()
             .map_err(cuda_err("fork gradient prefetch"))?;
+        // Both stages reuse the same device buffers. The second fork
+        // must also wait for the first fork's last transfer.
+        if let Some(previous) = &self.copying {
+            stream
+                .wait(previous)
+                .map_err(cuda_err("order gradient prefetch"))?;
+        }
         let mut enqueue = || -> Result<CudaEvent> {
             let mut params = model.params_mut();
             for (bucket, pin) in self
@@ -365,6 +417,7 @@ impl Pipeline {
                 .iter()
                 .zip(self.pages.iter_mut().rev())
                 .take(count)
+                .skip(self.prefetched)
             {
                 Self::download(
                     &stream,
@@ -375,6 +428,15 @@ impl Pipeline {
                     &mut params,
                     pin,
                 )?;
+            }
+            // Only a peer that has finished backward can have published
+            // packets. Never wait here for that point. On this stream the
+            // original gradients have already been packed before any sum.
+            while round.received < count {
+                let Ok(packet) = round.peer.rx.try_recv() else {
+                    break;
+                };
+                self.accept(round, packet, &mut params, &stream)?;
             }
             stream
                 .record_event(None)
@@ -427,7 +489,8 @@ impl Pipeline {
             .map_err(cuda_err("download gradient bucket"))
     }
 
-    fn complete(&mut self, model: &mut TransformerLm, peer: Endpoint, factor: f32) -> Result<()> {
+    fn complete(&mut self, model: &mut TransformerLm, round: Round) -> Result<()> {
+        let factor = round.factors[round.peer.rank as usize];
         if !factor.is_finite() || factor <= 0. {
             return Err(invalid("invalid gradient scale"));
         }
@@ -437,7 +500,7 @@ impl Pipeline {
             .stream
             .fork()
             .map_err(cuda_err("gradient upload stream"))?;
-        let result = self.run(model, &peer, factor, &upload);
+        let result = self.run(model, round, &upload);
         self.prefetched = 0;
         result
             .and(
@@ -455,17 +518,16 @@ impl Pipeline {
     fn run(
         &mut self,
         model: &mut TransformerLm,
-        peer: &Endpoint,
-        factor: f32,
+        mut round: Round,
         upload: &Arc<CudaStream>,
     ) -> Result<()> {
         let mut params = model.params_mut();
         let depth = self.pages.len();
-        let half = i32::from(self.wire == Wire::Bf16);
+        let factor = round.factors[round.peer.rank as usize];
         let disconnected = || invalid("gradient peer failed or timed out");
         let mut sent = 0;
-        let mut factors = [factor; 2];
-        for (i, bucket) in self.plan.iter().enumerate() {
+        for i in 0..self.plan.len() {
+            let peer = &round.peer;
             // Queue multiple downloads before waiting for a peer. If the
             // other rank is still computing, the first flights overlap it.
             while sent < self.plan.len() && sent < i + depth {
@@ -499,68 +561,15 @@ impl Pipeline {
                     .map_err(|_| disconnected())?;
                 sent += 1;
             }
-            let Packet {
-                index,
-                pages: pin,
-                header,
-            } = peer
-                .rx
-                .recv_timeout(peer.timeout)
-                .map_err(|_| disconnected())?;
-            if i == 0 {
-                let (order, wire, capacity, other) =
-                    header.ok_or_else(|| invalid("missing gradient header"))?;
-                if order != self.order || wire != self.wire || capacity != self.capacity {
-                    return Err(invalid("gradient plans do not match"));
-                }
-                factors[1 - peer.rank as usize] = other;
-            }
-            if index != i || pin.len() < bucket.words {
-                return Err(invalid("gradient bucket mismatch"));
-            }
-            // Wait for this page only. The other downloads stay in flight.
-            let src = &pin
-                .as_slice()
-                .map_err(cuda_err("receive gradient bucket"))?[..bucket.words];
-            let queued = upload
-                .memcpy_htod(src, &mut self.incoming)
-                .and_then(|_| upload.record_event(None));
-            let done = match queued {
-                Ok(done) => done,
-                Err(err) => {
-                    let _ = upload.synchronize();
-                    return Err(cuda_err("upload gradient bucket")(err));
-                }
-            };
-            peer.recycle
-                .send(Upload {
-                    pin: Some(pin),
-                    done,
-                })
-                .map_err(|_| disconnected())?;
-            for part in &bucket.spans {
-                let p = params[part.index].device.as_mut().unwrap();
-                let mut g = p
-                    .negated_grad_mut()
-                    .slice_mut(part.start..part.start + part.count);
-                let src = self.incoming.slice(part.offset..);
-                // SAFETY: each segment has a matching packed span. cudarc
-                // orders the earlier pack read before this in-place write.
-                unsafe {
-                    upload
-                        .launch_builder(&self.sum)
-                        .arg(&mut g)
-                        .arg(&src)
-                        .arg(&(part.count as i32))
-                        .arg(&half)
-                        .arg(&peer.rank)
-                        .arg(&factors[0])
-                        .arg(&factors[1])
-                        .launch(cfg(part.count))
-                }
-                .map_err(cuda_err("sum gradient"))?;
+            if i >= round.received {
+                let packet = peer
+                    .rx
+                    .recv_timeout(peer.timeout)
+                    .map_err(|_| disconnected())?;
+                self.accept(&mut round, packet, &mut params, upload)?;
             }
         }
+        let peer = &round.peer;
         for _ in 0..depth {
             self.pages.push(
                 peer.free
@@ -569,6 +578,84 @@ impl Pipeline {
                     .reclaim()?,
             );
         }
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        round: &mut Round,
+        packet: Packet,
+        params: &mut [&mut Param],
+        upload: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let peer = &round.peer;
+        let i = round.received;
+        let bucket = &self.plan[i];
+        let half = i32::from(self.wire == Wire::Bf16);
+        let Packet {
+            index,
+            pages: pin,
+            header,
+        } = packet;
+        if i == 0 {
+            let (order, wire, capacity, other) =
+                header.ok_or_else(|| invalid("missing gradient header"))?;
+            if order != self.order
+                || wire != self.wire
+                || capacity != self.capacity
+                || !other.is_finite()
+                || other <= 0.
+            {
+                return Err(invalid("gradient plans do not match"));
+            }
+            round.factors[1 - peer.rank as usize] = other;
+        }
+        if index != i || pin.len() < bucket.words {
+            return Err(invalid("gradient bucket mismatch"));
+        }
+        // Wait for this page only. The other downloads stay in flight.
+        let src = &pin
+            .as_slice()
+            .map_err(cuda_err("receive gradient bucket"))?[..bucket.words];
+        let queued = upload
+            .memcpy_htod(src, &mut self.incoming)
+            .and_then(|_| upload.record_event(None));
+        let done = match queued {
+            Ok(done) => done,
+            Err(err) => {
+                let _ = upload.synchronize();
+                return Err(cuda_err("upload gradient bucket")(err));
+            }
+        };
+        peer.recycle
+            .send(Upload {
+                pin: Some(pin),
+                done,
+            })
+            .map_err(|_| invalid("gradient peer disconnected"))?;
+        for part in &bucket.spans {
+            let p = params[part.index].device.as_mut().unwrap();
+            let mut g = p
+                .negated_grad_mut()
+                .slice_mut(part.start..part.start + part.count);
+            let src = self.incoming.slice(part.offset..);
+            // SAFETY: each segment has a matching packed span. cudarc
+            // orders the earlier pack read before this in-place write.
+            unsafe {
+                upload
+                    .launch_builder(&self.sum)
+                    .arg(&mut g)
+                    .arg(&src)
+                    .arg(&(part.count as i32))
+                    .arg(&half)
+                    .arg(&peer.rank)
+                    .arg(&round.factors[0])
+                    .arg(&round.factors[1])
+                    .launch(cfg(part.count))
+            }
+            .map_err(cuda_err("sum gradient"))?;
+        }
+        round.received += 1;
         Ok(())
     }
 }
@@ -625,7 +712,31 @@ mod tests {
                 }
             }
             let factors = [0.35f32, 0.2];
-            pipe.exchange(&mut model, peer, factors[rank])?;
+            if rank == 0 {
+                pipe.exchange(&mut model, peer, factors[rank])?;
+            } else {
+                // Simulate a slower worker. Require it to consume at least
+                // one bucket before finishing the rest of backward. This
+                // catches repacking an already reduced gradient, even if a
+                // compact training fixture normally finishes in lockstep.
+                let mut round = Round::new(peer, factors[rank]);
+                let start = Instant::now();
+                while round.received == 0 {
+                    pipe.prefetch(&mut model, &[false, true], &mut round)?;
+                    assert!(pipe.prefetched > 0);
+                    if round.received == 0 {
+                        assert!(start.elapsed() < Duration::from_secs(30));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                pipe.prefetch(&mut model, &[true, true], &mut round)?;
+                pipe.copying
+                    .take()
+                    .unwrap()
+                    .synchronize()
+                    .map_err(cuda_err("test prefetch"))?;
+                pipe.complete(&mut model, round)?;
+            }
             for (i, p) in model.params_mut().into_iter().enumerate() {
                 if let Some(d) = &mut p.device {
                     if d.is_frozen() {
