@@ -129,6 +129,12 @@ pub enum Execution {
 /// Keep each fragment in its own sequence. A batch pays for its longest
 /// sequence on every row, so trade padding against the cost of a new launch.
 pub fn groups(docs: &[Vec<u32>], mode: Execution) -> Vec<Vec<&[u32]>> {
+    groups_with_limit(docs, mode, 1536)
+}
+
+/// Keep the same cost function and fragment order with a tunable row cap.
+/// An individual fragment is never split to satisfy the grouping limit.
+pub fn groups_with_limit(docs: &[Vec<u32>], mode: Execution, max_rows: usize) -> Vec<Vec<&[u32]>> {
     let mut seq: Vec<_> = docs
         .iter()
         .filter(|x| x.len() > 1)
@@ -140,13 +146,12 @@ pub fn groups(docs: &[Vec<u32>], mode: Execution) -> Vec<Vec<&[u32]>> {
     seq.sort_by_key(|x| std::cmp::Reverse(x.len()));
     // Estimate a separate launch in equivalent padded token positions.
     const LAUNCH_COST: usize = 145;
-    const MAX_GROUP_ROWS: usize = 1536;
     let n = seq.len();
     let mut cost = vec![0; n + 1];
     let mut next = vec![0; n];
     for i in (0..n).rev() {
         let width = seq[i].len();
-        let limit = (MAX_GROUP_ROWS / width).max(1).min(n - i);
+        let limit = (max_rows / width).max(1).min(n - i);
         let (price, j) = (i + 1..=i + limit)
             .map(|j| (LAUNCH_COST + width * (j - i) + cost[j], j))
             .min()

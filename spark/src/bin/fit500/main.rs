@@ -45,6 +45,8 @@ struct Args {
     /// GPU batching and activation checkpointing policy.
     #[arg(long, value_enum, default_value_t=Execution::Serial)]
     execution: Execution,
+    #[command(flatten)]
+    tuning: spark_training::fit500::Tuning,
     /// Replay the next N updates from CURRENT in memory. Never save or append logs.
     #[arg(long, requires="resume", value_parser=clap::value_parser!(std::num::NonZeroUsize))]
     probe_steps: Option<std::num::NonZeroUsize>,
@@ -253,7 +255,7 @@ fn main() -> Result<()> {
     );
     println!("{}", metadata(start));
     ensure!(start < args.until);
-    println!("execution={:?}", args.execution);
+    println!("execution={:?} tuning={:?}", args.execution, args.tuning);
     if let Some(steps) = args.probe_steps {
         ensure!(steps.get() <= args.until - start);
         let end = start + steps.get();
@@ -265,6 +267,7 @@ fn main() -> Result<()> {
                 &mut memory,
                 &train.read(step)?,
                 args.execution,
+                args.tuning,
                 step,
             )?;
             let seconds = time.elapsed().as_secs_f64();
@@ -303,6 +306,7 @@ fn main() -> Result<()> {
             &mut memory,
             &train.read(step)?,
             args.execution,
+            args.tuning,
             step,
         )?;
         let done = step + 1;

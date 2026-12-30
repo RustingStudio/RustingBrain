@@ -1,6 +1,6 @@
 //! The real trainer and the synthetic probe share one global optimizer update.
 use crate::{
-    spark500::{Execution, checkpoint_count, groups},
+    spark500::{Execution, checkpoint_count, groups_with_limit},
     training::{self, gather_memory},
 };
 use anyhow::{Result, ensure};
@@ -18,12 +18,39 @@ pub fn rate(step: usize) -> f32 {
     let x = (step + 1 - BRIDGE) as f32 / (TOTAL - BRIDGE) as f32;
     peak * (0.55 + 0.45 * (std::f32::consts::PI * x).cos())
 }
+
+/// Optional changes apply only to grouped 2K stream updates.
+#[derive(Clone, Copy, Default, Debug, clap::Args)]
+pub struct Tuning {
+    /// Cap the padded rows per grouped batch (default 1536). Never split a fragment.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(256..=8192))]
+    pub group_rows: Option<u32>,
+    /// Fixed number of checkpointed blocks instead of the adaptive 2K policy.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(0..=24))]
+    pub group_checkpoints: Option<u32>,
+}
+
+impl Tuning {
+    fn for_update(self, docs: &[Vec<u32>], mode: Execution) -> Self {
+        if mode == Execution::Grouped && docs.iter().all(|d| d.len() <= 2048) {
+            self
+        } else {
+            Self::default()
+        }
+    }
+    fn checkpoints(self, mode: Execution, rows: usize) -> usize {
+        self.group_checkpoints
+            .map_or_else(|| checkpoint_count(mode, rows), |n| n as usize)
+    }
+}
+
 /// Return LM loss, pre-clip norm, valid targets, fragments, launches and padded rows.
 pub fn update(
     model: &mut TransformerLm,
     mem: &mut NgramMemory,
     docs: &[Vec<u32>],
     mode: Execution,
+    tuning: Tuning,
     step: usize,
 ) -> Result<(f64, f32, usize, usize, usize, usize)> {
     let targets = docs.iter().map(|x| x.len() - 1).sum::<usize>();
@@ -31,13 +58,14 @@ pub fn update(
     model.zero_grad();
     let mut total = 0.;
     let mut used = 0;
-    let batches = groups(docs, mode);
+    let tuning = tuning.for_update(docs, mode);
+    let batches = groups_with_limit(docs, mode, tuning.group_rows.unwrap_or(1536) as usize);
     let mut processed_rows = 0;
     for sequences in &batches {
         let batch = TokenBatch::new(sequences)?;
         ensure!(batch.predicted() == sequences.iter().map(|s| s.len() - 1).sum::<usize>());
         processed_rows += batch.rows();
-        model.set_checkpoint(0..checkpoint_count(mode, batch.rows()));
+        model.set_checkpoint(0..tuning.checkpoints(mode, batch.rows()));
         let (rows, read) = gather_memory(mem, &batch);
         let (loss, grad) = model.accumulate_spark_fragment(&batch, &read, targets)?;
         ensure!(loss.lm_loss.is_finite() && loss.auxiliary_loss.is_finite() && loss.mtp_loss == 0.);
@@ -59,4 +87,31 @@ pub fn update(
         batches.len(),
         processed_rows,
     ))
+}
+
+#[test]
+fn tuning_keeps_long_windows_and_defaults() {
+    use crate::spark500::groups;
+    let docs = vec![vec![1; 1024], vec![2; 1024], vec![3; 731], vec![4; 369]];
+    let mode = Execution::Grouped;
+    let base = Tuning::default();
+    let tuned = Tuning {
+        group_rows: Some(2048),
+        group_checkpoints: Some(0),
+    };
+    assert_eq!(groups(&docs, mode), groups_with_limit(&docs, mode, 1536));
+    let g = groups_with_limit(&docs, mode, 2048);
+    assert_eq!(g[0].len(), 2);
+    assert_eq!(
+        g.concat(),
+        docs.iter().map(Vec::as_slice).collect::<Vec<_>>()
+    );
+    assert_eq!(base.checkpoints(mode, 2048), 14);
+    assert_eq!(tuned.for_update(&docs, mode).checkpoints(mode, 2048), 0);
+    for n in [4096, 8192] {
+        assert_eq!(
+            tuned.for_update(&[vec![1; n]], mode).checkpoints(mode, n),
+            24
+        );
+    }
 }

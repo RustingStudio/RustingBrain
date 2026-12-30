@@ -18,6 +18,8 @@ use std::{
 struct Args {
     #[command(flatten)]
     device: training::Device,
+    #[command(flatten)]
+    tuning: fit500::Tuning,
     #[arg(long, default_value_t = 2)]
     warmup: usize,
     #[arg(long, default_value_t = 10)]
@@ -175,8 +177,14 @@ fn main() -> Result<()> {
         let profile = gpu::fp8_profile::begin(step + 1);
         let start = Instant::now();
         let docs = tokens(2020, step, LENGTHS[step % 5]);
-        let (loss, norm, targets, fragments, batches, rows) =
-            fit500::update(&mut model, &mut memory, &docs, Execution::Grouped, step)?;
+        let (loss, norm, targets, fragments, batches, rows) = fit500::update(
+            &mut model,
+            &mut memory,
+            &docs,
+            Execution::Grouped,
+            a.tuning,
+            step,
+        )?;
         model.synchronize()?;
         let seconds = start.elapsed().as_secs_f64();
         drop(profile);
