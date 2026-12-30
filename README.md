@@ -38,17 +38,23 @@ raised throughput from 1,753 to 2,604 positions/s on the same five updates.
 
 ## Spark training across frameworks
 
-Median input positions per second on one RTX 3060 12 GB. All three
+Spark combines Gated DeltaNet layers with local and global attention.
+It can send selected tokens through the same blocks again. The 10M model
+uses sparse experts in two blocks. The larger models use dense feed-forward
+layers throughout.
+
+The table shows median input positions per second on one RTX 3060 12 GB.
+The last two columns divide RustingBrain throughput by each baseline. All three
 implementations start from the same weights and run the same 512-token
 sequence with BF16 mixed precision, fixed depth and SGD. TensorFlow uses
 `tf.function` without XLA and PyTorch runs in eager mode.
 
-| Model | RustingBrain | TensorFlow | PyTorch |
-|---|---:|---:|---:|
-| SparkV1 10M | 25,003 | 9,921 | 7,273 |
-| SparkV1.1 50M | 14,249 | 7,468 | 8,518 |
-| SparkV1.2 200M | 5,249 | 2,895 | 3,459 |
-| SparkV1.2 500M | 2,750 | 1,521 | 1,821 |
+| Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
+|---|---:|---:|---:|---:|---:|
+| SparkV1 10M | **25,003** | 9,921 | 7,273 | 2.52× | 3.44× |
+| SparkV1.1 50M | **14,249** | 7,468 | 8,518 | 1.91× | 1.67× |
+| SparkV1.2 200M | **5,249** | 2,895 | 3,459 | 1.81× | 1.52× |
+| SparkV1.2 500M | **2,750** | 1,521 | 1,821 | 1.81× | 1.51× |
 
 The [benchmark and loss checks](spark/FRAMEWORKS.md) cover five timed
 trials per model and framework. The pretraining figures above use the

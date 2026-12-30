@@ -11,13 +11,16 @@ Median input positions per second on 30 December 2026. Each process ran
 five warmup updates followed by five timed trials of five updates each.
 The GPU synchronized at the end of every trial. Initialization, weight
 export, graph tracing and warmup are outside the timed intervals.
+The last two columns divide RustingBrain's median by each framework's
+median before rounding. For example, on Spark 500M RustingBrain processed
+51% more input positions per second than PyTorch and 81% more than TensorFlow.
 
-| Model | RustingBrain | TensorFlow | PyTorch |
-|---|---:|---:|---:|
-| SparkV1 10M | 25,003 | 9,921 | 7,273 |
-| SparkV1.1 50M | 14,249 | 7,468 | 8,518 |
-| SparkV1.2 200M | 5,249 | 2,895 | 3,459 |
-| SparkV1.2 500M | 2,750 | 1,521 | 1,821 |
+| Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
+|---|---:|---:|---:|---:|---:|
+| SparkV1 10M | **25,003** | 9,921 | 7,273 | 2.52× | 3.44× |
+| SparkV1.1 50M | **14,249** | 7,468 | 8,518 | 1.91× | 1.67× |
+| SparkV1.2 200M | **5,249** | 2,895 | 3,459 | 1.81× | 1.52× |
+| SparkV1.2 500M | **2,750** | 1,521 | 1,821 | 1.81× | 1.51× |
 
 We ran one framework at a time on Linux with NVIDIA driver 620.85.02.
 RustingBrain 6.1.0 used its release CUDA build with the `spark12` feature.
