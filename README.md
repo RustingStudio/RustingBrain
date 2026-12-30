@@ -1,60 +1,114 @@
 # RustingBrain
 
-**SparkV1.2** · [500M grouped CUDA trainer](spark/FIT500.md) · [200M trainer](spark/README.md) · [One- and two-GPU results](spark/MULTI_GPU_RESULTS.md)
+Build, train and run neural networks in Rust. RustingBrain provides a
+`Network` API for regression and classification, a `TransformerLm` API for
+decoder-only language models, and pipelines for image and video generation.
 
-RustingBrain is a deep-learning library written in Rust. Its examples range
-from a two-layer XOR network to training SparkV1.2 500M on one RTX 3060.
+[Crate](https://crates.io/crates/rusting_brain) · [API reference](https://docs.rs/rusting_brain) · [Tutorials](tutorials/README.md) · [Examples](examples/) · [Benchmarks](#training-benchmarks) · [Changelog](CHANGELOG.md)
 
-The CPU and CUDA paths need no Python or C++ build step. The CUDA
-kernels are compiled at startup by NVRTC and the rest is Rust.
+## Install
 
-## New in 6.2
+Use Rust 1.88 or newer. Choose one command for your project.
 
-The [Spark 200M trainer](spark/MULTI_GPU_RESULTS.md) can synchronize
-updates across two CUDA devices on one machine. The 500M trainer groups
-documents by length to reduce GPU batches. The [500M benchmark](spark/SPARK500_BENCH.md)
-also supports a second GPU and experimental single-device FP8 kernels.
+```bash
+cargo add rusting_brain                    # CPU
+cargo add rusting_brain --features cuda    # NVIDIA GPU
+```
 
-## Language models
+The CPU and CUDA builds require no Python or C++ build step. CUDA kernels
+compile at startup with NVRTC. See the [CUDA setup guide](INSTALL_CUDA.md)
+for driver and toolkit requirements.
 
-Language models can combine Gated DeltaNet, multi-head latent attention
-and local attention in one decoder. The trainer also supports shared blocks
-with learned depth routing, n-gram memory and multi-token prediction.
-The experimental `xla` backend supports a subset of dense attention models.
+## Train a network
 
-## Training Spark on one RTX 3060
+This example learns XOR on the CPU. Paste it into `src/main.rs` and run
+`cargo run`.
 
-We trained Spark from scratch on a 12 GB desktop GPU. SparkV1.1 50M
-processed **2.024 billion input positions in 27.09 hours** of pretraining
-updates. SparkV1.2 500M sustained **3,105 positions/s** across updates
-10,113–12,968 with the optimized 12 GB configuration.
+```rust
+use rusting_brain::{Activation, Dataset, Loss, Network, Optimizer, TrainConfig};
 
-| Pretraining run | Updates | Input positions | Update hours | Positions/s |
-|---|---:|---:|---:|---:|
-| SparkV1 10M | 556,201 | 2,278,192,640 | 13.45 | 47,063 |
-| SparkV1.1 50M | 494,141 | 2,024,001,536 | 27.09 | 20,751 |
-| SparkV1.2 200M pilot | 15,000 | 245,760,000 | 10.68 | 6,392 |
-| SparkV1.2 500M optimized | 2,856 | 46,792,704 | 4.19 | 3,105 |
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dataset = Dataset::new(
+        vec![
+            vec![0.0, 0.0],
+            vec![0.0, 1.0],
+            vec![1.0, 0.0],
+            vec![1.0, 1.0],
+        ],
+        vec![vec![0.0], vec![1.0], vec![1.0], vec![0.0]],
+    );
 
-Rates count input tokens once and exclude validation and saves. The
-[training report](docs/spark-training.md) includes wall time for the 200M
-pilot, the cost of repeating blocks, and 500M validation loss by source.
-The [Spark trainers](spark/README.md) use the local library. For a
-same-checkpoint comparison, see how [grouping document fragments](spark/FIT500.md)
-raised throughput from 1,753 to 2,604 positions/s on the same five updates.
+    let mut model = Network::builder()
+        .input_size(2)
+        .dense(8, Activation::Tanh)
+        .dense(1, Activation::Sigmoid)
+        .loss(Loss::BinaryCrossEntropy)
+        .optimizer(Optimizer::adam(0.05))
+        .build();
 
-## Spark training across frameworks
+    model.fit(
+        &dataset,
+        TrainConfig {
+            epochs: 2_000,
+            batch_size: 4,
+            shuffle: true,
+            seed: Some(11),
+        },
+    )?;
 
-Spark combines Gated DeltaNet layers with local and global attention.
-It can send selected tokens through the same blocks again. The 10M model
-uses sparse experts in two blocks. The larger models use dense feed-forward
-layers throughout.
+    for input in &dataset.inputs {
+        println!("{input:?} -> {:.4}", model.predict(input)?[0]);
+    }
 
-The table shows median input positions per second on one RTX 3060 12 GB.
-The last two columns divide RustingBrain throughput by each baseline. All three
-implementations start from the same weights and run the same 512-token
-sequence with BF16 mixed precision, fixed depth and SGD. TensorFlow uses
-`tf.function` without XLA and PyTorch runs in eager mode.
+    Ok(())
+}
+```
+
+## What you can build
+
+- **Dense networks.** Train on CSV, NumPy, IDX or image data. Choose CPU,
+  CUDA or Metal for dense networks.
+- **Language models.** Start with a dense decoder or combine grouped-query
+  attention, latent attention, Gated DeltaNet and mixture-of-experts layers.
+  Generate text with a KV cache and stream tokens as they arrive.
+- **Training workflows.** Use mixed precision, gradient accumulation,
+  clipping, learning-rate schedules, LoRA and resumable checkpoints.
+  Stream corpora larger than memory.
+- **Images and video.** Load FLUX, FLUX.2, Stable Diffusion and Wan 2.2
+  weights from safetensors directories.
+- **Model exchange.** [Import or export ONNX models](IMPORT_MODELS.md)
+  and load Hugging Face tokenizers and checkpoints.
+
+The optional features include `images`, `onnx`, `metal` and `nccl`.
+Experimental `xla` support covers a subset of dense attention models.
+
+## Training benchmarks
+
+Both comparisons measure training on one RTX 3060 12 GB. Each framework
+starts from the same weights for a given model and processes one 512-token
+sequence per update using BF16 mixed precision and SGD. We report median
+**input tokens per second** across five trials after warmup. Higher is better.
+
+TensorFlow uses `tf.function` without XLA. PyTorch runs in eager mode.
+Compare frameworks within a row. The models differ in size and work per token.
+
+### 1. Standard dense transformer
+
+Each of the 12 layers runs full causal self-attention and a dense SwiGLU
+feed-forward network. Every token passes through each layer once.
+
+| Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
+|---|---:|---:|---:|---:|---:|
+| Dense 98M | **17,026** | 7,178 | 11,279 | 2.37× | 1.51× |
+
+[Dense configuration, timings and loss checks](docs/dense.md) · [Earlier batch and sequence length results](docs/baseline.md#historical-dense-transformer-comparison-v200)
+
+### 2. Hybrid architecture example
+
+Spark uses RustingBrain to combine Gated DeltaNet with local and latent
+attention. It reuses selected blocks at a fixed depth in this benchmark.
+The 10M model also uses sparse experts in two blocks. The larger models
+use dense feed-forward layers.
 
 | Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
 |---|---:|---:|---:|---:|---:|
@@ -63,55 +117,13 @@ sequence with BF16 mixed precision, fixed depth and SGD. TensorFlow uses
 | SparkV1.2 200M | **5,249** | 2,895 | 3,459 | 1.81× | 1.52× |
 | SparkV1.2 500M | **2,750** | 1,521 | 1,821 | 1.81× | 1.51× |
 
-The [benchmark and loss checks](spark/FRAMEWORKS.md) cover five timed
-trials per model and framework. The pretraining figures above use the
-original training recipes, including dynamic routing and lookup updates.
+[Hybrid benchmark and loss checks](spark/FRAMEWORKS.md) · [SparkTraining (10M and 50M)](https://github.com/RustingStudio/SparkTraining) · [200M and 500M training code](spark/README.md)
 
-## Dense transformer comparison
+In a separate [pretraining run](docs/spark-training.md), the 500M model
+sustained **3,105 input tokens/s** over 2,856 updates with its optimized
+training recipe. The table uses fixed settings for all three frameworks.
 
-Training tokens per second for the same 101.7M-parameter transformer, mixed
-precision on every side, `torch.compile` for PyTorch and XLA for TensorFlow, on
-one idle RTX 3060 12 GB:
-
-| batch × seq | RustingBrain | TensorFlow | PyTorch |
-|---|---|---|---|
-| 1 × 512  | 13071 | 15560 | 9607  |
-| 1 × 1024 | **16352** | 15652 | 12235 |
-| 4 × 512  | 22045 | 22412 | 17993 |
-| 4 × 1024 | **21787** | 20063 | 20544 |
-| 8 × 512  | 22926 | 23906 | 21366 |
-
-Single GPU, one architecture family. Other shapes are in
-[docs/baseline.md](docs/baseline.md).
-
-## Features
-
-- **Language models**: decoder-only transformers with grouped-query attention,
-  rotary positions, RMSNorm, SwiGLU, flash attention and mixture-of-experts
-  layers.
-- **Training**: mixed precision, gradient accumulation, clipping, schedules,
-  LoRA, resumable checkpoints, corpora larger than memory.
-- **Inference**: KV-cached and streaming generation, samplers, int8 weights.
-- **Images and video**: FLUX, FLUX.2, Stable Diffusion 1.x to 3 and Wan 2.2,
-  loaded from the published safetensors directory.
-- **Dense networks**: regression and classification with CSV, `.npy`, IDX and
-  image-folder loaders.
-- **Backends**: CPU, CUDA, and Metal for dense networks.
-- **Interop**: ONNX import and export, Hugging Face tokenizers and checkpoints.
-
-## Install
-
-Use Rust 1.88 or newer. Choose one of the following commands.
-
-```bash
-cargo add rusting_brain                    # CPU only
-cargo add rusting_brain --features cuda    # NVIDIA GPU
-```
-
-The crate builds and tests with no GPU present. Driver and toolkit setup is in
-[INSTALL_CUDA.md](INSTALL_CUDA.md). Other features: `onnx`, `images`, `metal`.
-
-## A language model
+## Train a language model on CUDA
 
 ```rust
 use rusting_brain::{Optimizer, TransformerLm};
@@ -140,27 +152,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## A dense network
-
-```rust
-let mut model = Network::builder()
-    .input_size(2)
-    .dense(8, Activation::Tanh)
-    .dense(1, Activation::Sigmoid)
-    .loss(Loss::BinaryCrossEntropy)
-    .optimizer(Optimizer::adam(0.05))
-    .build();
-
-model.fit(&data, TrainConfig { epochs: 2_000, batch_size: 4, shuffle: true, seed: Some(42) })?;
-println!("{:?}", model.predict(&[1.0, 0.0])?);
-```
-
 ## Text to image
 
+Enable `images` and place the model directory under `models/`.
+
 ```rust
-let mut pipeline = ImagePipeline::load("models/FLUX.2-klein-4B")?;
-let image = pipeline.generate("a lighthouse in fog", 1024, 1024, Some(7), |_, _| true)?;
-rusting_brain::vae::save_png(&image, "lighthouse.png")?;
+use rusting_brain::pipeline::ImagePipeline;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut pipeline = ImagePipeline::load("models/FLUX.2-klein-4B")?;
+    let image = pipeline.generate("a lighthouse in fog", 1024, 1024, Some(7), |_, _| true)?;
+    rusting_brain::vae::save_png(&image, "lighthouse.png")?;
+    Ok(())
+}
 ```
 
 ## Learn more
@@ -193,19 +197,11 @@ cargo run --release --features cuda --example bench_train_step -- 4 1024 cuda
 
 The rest are in [examples/](examples).
 
-## Roadmap and testing
+## Contributing
 
-See [Contributing](CONTRIBUTING.md) for local checks and benchmark reporting.
-
-The Spark 200M curriculum trainer supports one or two CUDA devices on
-one machine. The 500M training run uses one GPU. The
-[500M synthetic benchmark](spark/SPARK500_BENCH.md) supports two.
-We welcome test results from more hardware configurations.
-If you can help, [open an issue](https://github.com/RustingStudio/RustingBrain/issues/new)
-with your GPU models, GPU count and whether you have access to multiple machines.
-
-The language model trainer currently supports decoder-only models.
-Encoder-decoder training is unavailable.
+See the [contribution guide](CONTRIBUTING.md) for local tests and benchmark
+reporting. [Open an issue](https://github.com/RustingStudio/RustingBrain/issues/new)
+with a small reproducer, your RustingBrain version and hardware details.
 
 ## License
 

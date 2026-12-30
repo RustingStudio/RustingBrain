@@ -1,4 +1,4 @@
-"""Train the fixed-depth Spark fixture exported by the frameworks Rust binary."""
+"""Train the dense or fixed-depth Spark fixture exported by the frameworks Rust binary."""
 
 import argparse
 import json
@@ -110,10 +110,14 @@ else:
 cfg = json.loads((args.fixture / "config.json").read_text())
 D = cfg["d_model"]
 N = 512
-H = cfg["gated_delta"]["n_heads"]
-K = cfg["gated_delta"]["key_dim"]
-V = cfg["gated_delta"]["value_dim"]
-R = cfg["mla"]["rope_dim"]
+hybrid = cfg.get("looping") is not None
+if hybrid:
+    H = cfg["gated_delta"]["n_heads"]
+    K = cfg["gated_delta"]["key_dim"]
+    V = cfg["gated_delta"]["value_dim"]
+    R = cfg["mla"]["rope_dim"]
+else:
+    R = 64
 C = 64
 weights = []
 with (args.fixture / "weights.bin").open("rb") as f:
@@ -121,7 +125,12 @@ with (args.fixture / "weights.bin").open("rb") as f:
         r, c = struct.unpack("<II", header)
         weights.append(parameter(np.fromfile(f, "<f4", r * c).reshape(r, c)))
 params = sum(int(np.prod(w.shape)) for w in weights)
-assert params == {256: 10009592, 512: 50021280, 1024: 199423328, 1280: 496790600}[D]
+assert (
+    params
+    == {256: 10009592, 512: 50021280, 768: 97536768, 1024: 199423328, 1280: 496790600}[
+        D
+    ]
+)
 print("params", params, flush=True)
 embedding = weights[0]
 layers = []
@@ -136,13 +145,19 @@ final_norm = weights[offset]
 if cfg["mtp"]:
     mtp = weights[offset + 1 : offset + 16]
     offset += 15
-routers = weights[offset + 1 : -12]
-fusion = dict(
-    zip(
-        cfg["ngram_memory"]["fuse_before"], [weights[-12:-6], weights[-6:]], strict=True
+fusion = {}
+if hybrid:
+    routers = weights[offset + 1 : -12]
+    fusion = dict(
+        zip(
+            cfg["ngram_memory"]["fuse_before"],
+            [weights[-12:-6], weights[-6:]],
+            strict=True,
+        )
     )
-)
-assert len(weights) == offset + 1 + 1 + len(cfg["mor"]["shares"]) + 12
+    assert len(weights) == offset + 1 + 1 + len(cfg["mor"]["shares"]) + 12
+else:
+    assert len(weights) == offset + 1
 ids = tensor(((np.arange(N) * 7919 + 17) % cfg["vocab_size"]).astype(np.int64))
 mem = parameter(
     ((np.arange(N * 128) * 37 % 101 - 50) / 500).astype("f").reshape(N, 128)
@@ -303,6 +318,10 @@ def ce(x, horizon):
 
 def loss():
     x = gather(embedding, ids)
+    if not hybrid:
+        for i in range(len(layers)):
+            x = block(x, i)
+        return ce(x, 1)
     start = cfg["looping"]["start"]
     end = start + cfg["looping"]["len"]
     for i in range(start):
@@ -333,22 +352,23 @@ if pytorch:
 
     def step():
         opt.zero_grad(set_to_none=True)
-        mem.grad = None
+        if hybrid:
+            mem.grad = None
         value = objective()
         value.backward()
         opt.step()
-        return value.detach(), mem.grad[0, 0]
+        return (value.detach(), mem.grad[0, 0]) if hybrid else (value.detach(),)
 else:
 
     @tf.function(jit_compile=args.compile, autograph=False)
     def step():
         with tf.GradientTape() as tape:
             value = loss()
-        grads = tape.gradient(value, weights + [mem])
-        for w, g in zip(weights, grads[:-1]):
+        grads = tape.gradient(value, weights + [mem] if hybrid else weights)
+        for w, g in zip(weights, grads):
             if g is not None:
                 w.assign_sub(0.0001 * g)
-        return value, grads[-1][0, 0]
+        return (value, grads[-1][0, 0]) if hybrid else (value,)
 
 
 for trial in range(6):
@@ -356,6 +376,6 @@ for trial in range(6):
     results = [step() for _ in range(5)]
     sync()
     elapsed = time.perf_counter() - start_time
-    losses = [float(v) for v, g in results]
-    assert np.isfinite(losses + [float(g) for v, g in results]).all()
+    losses = [float(row[0]) for row in results]
+    assert np.isfinite([float(v) for row in results for v in row]).all()
     print(f"trial={trial} positions/s={2560 / elapsed:.2f} losses={losses}", flush=True)

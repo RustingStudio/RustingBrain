@@ -34,6 +34,9 @@ def trials(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path)
+    parser.add_argument(
+        "--dense", action="store_true", help="summarize the 98M dense fixture"
+    )
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
@@ -45,7 +48,7 @@ def main():
             *[f"loss_{i}" for i in range(1, 6)],
         ]
     )
-    for size in (10, 50, 200, 500):
+    for size in (98,) if args.dense else (10, 50, 200, 500):
         reference = trials(args.logs / f"rust{size}")
         for backend in ("rust", "tf", "torch"):
             data = trials(args.logs / f"{backend}{size}")

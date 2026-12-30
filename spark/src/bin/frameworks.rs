@@ -1,4 +1,4 @@
-//! Identical synthetic Spark weights, memory features and tokens for all backends.
+//! Identical synthetic dense and Spark weights, memory features and tokens for all backends.
 use anyhow::{Result, ensure};
 use rusting_brain::{
     DepthPolicy, Matrix, MixerKind::*, MlaConfig, Optimizer, TokenBatch, TransformerConfig,
@@ -12,6 +12,18 @@ use std::{
 
 fn config(size: usize) -> TransformerConfig {
     match size {
+        98 => {
+            let mut c = TransformerConfig::default();
+            c.vocab_size = 16_384;
+            c.d_model = 768;
+            c.n_layers = 12;
+            c.n_heads = 12;
+            c.n_kv_heads = 12;
+            c.d_ff = 2048;
+            c.mixers = vec![Attention; c.n_layers];
+            c.moe_layers.clear();
+            c
+        }
         10 => {
             // SparkTraining/models/spark-v1-10m/architecture.rs
             let mut c = architecture::spark12();
@@ -71,7 +83,7 @@ fn config(size: usize) -> TransformerConfig {
             mem.fuse_before = vec![1, 3];
             c
         }
-        _ => panic!("expected 10, 50, 200 or 500"),
+        _ => panic!("expected 10, 50, 98, 200 or 500"),
     }
 }
 
@@ -83,13 +95,14 @@ fn main() -> Result<()> {
     std::fs::create_dir(dir)?;
     let mut c = config(size);
     let vocab = c.vocab_size as u32;
-    let depth = c.looping.unwrap().count;
+    let depth = c.looping.map(|l| l.count);
     let count = c.parameter_counts().total;
     ensure!(
         count
             == match size {
                 10 => 10_009_592,
                 50 => 50_021_280,
+                98 => 97_536_768,
                 200 => architecture::CORE_PARAMS,
                 _ => spark500::CORE_PARAMS,
             }
@@ -104,7 +117,9 @@ fn main() -> Result<()> {
         .mixed_precision(true)
         .seed(2020)
         .build()?;
-    model.set_depth_policy(DepthPolicy::Fixed(depth))?;
+    if let Some(depth) = depth {
+        model.set_depth_policy(DepthPolicy::Fixed(depth))?;
+    }
     let mut file = BufWriter::new(std::fs::File::create(dir.join("weights.bin"))?);
     for p in model.params_mut() {
         let m = &p.value;
@@ -132,8 +147,14 @@ fn main() -> Result<()> {
         let mut losses = vec![];
         for _ in 0..5 {
             model.zero_grad();
-            let (loss, grad) = model.accumulate_step_memory(&batch, &mem)?;
-            ensure!(loss.total().is_finite() && grad.data[0].is_finite());
+            let loss = if depth.is_some() {
+                let (loss, grad) = model.accumulate_step_memory(&batch, &mem)?;
+                ensure!(grad.data[0].is_finite());
+                loss
+            } else {
+                model.accumulate_step(&batch)?
+            };
+            ensure!(loss.total().is_finite());
             losses.push(loss.total());
             model.step(1.);
         }
@@ -144,6 +165,15 @@ fn main() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn dense_fixture() {
+    let c = config(98);
+    c.validate().unwrap();
+    assert_eq!(c.parameter_counts().total, 97_536_768);
+    assert_eq!(c.mixers, vec![Attention; c.n_layers]);
+    assert!(c.moe_layers.is_empty() && c.looping.is_none() && c.ngram_memory.is_none());
 }
 
 #[test]

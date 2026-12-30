@@ -57,3 +57,19 @@ card has roughly 4.5 GB of headroom at the largest shape measured.
 
 The dated measurements behind each change are in
 [measurements.md](measurements.md).
+
+## Historical dense transformer comparison (v2.0.0)
+
+Training tokens per second for the same 101.7M-parameter transformer, mixed
+precision on every side, `torch.compile` for PyTorch and XLA for TensorFlow, on
+one idle RTX 3060 12 GB:
+
+| batch × seq | RustingBrain | TensorFlow | PyTorch |
+|---|---|---|---|
+| 1 × 512  | 13071 | 15560 | 9607  |
+| 1 × 1024 | **16352** | 15652 | 12235 |
+| 4 × 512  | 22045 | 22412 | 17993 |
+| 4 × 1024 | **21787** | 20063 | 20544 |
+| 8 × 512  | 22926 | 23906 | 21366 |
+
+These figures first appeared in the [v2.0.0 README](https://github.com/RustingStudio/RustingBrain/blob/0bdb9d6/README.md). See the [current dense comparison](dense.md) for the shared 512-token workload.
