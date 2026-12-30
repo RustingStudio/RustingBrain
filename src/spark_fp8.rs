@@ -348,6 +348,7 @@ impl Engine {
         let (m, n, k) = shape;
         let reuse = pair && kind == 2;
         let stream = &self.stream;
+        let peak_time = fp8_profile::time(stream, "amax");
         stream
             .memset_zeros(&mut self.peaks)
             .map_err(cuda_err("clear amax"))?;
@@ -380,6 +381,7 @@ impl Engine {
                     shared_mem_bytes: 0,
                 })
                 .map_err(cuda_err("amax"))?;
+            drop(peak_time);
             for (src, out, r, c, tr, side) in [
                 (
                     a,
@@ -403,6 +405,16 @@ impl Engine {
                     // repacked, but B's scale and transpose are still live.
                     continue;
                 }
+                let _timer = fp8_profile::time(
+                    stream,
+                    if pair && side == 1 && kind == 1 {
+                        "pack_dy"
+                    } else if tr {
+                        "pack_transpose"
+                    } else {
+                        "pack_linear"
+                    },
+                );
                 if pair && side == 1 && kind == 1 {
                     stream
                         .launch_builder(&self.pack_dy)
@@ -476,6 +488,7 @@ impl Engine {
             }
             let plan = &self.plans[&(m, n, k)];
             let [la, lb, lc] = plan.layout;
+            let _timer = fp8_profile::time(stream, ["fwd", "dx", "dw"][kind]);
             let (pa, _ga) = self.qa.device_ptr(stream);
             let (pb, _gb) = source.device_ptr(stream);
             let (work, _gw) = self.work.device_ptr_mut(stream);
@@ -522,8 +535,22 @@ pub fn enable(mode: &str) -> Result<(), NetworkError> {
     }
     Ok(())
 }
+thread_local! { static DISABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)}; }
+/// Evaluate different training paths with the same original mixed kernels.
+/// The override is local to this thread and nests across validation calls.
+pub fn with_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DISABLED.set(self.0);
+        }
+    }
+    let _restore = Restore(DISABLED.replace(true));
+    f()
+}
 fn mode() -> Option<&'static str> {
-    MODE.get().map(String::as_str)
+    let mode = MODE.get()?;
+    (!DISABLED.get()).then_some(mode.as_str())
 }
 
 /// An input-gradient and its weight-gradient products are adjacent in

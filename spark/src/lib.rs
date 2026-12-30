@@ -1,4 +1,6 @@
 pub mod architecture;
+#[cfg(feature = "cuda")]
+pub mod fit500;
 pub mod generation;
 pub mod parallel;
 pub mod plan;

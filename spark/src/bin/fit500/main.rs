@@ -3,7 +3,12 @@ mod stream;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rusting_brain::{NgramMemory, TokenBatch, TransformerLm, causal_lm_loss_batch};
-use spark_training::spark500::{self, Execution, checkpoint_count, groups};
+#[cfg(test)]
+use spark_training::fit500::BRIDGE;
+use spark_training::fit500::{BATCH, TOTAL, rate, update};
+#[cfg(test)]
+use spark_training::spark500::groups;
+use spark_training::spark500::{self, Execution};
 use spark_training::{
     tokens::TokenFile,
     training::{self, gather_memory},
@@ -17,9 +22,6 @@ use std::{
 };
 use stream::{Corpus, LENGTHS, POSITIONS, cursor, group};
 
-const BATCH: usize = 16384;
-const TOTAL: usize = 244141;
-const BRIDGE: usize = 1000;
 const DOMAIN: [&str; 6] = [
     "web_2048",
     "de_wiki_2048",
@@ -48,14 +50,6 @@ struct Args {
     probe_steps: Option<std::num::NonZeroUsize>,
 }
 
-fn rate(step: usize) -> f32 {
-    let peak = 0.00015;
-    if step < BRIDGE {
-        return peak * ((step + 1) as f32 / BRIDGE as f32);
-    }
-    let x = (step + 1 - BRIDGE) as f32 / (TOTAL - BRIDGE) as f32;
-    peak * (0.55 + 0.45 * (std::f32::consts::PI * x).cos())
-}
 fn check(dir: &Path, record: &str) -> Result<()> {
     ensure!(
         Command::new("sha256sum")
@@ -151,49 +145,6 @@ fn save(args: &Args, model: &mut TransformerLm, mem: &NgramMemory) -> Result<()>
         start.elapsed().as_secs_f64()
     );
     Ok(())
-}
-
-fn update(
-    model: &mut TransformerLm,
-    mem: &mut NgramMemory,
-    train: &Corpus,
-    mode: Execution,
-    step: usize,
-) -> Result<(f64, f32, usize, usize, usize, usize)> {
-    let docs = train.read(step)?;
-    let targets = docs.iter().map(|x| x.len() - 1).sum::<usize>();
-    ensure!(targets > 0 && model.optimizer_step() == step);
-    model.zero_grad();
-    let mut total = 0.;
-    let mut used = 0;
-    let batches = groups(&docs, mode);
-    let mut processed_rows = 0;
-    for sequences in &batches {
-        let batch = TokenBatch::new(sequences)?;
-        ensure!(batch.predicted() == sequences.iter().map(|s| s.len() - 1).sum::<usize>());
-        processed_rows += batch.rows();
-        model.set_checkpoint(0..checkpoint_count(mode, batch.rows()));
-        let (rows, read) = gather_memory(mem, &batch);
-        let (loss, grad) = model.accumulate_spark_fragment(&batch, &read, targets)?;
-        ensure!(loss.lm_loss.is_finite() && loss.auxiliary_loss.is_finite() && loss.mtp_loss == 0.);
-        total += loss.lm_loss as f64 * batch.predicted() as f64;
-        used += batch.predicted();
-        mem.accumulate(&rows, &grad)?;
-    }
-    ensure!(used == targets);
-    // Each fragment used the full denominator before backward. Clip only once.
-    let lr = rate(step);
-    let norm = training::step(model, lr, 1, 1.)?;
-    ensure!(norm.is_finite() && model.optimizer_step() == step + 1);
-    mem.step(5. * lr.max(0.000015))?;
-    Ok((
-        total / targets as f64,
-        norm,
-        targets,
-        docs.len(),
-        batches.len(),
-        processed_rows,
-    ))
 }
 
 fn validate(
@@ -309,8 +260,13 @@ fn main() -> Result<()> {
         println!("mode,step,length,targets,fragments,batches,rows,seconds,loss,norm,threshold");
         for step in start..end {
             let time = Instant::now();
-            let (loss, norm, targets, docs, batches, rows) =
-                update(&mut model, &mut memory, &train, args.execution, step)?;
+            let (loss, norm, targets, docs, batches, rows) = update(
+                &mut model,
+                &mut memory,
+                &train.read(step)?,
+                args.execution,
+                step,
+            )?;
             let seconds = time.elapsed().as_secs_f64();
             let tau = model.depth_thresholds()[0];
             ensure!(tau.is_finite());
@@ -342,8 +298,13 @@ fn main() -> Result<()> {
         let now = Instant::now();
         let (k, _, count) = group(step);
         let n = LENGTHS[k];
-        let (loss, norm, targets, docs, _, _) =
-            update(&mut model, &mut memory, &train, args.execution, step)?;
+        let (loss, norm, targets, docs, _, _) = update(
+            &mut model,
+            &mut memory,
+            &train.read(step)?,
+            args.execution,
+            step,
+        )?;
         let done = step + 1;
         let tau = model.depth_thresholds()[0];
         let speed = (n * count) as f64 / now.elapsed().as_secs_f64();
