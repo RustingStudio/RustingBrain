@@ -208,14 +208,18 @@ fn main() -> Result<()> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let signal = cancelled.clone();
     ctrlc::set_handler(move || signal.store(true, Ordering::Release))?;
-    let mut team = Team::new(
+    let mut team = Team::with_transport(
         model,
         if a.eval_only {
             &placements[..1]
         } else {
             &placements
         },
-        !a.eval_only && a.gpu.transport == "nccl",
+        if a.eval_only {
+            "host"
+        } else {
+            &a.gpu.transport
+        },
         Duration::from_secs(a.gpu.timeout),
     )?;
     if a.eval_only {

@@ -41,6 +41,11 @@ struct Args {
     second_budget: usize,
     #[arg(long, default_value_t = 0)]
     first: usize,
+    #[arg(long,default_value="host",value_parser=["host","pipeline","bf16"])]
+    transport: String,
+    /// Estimate a whole-window split during warmup, freeze it for timing.
+    #[arg(long)]
+    adaptive: bool,
     #[arg(long)]
     second_blocks: Option<usize>,
     #[arg(long)]
@@ -146,7 +151,7 @@ fn main() -> Result<()> {
     let mut file = std::fs::File::create_new(&args.output)?;
     writeln!(
         file,
-        "step,warmup,positions,seconds,lm_loss,mtp_loss,grad_norm,aux_loss,data_s,lookup_s,compute0_s,compute1_s,transfer_s,sync_s,optimizer_s,tau,router_count,targets_lm,targets_d1,targets_d2,clipped"
+        "step,warmup,positions,seconds,lm_loss,mtp_loss,grad_norm,aux_loss,data_s,lookup_s,compute0_s,compute1_s,transfer_s,sync_s,optimizer_s,tau,router_count,targets_lm,targets_d1,targets_d2,clipped,first"
     )?;
     println!(
         "SparkV1.2 core={CORE_PARAMS} trainable_network={params} lookup={LOOKUP_VALUES} mtp={:?} seq={} positions={} microbatch={} accumulated={} fixture={} seed={}",
@@ -170,7 +175,11 @@ fn main() -> Result<()> {
         model.parameter_counts()
     );
     let windows_per_step = args.positions / args.seq_len;
-    let first = if args.second.is_some() {
+    ensure!(
+        !args.adaptive || args.second.is_some(),
+        "adaptive tuning requires two GPUs"
+    );
+    let mut first = if args.second.is_some() {
         args.first
     } else {
         windows_per_step
@@ -195,8 +204,8 @@ fn main() -> Result<()> {
             budget: args.second_budget,
         });
     }
+    #[cfg(feature = "cuda")]
     for p in &placements {
-        #[cfg(feature = "cuda")]
         println!("{}", rusting_brain::multi_gpu::describe(p.device.unwrap())?);
     }
     println!(
@@ -208,7 +217,12 @@ fn main() -> Result<()> {
     for p in model.params_mut() {
         p.defer_fresh_scratch();
     }
-    let mut team = Team::new(model, &placements, false, Duration::from_secs(240))?;
+    let mut team = Team::with_transport(
+        model,
+        &placements,
+        &args.transport,
+        Duration::from_secs(240),
+    )?;
     team.set_lookup_floor(0.000075);
     team.audit = args.audit;
     let mut audit = if args.audit {
@@ -253,7 +267,7 @@ fn main() -> Result<()> {
         );
         writeln!(
             file,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{first}",
             step + 1,
             step < args.warmup,
             args.positions,
@@ -280,6 +294,9 @@ fn main() -> Result<()> {
             for x in &team.samples {
                 f.write_all(&x.to_le_bytes())?;
             }
+        }
+        if args.adaptive && step < args.warmup {
+            first = rusting_brain::multi_gpu::balanced_split(windows_per_step, first, r.compute);
         }
         if step >= args.warmup {
             times.push(sec);
