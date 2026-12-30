@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Document [Spark pretraining throughput](docs/spark-training.md) from 10M
+  to 500M on one RTX 3060. Add `scripts/spark_rates.py` to summarize
+  training logs across restarts.
+
 ## 6.1.0
 
 - Combine attention, Gated DeltaNet and multi-head latent attention with per-layer mixers.

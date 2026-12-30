@@ -2,6 +2,9 @@
 
 [500M CUDA trainer and throughput comparison](FIT500.md) · [500M multi-GPU and FP8 benchmarks](SPARK500_BENCH.md) | [200M reference](#200m-reference)
 
+See [Spark training benchmarks](../docs/spark-training.md) for sustained
+rates, the 200M routing experiment and 500M validation results.
+
 ## 200M reference
 
 This checkout contains the original `pretrain` CLI and a synchronous one- or two-GPU `curriculum` runner. Both use the local RustingBrain path. The model weights, training corpus and optimizer state stay outside Git.

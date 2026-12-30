@@ -1,6 +1,6 @@
 # RustingBrain
 
-**SparkV1.2** · [500M grouped CUDA trainer](spark/FIT500.md) · [200M trainer](spark/README.md) · [Two-GPU implementation brief](spark/MULTI_GPU.md)
+**SparkV1.2** · [500M grouped CUDA trainer](spark/FIT500.md) · [200M trainer](spark/README.md) · [One- and two-GPU results](spark/MULTI_GPU_RESULTS.md)
 
 RustingBrain is a deep-learning library written in Rust. Its examples range
 from a two-layer XOR network to training SparkV1.2 500M on one RTX 3060.
@@ -15,7 +15,27 @@ and local attention in one decoder. The trainer also supports shared blocks
 with learned depth routing, n-gram memory and multi-token prediction.
 The experimental `xla` backend supports a subset of dense attention models.
 
-## Speed
+## Training Spark on one RTX 3060
+
+We trained Spark from scratch on a 12 GB desktop GPU. SparkV1.1 50M
+processed **2.024 billion input positions in 27.09 hours** of pretraining
+updates. The 500M row covers the first 12,968 updates as of 30 December 2026.
+
+| Pretraining run | Updates | Input positions | Update hours | Positions/s |
+|---|---:|---:|---:|---:|
+| SparkV1 10M | 556,201 | 2,278,192,640 | 13.45 | 47,063 |
+| SparkV1.1 50M | 494,141 | 2,024,001,536 | 27.09 | 20,751 |
+| SparkV1.2 200M pilot | 15,000 | 245,760,000 | 10.68 | 6,392 |
+| SparkV1.2 500M snapshot | 12,968 | 212,467,712 | 28.59 | 2,064 |
+
+Rates count input tokens once and exclude validation and saves. The
+[training report](docs/spark-training.md) includes wall time for the 200M
+pilot, the cost of repeating blocks, and 500M validation loss by source.
+The [Spark trainers](spark/README.md) use the local library. For a
+same-checkpoint comparison, see how [grouping document fragments](spark/FIT500.md)
+raised throughput from 1,753 to 2,604 positions/s on the same five updates.
+
+## Framework comparison
 
 Training tokens per second for the same 101.7M-parameter transformer, mixed
 precision on every side, `torch.compile` for PyTorch and XLA for TensorFlow, on
@@ -141,9 +161,10 @@ The rest are in [examples/](examples).
 
 ## Roadmap and testing
 
-Training currently runs on one machine with a CPU or a single accelerator.
-Multi-GPU and distributed training are planned. We develop on a single GPU
-and are looking for volunteers to test early builds on larger systems.
+The Spark 200M curriculum trainer supports one or two CUDA devices on
+one machine. The 500M training run uses one GPU. The
+[500M synthetic benchmark](spark/SPARK500_BENCH.md) supports two.
+We welcome test results from more hardware configurations.
 If you can help, [open an issue](https://github.com/RustingStudio/RustingBrain/issues/new)
 with your GPU models, GPU count and whether you have access to multiple machines.
 

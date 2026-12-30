@@ -1,6 +1,8 @@
 # Training throughput baseline
 
-Measured with `examples/sweep_arch.rs`, one configuration per process, on an
+For full runs, see [Spark training benchmarks](spark-training.md).
+The architecture sweep below measures individual configurations with
+`examples/sweep_arch.rs`, one configuration per process, on an
 otherwise idle RTX 3060 12 GB (desktop applications holding 1258 MiB).
 
 ## Regression check
