@@ -88,7 +88,7 @@ pub struct Param {
 
 /// A device, held open so many parameters can share one context.
 ///
-/// Building a [`crate::gpu_transformer::GpuContext`] costs a CUDA stream, a
+/// Building a `crate::gpu_transformer::GpuContext` costs a CUDA stream, a
 /// cuBLAS handle and a module lookup per kernel, so a model moves onto the
 /// device through one of these rather than one context per weight. See the
 /// module documentation for why this is a handle and not a builder.

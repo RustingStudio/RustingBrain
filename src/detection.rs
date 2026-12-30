@@ -363,7 +363,7 @@ impl DetectionImage {
 /// placed top left, top right, bottom left and bottom right of `centre`
 /// (`[y, x]`, which ultralytics draws from `size / 2 ..= 3 size / 2`), boxes
 /// clipped to the canvas and the ones left with no area dropped. Tiles are
-/// expected at a long side of `size`, as [`DetectionImage::open`] gives them.
+/// expected at a long side of `size`, as `DetectionImage::open` gives them.
 pub fn mosaic(tiles: [&DetectionImage; 4], size: usize, centre: [usize; 2]) -> DetectionImage {
     let side = 2 * size;
     let [yc, xc] = centre;

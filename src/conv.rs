@@ -1550,7 +1550,7 @@ impl TrainableGroupNorm {
     }
 
     /// Moves `gamma` and `beta` onto a device for
-    /// [`TrainableGroupNorm::forward_device`].
+    /// `TrainableGroupNorm::forward_device`.
     pub fn to_cuda_on(&mut self, device: &crate::param::CudaDevice) -> Result<(), NetworkError> {
         self.gamma.to_cuda_on(device)?;
         self.beta.to_cuda_on(device)

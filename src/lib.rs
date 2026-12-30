@@ -1,6 +1,9 @@
-//! Deep learning in Rust for CPU and CUDA, from a two-layer XOR network to
-//! [Spark language models](https://github.com/RustingStudio/RustingBrain/tree/main/spark)
-//! with up to 500M core parameters.
+//! Deep learning in Rust for CPU and CUDA. Build dense networks and
+//! decoder-only transformers, or run image and video generation pipelines.
+//!
+//! The [multi-GPU utilities](crate::multi_gpu) support synchronous data
+//! parallelism. The experimental `xla` feature targets a single PJRT device,
+//! including TPUs with a compatible plugin, for dense decoder training.
 //!
 //! Two training APIs share matrix operations, optimizers and serialization:
 //!
@@ -69,7 +72,7 @@
 //! cargo add rusting_brain --features cuda
 //! ```
 //!
-//! [`TransformerLm::to_cuda`] moves the parameters onto a device and every
+//! `TransformerLm::to_cuda` moves the parameters onto a device and every
 //! later `train_step`, `forward_batch`, and `backward` runs there. The device
 //! path is fail-closed: if the driver, cuBLAS, a kernel, an allocation, or a
 //! numerical check fails, the call returns [`NetworkError`] rather than

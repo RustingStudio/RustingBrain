@@ -995,7 +995,7 @@ pub fn detection_loss(
     (loss, grads)
 }
 
-/// What [`validate`] measured.
+/// What `validate` measured.
 #[derive(Clone, Copy, Debug)]
 pub struct Validation {
     pub map50: f32,
@@ -1011,7 +1011,7 @@ pub struct Validation {
 /// ultralytics' validator: images by aspect in rect batches of 16 at
 /// `size` (stride 32, pad 0.5), each letterboxed without upscaling and run on
 /// its own; conf 0.001, NMS IoU 0.7, at most 300 boxes. `images` come at a
-/// long side of `size`, as [`crate::detection::DetectionImage::open`] gives
+/// long side of `size`, as `DetectionImage::open` gives
 /// them.
 #[cfg(feature = "cuda")]
 pub fn validate(

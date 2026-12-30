@@ -441,7 +441,7 @@ impl VideoPipeline {
     }
 
     /// Reads umT5, the tokenizer and the VAE, and checks every config. The
-    /// DiT is read by [`Self::to_cuda`] or the first run, so the caller can
+    /// DiT is read by `Self::to_cuda` or the first run, so the caller can
     /// drop the encoder before both are in host memory at once.
     pub fn load_at(
         directory: impl AsRef<Path>,

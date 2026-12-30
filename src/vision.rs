@@ -213,7 +213,7 @@ impl VisionTransformer {
     /// num_patches, patch_dim]` out.
     ///
     /// The dataset stores an image plane by plane, each plane row-major, which
-    /// is what [`Dataset::from_image_folder`](crate::Dataset::from_image_folder)
+    /// is what `Dataset::from_image_folder`
     /// writes, so a patch is `channels` blocks of `patch_size` short runs.
     pub fn patchify(&self, images: &Matrix) -> Result<Matrix, NetworkError> {
         let config = &self.config;

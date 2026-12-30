@@ -3,6 +3,8 @@
 Build, train and run neural networks in Rust. RustingBrain provides a
 `Network` API for regression and classification, a `TransformerLm` API for
 decoder-only language models, and pipelines for image and video generation.
+You can train on CPU or CUDA, synchronize training across GPUs, or try
+the experimental [TPU backend](#hardware-and-model-size).
 
 [Crate](https://crates.io/crates/rusting_brain) · [API reference](https://docs.rs/rusting_brain) · [Tutorials](tutorials/README.md) · [Examples](examples/) · [Benchmarks](#training-benchmarks) · [Changelog](CHANGELOG.md)
 
@@ -79,8 +81,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Model exchange.** [Import or export ONNX models](IMPORT_MODELS.md)
   and load Hugging Face tokenizers and checkpoints.
 
-The optional features include `images`, `onnx`, `metal` and `nccl`.
-Experimental `xla` support covers a subset of dense attention models.
+## Hardware and model size
+
+The model sizes in the benchmarks are examples. How large a model you can
+train depends on available memory, precision, optimizer state, sequence
+length and batch size. Activation checkpointing trades extra computation
+for lower memory use.
+
+| Backend | What it supports |
+|---|---|
+| CPU | Default build for dense networks and transformer training. |
+| CUDA | NVIDIA GPU training and inference with the `cuda` feature. |
+| Multi-GPU CUDA | [Synchronous data parallelism](src/multi_gpu.rs) with host gradient exchange or optional `nccl`. The [reference trainer](spark/MULTI_GPU_RESULTS.md) supports one or two GPUs on one machine. |
+| Metal | Dense networks on macOS with the `metal` feature. |
+| TPU via XLA (experimental) | The `xla` feature exposes `TransformerLm::to_xla` through a PJRT plugin such as `libtpu.so`. The [training backend](src/xla/lm.rs) runs in FP32 on one device for dense causal decoders with tied embeddings and full multi-head attention. Hardware validation on TPU is pending. |
+
+With data parallelism, each GPU holds a model replica and processes part
+of the batch. The model must fit on each GPU. Gradient transfers can make
+two GPUs slower than one, especially when the cards have different speeds.
 
 ## Training benchmarks
 

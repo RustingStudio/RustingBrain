@@ -988,7 +988,7 @@ impl TransformerBuilder {
     /// position can see the token it is asked to predict.
     ///
     /// CUDA is decoder-only: the flash-attention kernel is causal, so
-    /// [`TransformerLm::to_cuda`] reports that rather than training the wrong
+    /// `TransformerLm::to_cuda` reports that rather than training the wrong
     /// mask on a device.
     pub fn bidirectional(mut self, bidirectional: bool) -> Self {
         self.config.causal = !bidirectional;
@@ -3508,7 +3508,7 @@ impl TransformerLm {
     /// The MoE router is left alone. Everything else the training loop already
     /// does — [`train_step_batch`](TransformerLm::train_step_batch),
     /// [`step`](TransformerLm::step), [`save_bin`](TransformerLm::save_bin),
-    /// [`to_cuda`](TransformerLm::to_cuda) — keeps working unchanged; the
+    /// `to_cuda` — keeps working unchanged; the
     /// frozen parameters simply ignore the step.
     ///
     /// Call this while the model is on the host. A device-resident model has
@@ -3589,7 +3589,7 @@ impl TransformerLm {
     /// base. It is the only way to get a trained adapter through
     /// [`quantize`](TransformerLm::quantize), and, like
     /// [`add_lora`](TransformerLm::add_lora), it runs on the host: call
-    /// [`to_cpu`](TransformerLm::to_cpu) first.
+    /// `to_cpu` first.
     pub fn merge_lora(&mut self) -> Result<(), NetworkError> {
         self.check_full_precision("merge a LoRA adapter")?;
         self.check_not_on_device("merge a LoRA adapter")?;
@@ -5205,7 +5205,7 @@ impl TransformerLm {
     /// A snapshot records what a model is, not how to run it, so a model
     /// restored by [`TransformerLm::load_json`] always comes back in full
     /// precision. A resumed training run that wants reduced precision has to
-    /// say so again, before [`TransformerLm::to_cuda`].
+    /// say so again, before `TransformerLm::to_cuda`.
     pub fn set_mixed_precision(&mut self, mixed_precision: bool) {
         self.mixed_precision = mixed_precision;
     }
@@ -5238,11 +5238,11 @@ impl TransformerLm {
     /// the device to train instead of 16. Only Adam reads 8-bit state: a Lion
     /// step on it fails.
     ///
-    /// Device state. Call it before [`TransformerLm::to_cuda`] to upload each
+    /// Device state. Call it before `TransformerLm::to_cuda` to upload each
     /// weight's moments as 8-bit straight away, which keeps the FP32 moments
     /// from ever filling the card; called on a model already there it
     /// converts in place and hands the freed blocks back to the driver.
-    /// [`TransformerLm::to_cpu`] brings the moments back as FP32.
+    /// `TransformerLm::to_cpu` brings the moments back as FP32.
     pub fn set_8bit_optimizer_state(&mut self, enabled: bool) -> Result<(), NetworkError> {
         #[cfg(feature = "cuda")]
         {
@@ -5267,7 +5267,7 @@ impl TransformerLm {
     /// Saved optimizer state is FP32 regardless, so a file written with BF16
     /// momentum loads into a model without it and the other way round.
     ///
-    /// Call it after [`TransformerLm::to_cuda`] on a model built with
+    /// Call it after `TransformerLm::to_cuda` on a model built with
     /// [`Optimizer::Muon`]; anything else is an error.
     pub fn set_bf16_muon_momentum(&mut self, enabled: bool) -> Result<(), NetworkError> {
         if !matches!(self.optimizer, Optimizer::Muon { .. }) {
@@ -5361,7 +5361,7 @@ impl TransformerLm {
     /// the first updates after the resume are several times larger than the
     /// ones the run was taking before it stopped.
     ///
-    /// Call this after [`TransformerLm::to_cuda`] on a device-resident model:
+    /// Call this after `TransformerLm::to_cuda` on a device-resident model:
     /// the device owns the moments, and they are read back here.
     pub fn save_optimizer_state<P: AsRef<Path>>(&mut self, path: P) -> Result<(), NetworkError> {
         let file = std::fs::File::create(path)?;
@@ -5398,7 +5398,7 @@ impl TransformerLm {
     /// [`TransformerLm::save_optimizer_state`].
     ///
     /// Order matters on a device-resident model: uploading a parameter zeroes
-    /// its moments, so call this after [`TransformerLm::to_cuda`], not before.
+    /// its moments, so call this after `TransformerLm::to_cuda`, not before.
     pub fn load_optimizer_state<P: AsRef<Path>>(&mut self, path: P) -> Result<(), NetworkError> {
         let file = std::fs::File::open(path)?;
         let mut reader = std::io::BufReader::new(file);

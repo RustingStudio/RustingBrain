@@ -1475,7 +1475,7 @@ impl ImagePipeline {
 
     /// Whether a sequence prompt encoder runs on the device.
     ///
-    /// [`ImagePipeline::to_cuda`] succeeds even when this encoder does not fit
+    /// `ImagePipeline::to_cuda` succeeds even when this encoder does not fit
     /// beside the denoiser and stays on the host, where FLUX.2-klein's prompt
     /// encode takes about 12 s instead of 0.7 s on an RTX 3060. This is how a
     /// caller finds out. `false` for every other encoder and without the

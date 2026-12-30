@@ -20,7 +20,7 @@
 //! `[d_model, channels * patch * patch]` and run through [`Dense`] instead of
 //! [`Conv2d`](crate::conv::Conv2d). Same arithmetic, no convolution.
 //!
-//! Inference only. With the `cuda` feature, [`VitEncoder::attach_device`] moves
+//! Inference only. With the `cuda` feature, `VitEncoder::attach_device` moves
 //! the tower onto a card and [`VitEncoder::encode_batch`] runs many images as
 //! one stack there, which is what a corpus of a hundred thousand images needs.
 
