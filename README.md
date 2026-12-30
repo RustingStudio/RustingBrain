@@ -19,14 +19,15 @@ The experimental `xla` backend supports a subset of dense attention models.
 
 We trained Spark from scratch on a 12 GB desktop GPU. SparkV1.1 50M
 processed **2.024 billion input positions in 27.09 hours** of pretraining
-updates. The 500M row covers the first 12,968 updates as of 30 December 2026.
+updates. SparkV1.2 500M sustained **3,105 positions/s** across updates
+10,113–12,968 with the optimized 12 GB configuration.
 
 | Pretraining run | Updates | Input positions | Update hours | Positions/s |
 |---|---:|---:|---:|---:|
 | SparkV1 10M | 556,201 | 2,278,192,640 | 13.45 | 47,063 |
 | SparkV1.1 50M | 494,141 | 2,024,001,536 | 27.09 | 20,751 |
 | SparkV1.2 200M pilot | 15,000 | 245,760,000 | 10.68 | 6,392 |
-| SparkV1.2 500M snapshot | 12,968 | 212,467,712 | 28.59 | 2,064 |
+| SparkV1.2 500M optimized | 2,856 | 46,792,704 | 4.19 | 3,105 |
 
 Rates count input tokens once and exclude validation and saves. The
 [training report](docs/spark-training.md) includes wall time for the 200M

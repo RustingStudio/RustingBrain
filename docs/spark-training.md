@@ -2,15 +2,16 @@
 
 RustingStudio trained these models with RustingBrain on a 12 GB RTX 3060.
 The figures below come from RustingLLM pretraining logs through 30 December
-2026. They cover the updates that produced each checkpoint. The 500M run
-was still in progress.
+2026. The first three rows cover complete pretraining runs. The 500M row
+covers updates 10,113–12,968 of an ongoing run with the optimized 12 GB
+configuration.
 
 | Pretraining run | Updates | Input positions | Update hours | Positions/s |
 |---|---:|---:|---:|---:|
 | SparkV1 10M | 556,201 | 2,278,192,640 | 13.45 | 47,063 |
 | SparkV1.1 50M | 494,141 | 2,024,001,536 | 27.09 | 20,751 |
 | SparkV1.2 200M pilot | 15,000 | 245,760,000 | 10.68 | 6,392 |
-| SparkV1.2 500M snapshot | 12,968 | 212,467,712 | 28.59 | 2,064 |
+| SparkV1.2 500M optimized | 2,856 | 46,792,704 | 4.19 | 3,105 |
 
 One position is one input token, counted once even when the router sends it
 through a block twice or an auxiliary head predicts another token. The logs
@@ -63,8 +64,8 @@ MoR with MTP disabled and a different schedule and data mix.
 
 ## 500M snapshot · throughput and validation
 
-The trainer changed during the run. The **2,064 positions/s** average
-includes the early serial updates. Grouping similarly sized document
+The optimized trainer sustained **3,105 positions/s** over 2,856 updates
+across the 2K, 4K and 8K streams. Grouping similarly sized document
 fragments lets the GPU process more sequences together while keeping each
 document's attention and targets separate.
 

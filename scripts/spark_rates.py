@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 
 
-def summarize(paths, batch, through=None):
+def summarize(paths, batch, through=None, first=1):
     """Read segments in resume order. A restart replaces the abandoned suffix."""
     updates = []
     for path in paths:
@@ -39,6 +39,9 @@ def summarize(paths, batch, through=None):
                 previous = total
     if not updates or (through is not None and len(updates) != through):
         raise ValueError(f"incomplete logs: found {len(updates)} updates, expected {through or 'at least one'}")
+    if not 1 <= first <= len(updates):
+        raise ValueError(f"invalid first update: {first}")
+    updates = updates[first - 1:]
     positions = sum(n for n, _ in updates)
     seconds = math.fsum(t for _, t in updates)
     return len(updates), positions, seconds / 3600, positions / seconds
@@ -49,7 +52,7 @@ def snapshot(root):
     data = root / "data"
     small = ["mini_mor", "night11/run/base", "day12/tail/base", "day12/fresh/base"]
     logs = [p for d in small for p in sorted((models / d).glob("train*.csv"))]
-    yield "SparkV1 10M", logs, 4096, 556201
+    yield "SparkV1 10M", logs, 4096, 556201, 1
 
     def resumes(folder):
         return sorted(folder.glob("*/from-*.csv"), key=lambda p: int(p.stem.split("-")[1]))
@@ -61,13 +64,13 @@ def snapshot(root):
         *resumes(initial / "billion"),
         continued / "full/12500/from-0.csv",
         *resumes(continued / "recovery"),
-    ], 4096, 494141
-    for name, run, end in [
-        ("SparkV1.2 200M pilot", data / "spark200/dense-mor-246/run", 15000),
-        ("SparkV1.2 500M snapshot", models / "spark500/run", 12968),
+    ], 4096, 494141, 1
+    for name, run, end, first in [
+        ("SparkV1.2 200M pilot", data / "spark200/dense-mor-246/run", 15000, 1),
+        ("SparkV1.2 500M optimized", models / "spark500/run", 12968, 10113),
     ]:
         paths = sorted(run.glob("updates-from-*.csv"), key=lambda p: int(p.stem.split("-")[2]))
-        yield name, paths, 16384, end
+        yield name, paths, 16384, end, first
 
 
 def main():
@@ -81,11 +84,11 @@ def main():
         parser.error("--archive uses fixed logs, batch sizes and endpoints")
     if not args.archive and not args.logs:
         parser.error("provide CSV logs or --archive")
-    runs = snapshot(args.archive) if args.archive else [("Run", args.logs, args.batch, args.through)]
+    runs = snapshot(args.archive) if args.archive else [("Run", args.logs, args.batch, args.through, 1)]
     print("| Pretraining run | Updates | Input positions | Update hours | Positions/s |")
     print("|---|---:|---:|---:|---:|")
-    for name, paths, batch, end in runs:
-        steps, count, hours, rate = summarize(paths, batch, end)
+    for name, paths, batch, end, first in runs:
+        steps, count, hours, rate = summarize(paths, batch, end, first)
         print(f"| {name} | {steps:,} | {count:,} | {hours:.2f} | {rate:,.0f} |")
 
 
