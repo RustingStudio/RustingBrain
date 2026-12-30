@@ -5632,7 +5632,7 @@ pub(crate) fn backward(
         gpu.accumulate_weight_grad(head, &upstream, &cache.final_output.wide(), rows)?;
     }
 
-    backward_from_final(model, context, cache, &grad_final, None)
+    backward_from_final(model, context, cache, &grad_final, None, None)
 }
 
 /// Forward, loss and backward with the logits never leaving the device.
@@ -5654,6 +5654,7 @@ pub(crate) fn backward(
 /// Returns the mean language-modelling loss and the summed auxiliary losses,
 /// the LM head's z-loss among them. The LM and z gradients use
 /// `gradient_targets` so fragments can share an update-wide denominator.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn train_step(
     model: &mut TransformerLm,
     context: &Arc<GpuContext>,
@@ -5662,6 +5663,7 @@ pub(crate) fn train_step(
     memory: Option<&Matrix>,
     carry: Option<&mut [Vec<MixerState>]>,
     gradient_targets: usize,
+    prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
 ) -> Result<(f32, f32, f32, Matrix), NetworkError> {
     let vocab = model.embedding.vocab_size();
     let predicted = batch.predicted();
@@ -5748,8 +5750,14 @@ pub(crate) fn train_step(
     };
     // After the backward pass, not before: this download drains the stream,
     // and the backward pass does not need the value.
-    let grad_memory =
-        backward_from_final(model, context, &cache, &grad_final, grad_trunk.as_ref())?;
+    let grad_memory = backward_from_final(
+        model,
+        context,
+        &cache,
+        &grad_final,
+        grad_trunk.as_ref(),
+        prefetch,
+    )?;
     let loss = gpu.download(&loss)?;
     let lm_loss = loss[0] / predicted as f32;
     let mut auxiliary_loss = cache.stack.auxiliary_loss + loss[1] / predicted as f32;
@@ -7483,6 +7491,7 @@ fn backward_from_final(
     cache: &GpuCache,
     grad_final: &CudaSlice<f32>,
     grad_trunk: Option<&CudaSlice<f32>>,
+    prefetch: Option<&mut crate::multi_gpu::pipeline::Pipeline>,
 ) -> Result<Matrix, NetworkError> {
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
@@ -7526,6 +7535,22 @@ fn backward_from_final(
         grad_memory.as_mut(),
     )?;
     if let Some(routed) = &cache.routed {
+        if let Some(pipeline) = prefetch {
+            // Only stage blocks whose final contribution has been enqueued.
+            // Neither tied embeddings nor host norm gradients are ready here.
+            let mut ready = vec![false; model.blocks.len()];
+            for &i in &cache.stack.schedule {
+                ready[i] = true;
+            }
+            for stack in std::iter::once(&routed.prelude)
+                .chain(routed.passes.iter().filter_map(|pass| pass.stack.as_ref()))
+            {
+                for &i in &stack.schedule {
+                    ready[i] = false;
+                }
+            }
+            pipeline.prefetch(model, &ready)?;
+        }
         grad_hidden = backward_routed(
             &gpu,
             model,
