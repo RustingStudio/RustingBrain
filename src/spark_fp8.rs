@@ -9,8 +9,8 @@ const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
 const PACK: &str = r#"
 extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b,
-    unsigned *peaks,int na,int nb){
- int y=blockIdx.y; const uint4* src=(const uint4*)(y?b:a);
+    unsigned *peaks,int na,int nb,int skip_a){
+ int y=blockIdx.y+skip_a; const uint4* src=(const uint4*)(y?b:a);
  int n=(y?nb:na)/8;
  unsigned val=0;
  for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256){
@@ -329,10 +329,17 @@ impl Engine {
         b: &CudaView<'_, u8>,
         kind: usize,
         pair: bool,
-    ) -> Result<(), NetworkError> {
+    ) -> Result<Option<Arc<CudaSlice<u8>>>, NetworkError> {
         let (m, n, k) = shape;
         let reuse = pair && kind == 2;
         let stream = &self.stream;
+        let (addr, _guard) = a.device_ptr(stream);
+        let cached = if kind < 2 {
+            fp8_weights::find(addr, kind, stream, &mut self.scales)?
+        } else {
+            None
+        };
+        let skip_a = cached.is_some();
         let peak_time = fp8_profile::time(stream, "amax");
         stream
             .memset_zeros(&mut self.peaks)
@@ -369,8 +376,9 @@ impl Engine {
                 .arg(&mut self.peaks)
                 .arg(&(na as i32))
                 .arg(&(nb as i32))
+                .arg(&i32::from(skip_a))
                 .launch(LaunchConfig {
-                    grid_dim: (256, if reuse { 1 } else { 2 }, 1),
+                    grid_dim: (256, if reuse || skip_a { 1 } else { 2 }, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })
@@ -394,6 +402,9 @@ impl Engine {
                     1i32,
                 ),
             ] {
+                if side == 0 && skip_a {
+                    continue;
+                }
                 if side == 1 && reuse {
                     // This call follows dX on the same stream. A was just
                     // repacked, but B's scale and transpose are still live.
@@ -403,6 +414,10 @@ impl Engine {
                     stream,
                     if pair && side == 1 && kind == 1 {
                         "pack_dy"
+                    } else if side == 0 && kind == 0 {
+                        "pack_weights"
+                    } else if side == 0 && kind == 1 {
+                        "pack_weights_t"
                     } else if tr {
                         "pack_transpose"
                     } else {
@@ -457,7 +472,10 @@ impl Engine {
                     .map_err(cuda_err("pack E4M3"))?;
             }
         }
-        Ok(())
+        if kind < 2 && !skip_a {
+            fp8_weights::save(addr, kind, stream, &self.qa, na, &self.scales)?;
+        }
+        Ok(cached)
     }
     #[allow(clippy::too_many_arguments)]
     fn matmul(
@@ -468,6 +486,7 @@ impl Engine {
         beta: f32,
         kind: usize,
         transpose_offset: Option<usize>,
+        cached: Option<&CudaSlice<u8>>,
     ) -> Result<(), NetworkError> {
         let (m, n, k) = shape;
         let k = if kind == 2 { k.next_multiple_of(32) } else { k };
@@ -478,7 +497,8 @@ impl Engine {
             &self.qb
         };
         let offset = transpose_offset.unwrap_or_default();
-        if offset + n * k > source.len() || m * k > self.qa.len() {
+        let a = cached.unwrap_or(&self.qa);
+        if offset + n * k > source.len() || m * k > a.len() {
             return Err(NetworkError::Cuda("FP8 operand bounds".into()));
         }
         unsafe {
@@ -489,7 +509,7 @@ impl Engine {
             let plan = &self.plans[&(m, n, k)];
             let [la, lb, lc] = plan.layout;
             let _timer = fp8_profile::time(stream, ["fwd", "dx", "dw"][kind]);
-            let (pa, _ga) = self.qa.device_ptr(stream);
+            let (pa, _ga) = a.device_ptr(stream);
             let (pb, _gb) = source.device_ptr(stream);
             let (work, _gw) = self.work.device_ptr_mut(stream);
             ok(
@@ -604,8 +624,8 @@ pub(crate) fn backward_pair(
         if !Arc::ptr_eq(&ctx.stream, &engine.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        engine.prepare((cols, rows, units), weights, dy, 1, true)?;
-        engine.matmul((cols, rows, units), dst, 1., 0., 1, None)?;
+        let packed = engine.prepare((cols, rows, units), weights, dy, 1, true)?;
+        engine.matmul((cols, rows, units), dst, 1., 0., 1, None, packed.as_deref())?;
         engine.prepare((cols, units, rows), x, dy, 2, true)?;
         let mut offset = 0;
         for part in parts {
@@ -618,7 +638,7 @@ pub(crate) fn backward_pair(
             let (addr, _g) = grad.device_ptr_mut(&ctx.stream);
             // Gate and up are consecutive bands of dY transposed. Writing
             // directly avoids a 40 MiB FP32 scratch matrix and two add passes.
-            engine.matmul((cols, count, rows), addr, -1., beta, 2, Some(offset))?;
+            engine.matmul((cols, count, rows), addr, -1., beta, 2, Some(offset), None)?;
             offset += count * rows.next_multiple_of(32);
         }
         engine.pairs += 1;
@@ -674,8 +694,16 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
         if !Arc::ptr_eq(&ctx.stream, &e.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        e.prepare((m, n, k), a, b, kind, false)?;
-        e.matmul((m, n, k), dst, conf.alpha, conf.beta, kind, None)?;
+        let packed = e.prepare((m, n, k), a, b, kind, false)?;
+        e.matmul(
+            (m, n, k),
+            dst,
+            conf.alpha,
+            conf.beta,
+            kind,
+            None,
+            packed.as_deref(),
+        )?;
         Ok(true)
     })
 }

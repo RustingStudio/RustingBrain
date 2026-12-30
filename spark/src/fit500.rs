@@ -28,6 +28,9 @@ pub struct Tuning {
     /// Fixed number of checkpointed blocks instead of the adaptive 2K policy.
     #[arg(long, value_parser=clap::value_parser!(u32).range(0..=24))]
     pub group_checkpoints: Option<u32>,
+    /// Retain packed FFN weights across fragments of one update (extra VRAM).
+    #[arg(long)]
+    pub reuse_weights: bool,
 }
 
 impl Tuning {
@@ -61,18 +64,25 @@ pub fn update(
     let tuning = tuning.for_update(docs, mode);
     let batches = groups_with_limit(docs, mode, tuning.group_rows.unwrap_or(1536) as usize);
     let mut processed_rows = 0;
+    let mut fragments =
+        rusting_brain::gpu_transformer::SparkFragments::new(model, tuning.reuse_weights);
     for sequences in &batches {
         let batch = TokenBatch::new(sequences)?;
         ensure!(batch.predicted() == sequences.iter().map(|s| s.len() - 1).sum::<usize>());
         processed_rows += batch.rows();
-        model.set_checkpoint(0..tuning.checkpoints(mode, batch.rows()));
         let (rows, read) = gather_memory(mem, &batch);
-        let (loss, grad) = model.accumulate_spark_fragment(&batch, &read, targets)?;
+        let (loss, grad) = fragments.accumulate(
+            &batch,
+            &read,
+            targets,
+            tuning.checkpoints(mode, batch.rows()),
+        )?;
         ensure!(loss.lm_loss.is_finite() && loss.auxiliary_loss.is_finite() && loss.mtp_loss == 0.);
         total += loss.lm_loss as f64 * batch.predicted() as f64;
         used += batch.predicted();
         mem.accumulate(&rows, &grad)?;
     }
+    drop(fragments);
     ensure!(used == targets);
     // Each fragment used the full denominator before backward. Clip only once.
     let lr = rate(step);
@@ -98,6 +108,7 @@ fn tuning_keeps_long_windows_and_defaults() {
     let tuned = Tuning {
         group_rows: Some(2048),
         group_checkpoints: Some(0),
+        reuse_weights: true,
     };
     assert_eq!(groups(&docs, mode), groups_with_limit(&docs, mode, 1536));
     let g = groups_with_limit(&docs, mode, 2048);

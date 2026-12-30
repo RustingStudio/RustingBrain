@@ -27,6 +27,9 @@
 //!   `backward`, `train_step`, `sync_from_device`) returns the recorded
 //!   [`NetworkError::Cuda`]. Nothing falls back to the CPU silently.
 
+#[path = "spark_fp8_weights.rs"]
+pub(crate) mod fp8_weights;
+pub use fp8_weights::SparkFragments;
 #[path = "spark_fp8_profile.rs"]
 pub mod fp8_profile;
 #[path = "spark_fp8.rs"]
