@@ -936,7 +936,7 @@ struct BlockCache {
 #[allow(clippy::large_enum_variant)]
 enum MixerCache {
     Attention(AttentionCache),
-    GatedDelta(Box<GatedDeltaCache>),
+    GatedDelta(Box<crate::gpu_gated_delta::GatedDeltaActivations>),
     Mla(Box<crate::gpu_mla::MlaDeviceCache>),
 }
 
@@ -949,13 +949,6 @@ impl MixerCache {
             Self::Mla(cache) => cache.merged.is_narrow(),
         }
     }
-}
-
-/// A Gated DeltaNet layer's input, FP32, and its forward activations. The
-/// weights are packed again from the parameters in the backward pass.
-struct GatedDeltaCache {
-    input: CudaSlice<f32>,
-    acts: crate::gpu_gated_delta::GatedDeltaActivations,
 }
 
 struct AttentionCache {
@@ -4404,7 +4397,7 @@ fn gated_delta_carried(
     valid: CudaSlice<i32>,
     seq_len: usize,
     holes: bool,
-) -> Result<crate::gpu_gated_delta::GatedDeltaActivations, NetworkError> {
+) -> Result<crate::gpu_gated_delta::GatedDeltaForward, NetworkError> {
     let config = &weights.config;
     let (heads, dk, dv) = (config.n_heads, config.key_dim, config.value_dim);
     let width = heads * (2 * dk + dv);
@@ -4430,7 +4423,7 @@ fn gated_delta_carried(
         .flat_map(|state| state.conv_tail.data.iter().copied())
         .collect();
     let gpu = &gdn.gpu;
-    let acts = gdn.forward_carried(
+    let (output, acts) = gdn.forward_carried(
         weights,
         input,
         sequences * seq_len,
@@ -4478,7 +4471,7 @@ fn gated_delta_carried(
         state.conv_tail.data = joined.split_off(joined.len() - keep);
         state.len += seq_len;
     }
-    Ok(acts)
+    Ok((output, acts))
 }
 
 /// The mixer half of [`forward_block`]: from the normed input to the branch
@@ -4531,7 +4524,7 @@ fn forward_mixer(
                 .stream
                 .clone_dtod(valid)
                 .map_err(cuda_err("device copy"))?;
-            let acts = match carry {
+            let (output, acts) = match carry {
                 Some(states) => {
                     gated_delta_carried(&gdn, &weights, &input, states, valid, seq_len, holes)?
                 }
@@ -4539,15 +4532,12 @@ fn forward_mixer(
             };
             gpu.axpby(
                 residual,
-                &acts.output,
+                &output,
                 rows * weights.d_model,
                 block.residual_scale,
                 1.0,
             )?;
-            Ok(MixerCache::GatedDelta(Box::new(GatedDeltaCache {
-                input,
-                acts,
-            })))
+            Ok(MixerCache::GatedDelta(Box::new(acts)))
         }
         Mixer::Mla(mla) => crate::gpu_mla::forward(
             gpu,
@@ -8835,7 +8825,7 @@ fn backward_mixer(
             grad_output,
             batch,
         ),
-        (Mixer::GatedDelta(layer), MixerCache::GatedDelta(cache)) => {
+        (Mixer::GatedDelta(layer), MixerCache::GatedDelta(acts)) => {
             let gdn = gated_delta_gpu(gpu)?;
             let weights = crate::gpu_transformer::fp8_weights::gated_delta(gpu, layer)?;
             let mut grads = weights.zeros_like(gpu)?;
@@ -8848,11 +8838,14 @@ fn backward_mixer(
                 seq_len: Some(batch.seq_len),
                 valid: None,
             };
+            // The block already owns the exact normalized input. Widen it
+            // on demand instead of retaining a second copy in each mixer.
+            let input = gpu.widened(&cache.attention_normed, batch.rows * weights.d_model)?;
             let grad_input = gdn.backward(
                 &weights,
                 &mut grads,
-                &cache.acts,
-                &cache.input,
+                acts,
+                &input,
                 &grad_output,
                 batch.rows,
                 layout,

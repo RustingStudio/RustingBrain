@@ -59,9 +59,11 @@ pub(crate) struct DeviceGatedDelta {
     pub(crate) output: CudaSlice<f32>,
 }
 
+/// Release the projected output as soon as the residual has consumed it.
+pub(crate) type GatedDeltaForward = (CudaSlice<f32>, GatedDeltaActivations);
+
 /// What one forward leaves behind for the backward pass.
 pub(crate) struct GatedDeltaActivations {
-    pub(crate) output: CudaSlice<f32>,
     /// `q | k | v` before the convolution. The backward recomputes the
     /// convolution output from it.
     pub(crate) pre: CudaSlice<f32>,
@@ -1198,7 +1200,7 @@ impl<'a> Gdn<'a> {
         input: &CudaSlice<f32>,
         rows: usize,
         layout: Layout<'_>,
-    ) -> Result<GatedDeltaActivations, NetworkError> {
+    ) -> Result<GatedDeltaForward, NetworkError> {
         layout.check(rows)?;
         let flags: Vec<i32> = (0..rows).map(|r| i32::from(layout.is_valid(r))).collect();
         let valid = self.gpu.upload_flags(&flags)?;
@@ -1214,7 +1216,7 @@ impl<'a> Gdn<'a> {
         rows: usize,
         seq_len: usize,
         valid: CudaSlice<i32>,
-    ) -> Result<GatedDeltaActivations, NetworkError> {
+    ) -> Result<GatedDeltaForward, NetworkError> {
         self.forward_carried(layer, input, rows, seq_len, valid, None, false)
     }
 
@@ -1288,7 +1290,7 @@ impl<'a> Gdn<'a> {
         valid: CudaSlice<i32>,
         carried: Option<Carried<'_>>,
         holes: bool,
-    ) -> Result<GatedDeltaActivations, NetworkError> {
+    ) -> Result<GatedDeltaForward, NetworkError> {
         let c = &layer.config;
         let (heads, dk, dv, d) = (c.n_heads, c.key_dim, c.value_dim, layer.d_model);
         let (keys, values) = (heads * dk, heads * dv);
@@ -1399,28 +1401,30 @@ impl<'a> Gdn<'a> {
             &gated,
             rows,
         )?;
-        Ok(GatedDeltaActivations {
+        Ok((
             output,
-            pre,
-            act,
-            q,
-            q_norms,
-            k,
-            k_norms,
-            beta,
-            log_alpha,
-            decay_logit,
-            u,
-            w,
-            m,
-            cum,
-            states,
-            o,
-            gate_hidden,
-            valid,
-            tail,
-            sources,
-        })
+            GatedDeltaActivations {
+                pre,
+                act,
+                q,
+                q_norms,
+                k,
+                k_norms,
+                beta,
+                log_alpha,
+                decay_logit,
+                u,
+                w,
+                m,
+                cum,
+                states,
+                o,
+                gate_hidden,
+                valid,
+                tail,
+                sources,
+            },
+        ))
     }
 }
 
@@ -2274,15 +2278,10 @@ mod tests {
         let input = matrix(rows, d_model, 21);
         let (host, _) = layer.forward_train(&input, layout).unwrap();
         let device = DeviceGatedDelta::upload(&gdn.gpu, &layer).unwrap();
-        let out = gdn
+        let (out, _) = gdn
             .forward(&device, &gdn.gpu.upload(&input.data).unwrap(), rows, layout)
             .unwrap();
-        assert_close(
-            "output",
-            &gdn.gpu.download(&out.output).unwrap(),
-            &host.data,
-            1e-4,
-        );
+        assert_close("output", &gdn.gpu.download(&out).unwrap(), &host.data, 1e-4);
     }
 
     #[test]
@@ -2388,11 +2387,11 @@ mod tests {
             let input = matrix(rows, d_model, 22);
             let grad_output = matrix(rows, d_model, 23);
             let device = DeviceGatedDelta::upload(&gdn.gpu, &layer).unwrap();
-            let (_, cache) = layer.forward_train(&input, layout).unwrap();
+            let (host_output, cache) = layer.forward_train(&input, layout).unwrap();
             let host_input = layer.backward(&cache, &grad_output).unwrap();
 
             let dinput = gdn.gpu.upload(&input.data).unwrap();
-            let acts = gdn.forward(&device, &dinput, rows, layout).unwrap();
+            let (output, acts) = gdn.forward(&device, &dinput, rows, layout).unwrap();
             let mut grads = device.zeros_like(&gdn.gpu).unwrap();
             let grad_input = gdn
                 .backward(
@@ -2408,6 +2407,7 @@ mod tests {
             let down = |b: &CudaSlice<f32>| gdn.gpu.download(b).unwrap();
             let tol = 2e-4;
             let label = |name: &str| format!("conv {conv_size}: {name}");
+            assert_close(&label("output"), &down(&output), &host_output.data, tol);
             assert_close(&label("input"), &down(&grad_input), &host_input.data, tol);
             let qkv = [&layer.query, &layer.key, &layer.value]
                 .iter()
