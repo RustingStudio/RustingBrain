@@ -12,7 +12,6 @@
 //! convolution and SiLU, `q` and `k` are L2-normed per head, `beta` and
 //! `alpha` are one scalar per head and token. The output is RMS-normed per
 //! head, gated by a low-rank sigmoid gate, and projected back to `d_model`.
-//! `rustingbrainupdate.md`, Phase 3, holds the normative definition.
 
 // Index loops read as the formulas they implement.
 #![allow(clippy::needless_range_loop)]
@@ -306,7 +305,6 @@ fn add_into(target: &mut Matrix, source: &Matrix) {
 }
 
 /// One chunk of the chunked form, everything its backward pass reuses.
-/// `rustingbrainupdate.md`, Phase 3, "Chunked form", names the quantities.
 pub(crate) struct Chunk {
     pub(crate) gamma: Vec<f32>,
     /// `Gamma[t, i] = gamma_t / gamma_i`, lower triangle.

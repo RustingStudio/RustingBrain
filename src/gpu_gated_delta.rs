@@ -2,8 +2,7 @@
 //! [`GatedDeltaNet`](crate::gated_delta::GatedDeltaNet), FP32 throughout.
 //!
 //! The projections are cuBLAS GEMMs; everything between them is a kernel from
-//! [`crate::cuda_gated_delta`]. The recurrence runs in the chunked form of
-//! `rustingbrainupdate.md`, Phase 3: `gdn_chunk_prepare` solves every chunk's
+//! [`crate::cuda_gated_delta`]. `gdn_chunk_prepare` solves every chunk's
 //! triangle in parallel, then `gdn_chunk_scan` carries the state across chunks
 //! in one launch, a block per (sequence, head, tile of value columns).
 //!

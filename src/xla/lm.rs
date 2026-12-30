@@ -8,7 +8,7 @@
 //! in. It also trains the [`crate::LmFeatures`], which the host does not run yet.
 //!
 //! Everything runs in FP32 on the first device of the plugin.
-// ponytail: one device, FP32. BF16 through `Graph::convert` and the other
+// One device, FP32. BF16 through `Graph::convert` and the other
 // TPU cores as replicas come once this path is measured on a TPU.
 
 use super::hlo::{DType, Graph, V};
@@ -43,7 +43,7 @@ fn rms_norm(g: &mut Graph, x: V, gain: V, eps: f32) -> V {
     g.mul(normalized, gain)
 }
 
-// ponytail: the backward pass keeps both the exponentials and the result; a
+// The backward pass keeps both the exponentials and the result; a
 // softmax operation with its own gradient halves that if a device runs short.
 fn softmax(g: &mut Graph, x: V) -> V {
     let shift = g.max_last(x);

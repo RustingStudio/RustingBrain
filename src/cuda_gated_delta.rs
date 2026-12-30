@@ -1,16 +1,12 @@
 //! CUDA C for the Gated DeltaNet mixer, compiled once per process with NVRTC.
 //!
-//! Plain FP32 loops, as `rustingbrainupdate.md` Phase 4 asks for a first
-//! landing: parity with [`crate::gated_delta`] first, speed once a profile says
-//! which kernel matters. Buffers are row-major `[rows, width]`; the chunk
-//! kernels index one block per (sequence, head[, chunk]).
+//! The FP32 recurrence follows [`crate::gated_delta`]. Buffers are row-major
+//! `[rows, width]`. The chunk kernels index blocks by sequence, head and chunk.
 //!
 //! Backward kernels write plain (unnegated) gradients; the ones that reduce
 //! over rows (`grad_taps`, `grad_bias`, `grad_scale`, `grad_weight`) add into
 //! their destination.
 
-// Only tests reach this until the device backward (Phase 4.4) wires the layer
-// into `gpu_model`'s mixer dispatch.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::cuda_flash::compile_for;

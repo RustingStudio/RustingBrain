@@ -699,8 +699,7 @@ mod tests {
     #[ignore = "needs FLUX 3 Image Klein and a CUDA device"]
     fn flux3_klein_renders() {
         let env = |name: &str| std::env::var(name).ok();
-        let model = env("RB_FLUX3_MODEL")
-            .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/flux-3-image-klein".into());
+        let model = env("RB_FLUX3_MODEL").unwrap_or_else(|| "models/flux-3-image-klein".into());
         let prompt =
             env("RB_FLUX3_PROMPT").unwrap_or_else(|| "a lighthouse on a rocky coast in fog".into());
         let number = |name: &str, default: u64| env(name).map_or(default, |v| v.parse().unwrap());

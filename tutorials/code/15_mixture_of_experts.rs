@@ -7,7 +7,7 @@
 //! 2. What the load-balancing loss looks like when routing is healthy and when
 //!    it has collapsed — so you recognise the second one in a real run.
 //!
-//! Run with `cargo run --release`.
+//! Add `rand` with `cargo add rand@0.8`, then run `cargo run --release`.
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -25,12 +25,10 @@ fn parameter_table() {
     println!("experts   total    active    ratio");
 
     for num_experts in [1, 2, 4, 8, 16, 32] {
-        let config = TransformerConfig {
-            num_experts,
-            experts_per_token: 2.min(num_experts),
-            moe_layers: (2..8).collect(),
-            ..TransformerConfig::default()
-        };
+        let mut config = TransformerConfig::default();
+        config.num_experts = num_experts;
+        config.experts_per_token = 2.min(num_experts);
+        config.moe_layers = (2..8).collect();
         let counts = config.parameter_counts();
         println!(
             "{num_experts:>7}  {:>5.1}M   {:>5.1}M    {:>4.2}x",
@@ -56,7 +54,7 @@ fn identical_tokens(rows: usize, seed: u64) -> Matrix {
 }
 
 fn report(label: &str, layer: &MoeLayer, tokens: &Matrix) -> Result<(), Box<dyn std::error::Error>> {
-    let (_output, cache) = layer.forward_train(tokens, Layout::default())?;
+    let (_output, cache) = layer.forward_train(tokens, Layout::default(), 0)?;
     let loads = cache.load_fractions();
 
     let busiest = loads.iter().copied().fold(0.0_f32, f32::max);

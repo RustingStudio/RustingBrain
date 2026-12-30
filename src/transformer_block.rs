@@ -329,7 +329,7 @@ impl TransformerBlock {
 
     /// [`write_carried`](Self::write_carried) for generation: `input`'s rows
     /// join `state` and nothing is returned.
-    // ponytail: runs the whole cached mixer and drops its output; a
+    // Runs the whole cached mixer and drops its output; a
     // projections-only write saves the query and scores if decode time shows it.
     pub(crate) fn write_cached(
         &self,

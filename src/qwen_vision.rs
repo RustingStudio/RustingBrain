@@ -20,7 +20,7 @@ use crate::text_encoder::Rotary;
 use crate::transformer::Precision;
 use rayon::prelude::*;
 
-// ponytail: the shape of the one tower this has been pointed at, Qwen3-VL
+// The shape of the one tower this has been pointed at, Qwen3-VL
 // 8B's inside Qwen-Image 2.1. Read `vision_config` when a second one shows up.
 const PATCH: usize = 16;
 const HEADS: usize = 16;
@@ -259,7 +259,7 @@ impl QwenVision {
 /// Self-attention of every patch over every patch, from a block's joined
 /// query, key and value projection.
 ///
-/// ponytail: a `[tokens, tokens]` score matrix per head, 67 MB at the 4096
+/// A `[tokens, tokens]` score matrix per head, 67 MB at the 4096
 /// patches of a megapixel times however many heads run at once. Walk the
 /// queries in slabs if a much larger picture is ever read.
 fn attention(qkv: &Matrix, rotary: &Rotary) -> Matrix {

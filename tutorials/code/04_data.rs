@@ -171,7 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for i in 0..3 {
         let pretty: Vec<f32> = train.inputs[i].iter().map(|v| (v * 100.0).round() / 100.0).collect();
         let name = classes.iter().zip(&train.targets[i])
-            .find(|(_, &t)| t == 1.0).map(|(c, _)| c.as_str()).unwrap_or("?");
+            .find(|&(_, &t)| t == 1.0).map(|(c, _)| c.as_str()).unwrap_or("?");
         println!("  {:?} -> {:?}  ({})", pretty, train.targets[i], name);
     }
 

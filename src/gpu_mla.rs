@@ -218,7 +218,7 @@ pub(crate) fn forward(
                     "the device MLA path carries sequences of one length, one state each".into(),
                 ));
             }
-            // ponytail: downloads flags the host built, as the carried
+            // Downloads flags the host built, as the carried
             // attention and Gated DeltaNet paths do; the chunk's latents are
             // downloaded below anyway. Thread host flags through
             // `forward_mixer` if a profile shows this sync.
@@ -433,7 +433,7 @@ pub(crate) fn backward(
     let up_width = heads * content + query_width;
     let qkv_width = 3 * query_width;
 
-    // ponytail: every weight is packed again here rather than kept from the
+    // Every weight is packed again here rather than kept from the
     // forward pass; keep the packs in the block cache once dispatch lands.
     let merged_narrow = cache.merged.is_narrow();
     debug_assert_eq!(grad_output.is_narrow(), merged_narrow);
@@ -675,7 +675,7 @@ pub(crate) fn backward(
 
 /// `dL/d[Q | K | V]` for causal self-attention with `heads = kv_heads`, in
 /// the layout and precision the forward pass wrote `qkv`.
-// ponytail: a copy of the plain mixer's attention backward with group 1; fold
+// A copy of the plain mixer's attention backward with group 1; fold
 // both into one shared `attend_backward` once the dispatch restructure merges.
 #[allow(clippy::too_many_arguments)]
 fn attend_backward(

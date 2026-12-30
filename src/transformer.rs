@@ -113,8 +113,6 @@ pub struct TransformerConfig {
 /// Architecture additions on top of the dense decoder. The XLA backend
 /// (`xla::lm`) trains and evaluates them; the host and CUDA forward passes do
 /// not run them yet, so a model with any of them refuses to run there.
-// ponytail: host forward comes for the additions the 30M probes keep
-// (docs/RUSTINGLM_LADDER.md), not for all of them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LmFeatures {
@@ -6378,7 +6376,7 @@ fn next_log_probabilities(logits: &Matrix, ids: &[u32]) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    /// The section 2 table of `rustingbrainupdate.md`, Kaze-T-v0.2.
+    /// Reference configuration for Kaze-T-v0.2.
     #[test]
     fn kaze_parameter_counts_match_the_plan() {
         let builder = TransformerLm::builder()

@@ -5,7 +5,7 @@ mixture-of-experts language model on a GPU and generating images with a
 published diffusion model. No prior machine-learning knowledge assumed. Rust
 assumed at the level of "I can read a `for` loop".
 
-Every chapter has runnable code in [`code/`](code/) and ends with exercises.
+Chapters 3–18 have runnable examples in [`code/`](code/).
 Chapters 1–10 need nothing but Rust. Chapters 11 and 14–18 are much faster with
 an NVIDIA GPU, and all of them still run without one.
 
@@ -83,7 +83,7 @@ is worse than one that looks bad.
 
 ## Running the code
 
-Each chapter links its full source in [`code/`](code/). Set up a project once,
+Chapters 3–18 link their full source in [`code/`](code/). Set up a project once,
 as chapter 2 describes, and paste a chapter's file into `src/main.rs`:
 
 ```bash
@@ -95,9 +95,9 @@ to fifty times slower, and chapter 13.8 is a list of people who forgot.
 
 ## What is not here
 
-Training a convolutional network, reinforcement learning, encoder-decoder
-models, multi-GPU and distributed training. The library has the first two, but
-no chapter teaches them yet; the rest are not implemented.
+The course focuses on single-device training. See the [Spark guide](../spark/MULTI_GPU_RESULTS.md)
+for training on two CUDA devices. The course also skips convolutional training,
+reinforcement learning, encoder-decoder models and multi-machine training.
 
 The reference documentation is the source. Every public type carries the
 reasoning behind it, which is the part that does not fit in a tutorial.

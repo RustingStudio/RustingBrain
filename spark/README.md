@@ -12,7 +12,7 @@ rates, the 200M routing experiment and 500M validation results.
 
 This checkout contains the original `pretrain` CLI and a synchronous one- or two-GPU `curriculum` runner. Both use the local RustingBrain path. The model weights, training corpus and optimizer state stay outside Git.
 
-**[Launch commands and measured GPU results](MULTI_GPU_RESULTS.md)** cover synthetic smoke, private verification, a bounded pilot, full training, resume and evaluation. The [implementation brief](MULTI_GPU.md) describes the design goals.
+**[Launch commands and measured GPU results](MULTI_GPU_RESULTS.md)** cover synthetic smoke, private verification, a bounded pilot, full training, resume and evaluation.
 
 ## Smoke test
 

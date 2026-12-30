@@ -240,7 +240,7 @@ impl ImageDecoder {
                 let mut frames = vec![latent.clone()];
                 decoder.config.denormalize(&mut frames);
                 let mut image = decoder.decode(&frames)?.swap_remove(0);
-                // ponytail: Qwen-Image 2.1 decodes RGBA and the alpha plane is
+                // Qwen-Image 2.1 decodes RGBA and the alpha plane is
                 // dropped, since nothing downstream writes one; carry it
                 // through `FeatureMap` and the PNG writer if transparent
                 // output is wanted.
@@ -351,7 +351,7 @@ impl ImageDenoiser {
             Self::Unet(denoiser) => denoiser.set_unconditional(conditioning),
             // Z-Image-Turbo and FLUX 3 Klein are distilled to run without
             // guidance.
-            // ponytail: Qwen-Image 2.1 ships with its true CFG at 1.0, off,
+            // Qwen-Image 2.1 ships with its true CFG at 1.0, off,
             // so there is no second pass; add the unconditional text cache
             // to `qwen_image21` if negative prompts are wanted.
             Self::ZImage(_) | Self::Flux3(_) | Self::QwenImage21(_) => {}
@@ -1186,7 +1186,7 @@ impl ImagePipeline {
                         {
                             encoder_config.layers = encoder_config.layers.min(*deepest);
                         }
-                        // ponytail: Qwen-Image 2.1's encoder is quantized
+                        // Qwen-Image 2.1's encoder is quantized
                         // again on every load, about 7 GB of cache the disk
                         // this was built on had no room for beside the
                         // transformer's; add `qwen21` here when there is.
@@ -1437,7 +1437,7 @@ impl ImagePipeline {
             // card beside the denoiser and leaves it too little to render
             // 1024x1024 with, so the encoder goes up only if the denoiser
             // keeps a reserve.
-            // ponytail: one reserve for every model and image size, 2 GiB
+            // One reserve for every model and image size, 2 GiB
             // (a 1024x1024 Z-Image render was measured at 1.4 GiB)
             // unless `RB_ENCODER_RESERVE_MB` says otherwise; ask the denoiser
             // what its largest image needs if this ever guesses wrong.
@@ -1893,7 +1893,7 @@ impl ImagePipeline {
             visual.picture(image.height / 32, image.width / 32, tower.forward(image)?);
             ids.resize(chat.drop_rows + at + visual.rows.len(), pad);
 
-            // ponytail: every picture is opaque. diffusers reads an alpha
+            // Every picture is opaque. diffusers reads an alpha
             // channel here and shows the tower the picture over white; take
             // four channels when a caller has a transparent one.
             let mut frame = FeatureMap::new(4, image.height, image.width);
@@ -3580,8 +3580,7 @@ mod tests {
         let env = |name: &str| std::env::var(name).ok();
         let dir = std::path::PathBuf::from(env("RB_FLUX2_REF").expect("RB_FLUX2_REF"));
         let model = std::path::PathBuf::from(
-            env("RB_FLUX2_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/FLUX.2-klein-4B".into()),
+            env("RB_FLUX2_MODEL").unwrap_or_else(|| "models/FLUX.2-klein-4B".into()),
         );
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
@@ -3764,8 +3763,7 @@ mod tests {
         let env = |name: &str| std::env::var(name).ok();
         let dir = std::path::PathBuf::from(env("RB_FLUX2_REF").expect("RB_FLUX2_REF"));
         let model = std::path::PathBuf::from(
-            env("RB_FLUX2_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/FLUX.2-klein-4B".into()),
+            env("RB_FLUX2_MODEL").unwrap_or_else(|| "models/FLUX.2-klein-4B".into()),
         );
         let mut reference =
             crate::safetensors::SafeTensors::open(dir.join("flux2.safetensors")).unwrap();
@@ -3897,8 +3895,7 @@ mod tests {
             };
             let dir = std::path::PathBuf::from(env("RB_FLUX2_REF").expect("RB_FLUX2_REF"));
             let model = std::path::PathBuf::from(
-                env("RB_FLUX2_MODEL")
-                    .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/FLUX.2-klein-4B".into()),
+                env("RB_FLUX2_MODEL").unwrap_or_else(|| "models/FLUX.2-klein-4B".into()),
             );
             let settings: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
@@ -3975,8 +3972,7 @@ mod tests {
         let env = |name: &str| std::env::var(name).ok();
         let dir = std::path::PathBuf::from(env("RB_FLUX2_REF").expect("RB_FLUX2_REF"));
         let model = std::path::PathBuf::from(
-            env("RB_FLUX2_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/FLUX.2-klein-4B".into()),
+            env("RB_FLUX2_MODEL").unwrap_or_else(|| "models/FLUX.2-klein-4B".into()),
         );
         let mut reference =
             crate::safetensors::SafeTensors::open(dir.join("flux2.safetensors")).unwrap();

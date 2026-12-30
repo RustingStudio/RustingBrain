@@ -4,4 +4,4 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-rusting_brain = "0.1"
+rusting_brain = "6.2"

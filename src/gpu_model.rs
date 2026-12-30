@@ -582,7 +582,7 @@ fn fuse_forward(
     let value = project(&weights.value)?;
     let (query_normed, query_inverse_rms) = norm(&hidden, &weights.query_norm, weights.eps.0)?;
     let (key_normed, key_inverse_rms) = norm(&key, &weights.key_norm, weights.eps.1)?;
-    // ponytail: the gate is a host function of one score a row, so a fusion
+    // The gate is a host function of one score a row, so a fusion
     // reads back `rows` floats (and its backward as many); a device gate
     // kernel drops the two syncs if a profile shows them.
     let scale = 1.0 / (d_model as f32).sqrt();
@@ -1976,7 +1976,7 @@ impl Gpu<'_> {
     /// not one: a zeroed buffer of its own, which [`Gpu::join`] folds into the
     /// stream scaled. At one there is none, and the branch adds straight into
     /// the stream through its last GEMM's `beta` as it always has.
-    // ponytail: two extra kernels a branch while a layer warms up, none after.
+    // Two extra kernels a branch while a layer warms up, none after.
     // Thread the factor into that GEMM's alpha if a profile of the warmup
     // steps ever shows these.
     pub(crate) fn branch(
@@ -3682,7 +3682,7 @@ fn forward_routed(
             };
             let seen_count = seen.iter().filter(|&&a| a != 0).count();
             // The feed forwards run on the active rows gathered.
-            // ponytail: the mixers mask the inactive rows instead of compacting
+            // The mixers mask the inactive rows instead of compacting
             // them; compact GDN and window rows too if probe 1 shows the masked
             // rows cost more than 5% of the step.
             let compact = if active != flags {
@@ -3741,7 +3741,7 @@ fn forward_routed(
         } else {
             // Read-only rows still write into a carried state, each block
             // from their frozen stream; the outputs are dropped.
-            // ponytail: runs each whole block for its mixer's writes; a
+            // Runs each whole block for its mixer's writes; a
             // mixer-only write if a pass without active rows shows in a profile.
             if let Some(carry) = carry.as_deref_mut() {
                 for (offset, index) in (looping.start..loop_end).enumerate() {
@@ -4382,7 +4382,7 @@ fn forward_block(
 /// A gated delta layer's carried chunk: it starts from `states` and leaves
 /// each sequence's final recurrent state and convolution tail in them, as
 /// `GatedDeltaNet::forward_train_carried` does.
-// ponytail: the initial and final states (about 0.75 MiB a sequence at the
+// The initial and final states (about 0.75 MiB a sequence at the
 // Kaze shape) and the conv tail rows still cross PCIe once per layer and
 // chunk; keep them on the device if a profile shows it.
 fn gated_delta_carried(
@@ -4503,7 +4503,7 @@ fn forward_mixer(
         Mixer::GatedDelta(layer) => {
             let gdn = gated_delta_gpu(gpu)?;
             let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
-            // ponytail: one FP32 copy of the normed input per layer, widened
+            // One FP32 copy of the normed input per layer, widened
             // from BF16 under mixed precision, because the layer's kernels
             // are FP32 only; BF16 kernels if a profile ever shows the casts.
             let input = gpu.widened(attention_normed, rows * weights.d_model)?;
@@ -4792,7 +4792,7 @@ fn forward_attention(
 /// its log-sum-exp, the chunk's merged heads and the joined layout.
 ///
 /// [`KvCache`]: crate::attention::KvCache
-// ponytail: the history goes up and the chunk's keys come down once per
+// The history goes up and the chunk's keys come down once per
 // layer and chunk; keep the caches on the device if a profile shows it.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn attend_carried(
@@ -5301,7 +5301,7 @@ thread_local! {
 /// and no adapters, and few rows per expert. Anything else keeps the
 /// per-expert GEMMs.
 ///
-/// ponytail: the row limit is two `bench_kaze` points on the 3060
+/// The row limit is two `bench_kaze` points on the 3060
 /// (`docs/baseline.md`): grouped wins 3% at 256 rows an expert (1 x 1024)
 /// and loses 3% at 2048 (4 x 2048), where launches are cheap next to the
 /// GEMMs and the BF16 result's extra widening pass shows. Re-measure on a
@@ -5395,7 +5395,7 @@ fn forward_moe(
 
     // The one deliberate round trip: cuBLAS needs each expert's token count on
     // the host to shape its GEMM, grouped or not.
-    // ponytail: one download per routed layer stays; a device-side tile list
+    // One download per routed layer stays; a device-side tile list
     // and a hand-written grouped GEMM (RustingStrata's prefill) would drop it
     // if the profile shows the sync matters on a faster card.
     let assigned = gpu.download_signed(&expert_of)?;
@@ -6739,7 +6739,7 @@ pub(crate) fn decode(
     let routed = model.config.mor.is_some() || memory.is_some();
     let steps = rows / sequences;
     if routed && steps > 1 {
-        // ponytail: a routed or memory prompt runs one position at a time, so
+        // A routed or memory prompt runs one position at a time, so
         // a token that leaves a loop runs none of its later blocks and the
         // per-layer flags stay exact; batch the positions and compact the
         // active rows if prefill time shows up.
@@ -6898,7 +6898,7 @@ pub(crate) fn decode(
 /// take it, as the host decoder does. A pass no token takes runs no block;
 /// under `Hidden` a looped layer flags the skipped rows off in its own flags,
 /// under `Visible` they are read-only: their mixers write from the pass input.
-// ponytail: BatchDecoder masks instead of skipping; compact the rows if batched serving is ever measured.
+// BatchDecoder masks instead of skipping; compact the rows if batched serving is ever measured.
 #[allow(clippy::too_many_arguments)]
 fn decode_routed_blocks(
     gpu: &Gpu<'_>,
@@ -7007,7 +7007,7 @@ fn decode_routed_blocks(
         if active.contains(&true) {
             let active_valid = gpu.upload_flags(&flags)?;
             let mut output = gpu.upload(&host.data)?;
-            // ponytail: read-only rows beside active ones run the whole block,
+            // Read-only rows beside active ones run the whole block,
             // masked as the batched decoder masks; compact them if batched
             // serving is ever measured.
             let frozen = Frozen::new(gpu, &output, &read_only, d_model)?;
@@ -7818,7 +7818,7 @@ fn decode_mixer(
     // dividing the row by `sequences` rotates row `r` as its position.
     let tables = gpu.rope_tables(&attention.rope)?;
     let half = head_dim / 2;
-    // ponytail: a write still projects the queries, packed with the keys
+    // A write still projects the queries, packed with the keys
     // and values; split the pack if write-only decode time shows it.
     let rotated: &[_] = if write_only {
         &[(kv_heads, key_base)]
@@ -8297,7 +8297,7 @@ fn decode_mla(
         }
     }
     // A read-only row of a routed pass writes its key and is no query.
-    // ponytail: still projects the queries it drops, one packed GEMM with
+    // Still projects the queries it drops, one packed GEMM with
     // the rope key; split the pack if write steps show up in a profile.
     if write_only {
         return Ok(());
@@ -8790,7 +8790,7 @@ fn backward_mixer(
             Ok(grad_input)
         }
         (Mixer::Mla(mla), MixerCache::Mla(mixer)) => {
-            // ponytail: one small download per MLA layer for the latent norm's
+            // One small download per MLA layer for the latent norm's
             // scale gradient; give it a slot in `grad_norms` if it shows up.
             let mut grad_norm = gpu.zeros(mla.config().kv_rank)?;
             let grad_input = crate::gpu_mla::backward(
@@ -9364,7 +9364,7 @@ fn backward_moe(
         } else {
             gpu.uninit(routed * width)?
         };
-        // ponytail: the weight gradients stay one GEMM per expert. cuBLAS's
+        // The weight gradients stay one GEMM per expert. cuBLAS's
         // grouped entry point only takes BF16 results, and a BF16 gradient
         // would round every step's update; a tile-list kernel with FP32
         // accumulation into each expert's gradient would group them too.
@@ -10622,7 +10622,7 @@ mod tests {
         cpu.accumulate_step(&batch).unwrap();
         gpu.accumulate_step(&batch).unwrap();
         let (host, device) = (cpu.grad_norm().unwrap(), gpu.grad_norm().unwrap());
-        // ponytail: 15% because the toy layer's gradient moves 2.3% from
+        // 15% because the toy layer's gradient moves 2.3% from
         // rounding the embedding alone; tighten with a wider model if this
         // ever hides a real BF16 regression.
         assert!(

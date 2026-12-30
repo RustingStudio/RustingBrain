@@ -1,10 +1,18 @@
 # Changelog
 
-## Unreleased
+## 6.2.0
 
+- Add [synchronous training](spark/MULTI_GPU_RESULTS.md) on one or two CUDA
+  devices for the 200M Spark curriculum. The library exposes gradient
+  exchange through `multi_gpu` with optional `nccl` support.
+- Add the [500M CUDA trainer](spark/FIT500.md) with grouped document
+  fragments, adaptive activation checkpointing and resumable training.
+- Add [single- and dual-GPU 500M benchmarks](spark/SPARK500_BENCH.md).
+  The optional FP8 path targets one SM 12.0 GPU.
+- Refresh the tutorials for the 6.x API and use portable model and
+  dataset paths in examples and optional reference tests.
 - Add a [Spark training comparison](spark/FRAMEWORKS.md) for RustingBrain,
   TensorFlow and PyTorch with shared weights, trial timings and per-step losses.
-
 - Document [Spark pretraining throughput](docs/spark-training.md) from 10M
   to 500M on one RTX 3060. Add `scripts/spark_rates.py` to summarize
   training logs across restarts.

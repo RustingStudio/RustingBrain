@@ -333,7 +333,7 @@ impl TextEncoder {
     /// The states after the last layer, with no final norm, of a prompt that
     /// holds a picture: `ids` with `visual` standing in for its image tokens.
     ///
-    /// ponytail: host only. Qwen-Image 2.1 keeps its encoder off the card,
+    /// Host only. Qwen-Image 2.1 keeps its encoder off the card,
     /// which the denoiser fills; teach `cuda_text_encoder` the three-axis
     /// positions and the deepstack sums if an edit model's encoder ever fits.
     pub fn forward_visual(&self, ids: &[u32], visual: &Visual) -> Result<Matrix, NetworkError> {
@@ -545,7 +545,7 @@ impl Visual {
 
     /// The rotary table of a prompt of `tokens` rows.
     ///
-    /// ponytail: Qwen3-VL's interleaving for `mrope_section` `[24, 20, 20]`,
+    /// Qwen3-VL's interleaving for `mrope_section` `[24, 20, 20]`,
     /// the only layout this has met: of the first 60 pairs every third turns
     /// with the height and the one after with the width, and the rest turn
     /// with the time. Read `rope_scaling.mrope_section` if another turns up.

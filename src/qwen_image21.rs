@@ -667,7 +667,7 @@ extern "C" __global__ void narrow_cols(void*out,const float*x,int rows,int strid
             };
             self.attend(gpu, &queries, &keys, &mut merged, shape)?;
             drop(queries);
-            // ponytail: a picture's rows are attended twice, causally above
+            // A picture's rows are attended twice, causally above
             // and here without the mask over the keys up to the picture's
             // end, once per conditioning; hand the kernel a query offset if
             // that pass ever shows.
@@ -832,8 +832,7 @@ mod tests {
     #[ignore = "needs Qwen-Image 2.1 and a CUDA device"]
     fn qwen_image21_renders() {
         let env = |name: &str| std::env::var(name).ok();
-        let model = env("RB_QWEN_IMAGE_MODEL")
-            .unwrap_or_else(|| "/home/vasylt/models/Qwen-Image-2.1".into());
+        let model = env("RB_QWEN_IMAGE_MODEL").unwrap_or_else(|| "models/Qwen-Image-2.1".into());
         let prompt = env("RB_QWEN_IMAGE_PROMPT")
             .unwrap_or_else(|| "a lighthouse on a rocky coast in fog".into());
         let number = |name: &str, default: u64| env(name).map_or(default, |v| v.parse().unwrap());

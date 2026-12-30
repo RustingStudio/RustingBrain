@@ -1287,7 +1287,7 @@ impl DeviceParam {
     /// and momentum are negated here, which Newton-Schulz, an odd polynomial,
     /// carries through to a negated `X`.
     ///
-    /// ponytail: allocates its work buffers every step and reads the norm back
+    /// Allocates its work buffers every step and reads the norm back
     /// to the host (one sync per hidden matrix); pool them and keep the norm on
     /// the device if 6.5 shows the overhead matters.
     fn muon_step(

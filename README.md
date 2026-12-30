@@ -8,7 +8,14 @@ from a two-layer XOR network to training SparkV1.2 500M on one RTX 3060.
 The CPU and CUDA paths need no Python or C++ build step. The CUDA
 kernels are compiled at startup by NVRTC and the rest is Rust.
 
-## New in 6.1
+## New in 6.2
+
+The [Spark 200M trainer](spark/MULTI_GPU_RESULTS.md) can synchronize
+updates across two CUDA devices on one machine. The 500M trainer groups
+documents by length to reduce GPU batches. The [500M benchmark](spark/SPARK500_BENCH.md)
+also supports a second GPU and experimental single-device FP8 kernels.
+
+## Language models
 
 Language models can combine Gated DeltaNet, multi-head latent attention
 and local attention in one decoder. The trainer also supports shared blocks
@@ -93,6 +100,8 @@ Single GPU, one architecture family. Other shapes are in
 - **Interop**: ONNX import and export, Hugging Face tokenizers and checkpoints.
 
 ## Install
+
+Use Rust 1.88 or newer. Choose one of the following commands.
 
 ```bash
 cargo add rusting_brain                    # CPU only
@@ -185,6 +194,8 @@ cargo run --release --features cuda --example bench_train_step -- 4 1024 cuda
 The rest are in [examples/](examples).
 
 ## Roadmap and testing
+
+See [Contributing](CONTRIBUTING.md) for local checks and benchmark reporting.
 
 The Spark 200M curriculum trainer supports one or two CUDA devices on
 one machine. The 500M training run uses one GPU. The

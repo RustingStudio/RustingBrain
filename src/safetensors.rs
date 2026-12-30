@@ -761,7 +761,7 @@ impl ShardedSafeTensors {
         if !self.deltas.is_empty() {
             return;
         }
-        // ponytail: not truncated, so two loads writing the same records at
+        // Not truncated, so two loads writing the same records at
         // once write the same bytes and neither sees a hole. Two loads with
         // different `RB_Q8_GROUP` at once still interleave; lock the file
         // (`File::try_lock`) once `rust-version` reaches 1.89.

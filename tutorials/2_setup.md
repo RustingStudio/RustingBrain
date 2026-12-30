@@ -76,7 +76,7 @@ That edits `Cargo.toml` for you. Open it and you'll see:
 
 ```toml
 [dependencies]
-rusting_brain = "0.1"
+rusting_brain = "6.2"
 ```
 
 That's the install. That was the whole install.
@@ -219,7 +219,7 @@ Both are off by default, which is why the basic install is so small.
 | `linker 'cc' not found` (Linux) | `sudo apt install build-essential` (Debian/Ubuntu) or `sudo pacman -S base-devel` (Arch) |
 | `link.exe not found` (Windows) | Install "Desktop development with C++" from the Visual Studio Installer. |
 | Compile is very slow the first time | Normal. It's compiling dependencies once. Subsequent builds are cached. |
-| `cargo add` doesn't exist | Old cargo. `rustup update`, or add `rusting_brain = "0.1"` to `Cargo.toml` by hand. |
+| `cargo add` doesn't exist | Old cargo. `rustup update`, or add `rusting_brain = "6.2"` to `Cargo.toml` by hand. |
 
 For anything else, chapter 13 is a full troubleshooting reference.
 

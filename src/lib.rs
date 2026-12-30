@@ -1,8 +1,8 @@
-//! A deep-learning library in Rust, from a two-layer XOR network up to a
-//! 300M-parameter transformer language model.
+//! Deep learning in Rust for CPU and CUDA, from a two-layer XOR network to
+//! [Spark language models](https://github.com/RustingStudio/RustingBrain/tree/main/spark)
+//! with up to 500M core parameters.
 //!
-//! There are two model types, and they share the matrix, optimizer, and
-//! serialization code underneath:
+//! Two training APIs share matrix operations, optimizers and serialization:
 //!
 //! - [`Network`] — a dense feed-forward network for tabular regression and
 //!   classification. Built with [`Network::builder`], trained with
@@ -237,8 +237,10 @@ fn build_names_the_checkout() {
     let head = std::process::Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .output()
-        .unwrap();
-    let head = String::from_utf8(head.stdout).unwrap();
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_else(|| "unknown".into());
     assert_eq!(
         BUILD,
         format!("{} ({})", env!("CARGO_PKG_VERSION"), head.trim())

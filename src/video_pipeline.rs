@@ -1190,8 +1190,7 @@ mod tests {
             return;
         }
         let model = PathBuf::from(
-            std::env::var("RB_WAN_MODEL")
-                .unwrap_or_else(|_| "/mnt/ollama/RustingFrameModels/Wan2.2-TI2V-5B".into()),
+            std::env::var("RB_WAN_MODEL").unwrap_or_else(|_| "models/Wan2.2-TI2V-5B".into()),
         );
         let mut pipeline = VideoPipeline::load(&model).unwrap();
         pipeline.encoder = None;
@@ -1255,12 +1254,12 @@ mod tests {
             return;
         }
         let model = PathBuf::from(
-            std::env::var("RB_WAN_MODEL")
-                .unwrap_or_else(|_| "/mnt/ollama/RustingFrameModels/Wan2.2-TI2V-5B".into()),
+            std::env::var("RB_WAN_MODEL").unwrap_or_else(|_| "models/Wan2.2-TI2V-5B".into()),
         );
-        let fast = PathBuf::from(std::env::var("RB_FASTWAN").unwrap_or_else(|_| {
-            "/mnt/ollama/RustingFrameModels/FastWan2.2-TI2V-5B-FullAttn-Diffusers".into()
-        }));
+        let fast = PathBuf::from(
+            std::env::var("RB_FASTWAN")
+                .unwrap_or_else(|_| "models/FastWan2.2-TI2V-5B-FullAttn-Diffusers".into()),
+        );
         let dir = PathBuf::from("/tmp/ws5");
         std::fs::create_dir_all(&dir).unwrap();
         let mut pipeline = VideoPipeline::load(&model).unwrap();
@@ -1359,10 +1358,8 @@ mod tests {
             eprintln!("skipped: needs RB_WAN_CUDA=1 and RB_WS3_IMAGE");
             return;
         };
-        let model = PathBuf::from(
-            env("RB_WAN_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/Wan2.2-TI2V-5B".into()),
-        );
+        let model =
+            PathBuf::from(env("RB_WAN_MODEL").unwrap_or_else(|| "models/Wan2.2-TI2V-5B".into()));
         let frames: usize = env("RB_WS3_FRAMES").map_or(17, |v| v.parse().unwrap());
         let runs: usize = env("RB_WS3_RUNS").map_or(1, |v| v.parse().unwrap());
         let dir = PathBuf::from("/tmp/ws3");
@@ -1528,10 +1525,8 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        let model = PathBuf::from(
-            env("RB_WAN_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/Wan2.2-TI2V-5B".into()),
-        );
+        let model =
+            PathBuf::from(env("RB_WAN_MODEL").unwrap_or_else(|| "models/Wan2.2-TI2V-5B".into()));
         let size = env("RB_WS9D_SIZE").unwrap_or_else(|| "352x640x121".into());
         let mut reference =
             crate::safetensors::SafeTensors::open(dir.join(format!("ti2v_{size}.safetensors")))
@@ -1643,10 +1638,8 @@ mod tests {
         use std::time::Instant;
         let env = |name: &str| std::env::var(name).ok();
         let dir = PathBuf::from(env("RB_WAN_REF").expect("RB_WAN_REF"));
-        let model = PathBuf::from(
-            env("RB_WAN_MODEL")
-                .unwrap_or_else(|| "/mnt/ollama/RustingFrameModels/Wan2.2-TI2V-5B".into()),
-        );
+        let model =
+            PathBuf::from(env("RB_WAN_MODEL").unwrap_or_else(|| "models/Wan2.2-TI2V-5B".into()));
         let cuda = env("RB_WAN_CUDA").as_deref() == Some("1");
         let meta = read_json(&dir.join("reference.json")).unwrap();
         let prompts = &meta["w4"]["prompts"];

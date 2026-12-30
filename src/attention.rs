@@ -145,7 +145,7 @@ impl KvCache {
     }
 
     /// Drops every entry but those of the latest `positions` positions.
-    // ponytail: shifts the buffer down each step, O(window) a token; a ring
+    // Shifts the buffer down each step, O(window) a token; a ring
     // buffer if decode with a long window shows up in a profile.
     fn keep_last(&mut self, positions: usize) {
         self.keep = positions;
@@ -537,7 +537,7 @@ impl MultiHeadAttention {
     /// chunk's keys, as [`forward_cached`](Self::forward_cached) would. An
     /// invalid row is neither a query nor a key (a hole). The history is a
     /// constant: [`backward`](Self::backward) sends it no gradient.
-    // ponytail: per-row loops over the history, not `sgemm`; the host is the
+    // Per-row loops over the history, not `sgemm`; the host is the
     // reference here, a device carry is what a long run wants.
     pub(crate) fn forward_train_carried(
         &self,

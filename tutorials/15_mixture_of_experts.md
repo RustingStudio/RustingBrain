@@ -6,6 +6,8 @@
 
 **Full code:** [`code/15_mixture_of_experts.rs`](code/15_mixture_of_experts.rs)
 
+The example uses `StdRng` to generate inputs. Run `cargo add rand@0.8` in your project first.
+
 Chapter 14's model ran every parameter for every token. A 300M-parameter model
 did 300M parameters' worth of arithmetic per token, and a 3B one did ten times
 that. Capacity and cost move together, which is a problem when you have one
@@ -19,7 +21,7 @@ networks and runs two of them per token.
   <img src="figures/experts_light.svg" alt="A dense layer runs one big network; a mixture of experts routes each token to two of eight">
 </picture>
 
-Same latency per token, several times the parameters.
+The model can store more parameters while keeping the number of active experts fixed. Routing and memory access still affect latency.
 
 ---
 
@@ -289,7 +291,7 @@ Second, it shows what the routing statistics look like in both states. A bare
 cache with the routing in it and `TransformerLm` does not expose one:
 
 ```rust
-let (_output, cache) = layer.forward_train(&tokens, Layout::default())?;
+let (_output, cache) = layer.forward_train(&tokens, Layout::default(), 0)?;
 
 for (expert, share) in cache.load_fractions().iter().enumerate() {
     println!("expert {expert}: {:>5.1}%", share * 100.0);

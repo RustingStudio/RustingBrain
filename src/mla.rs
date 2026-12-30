@@ -485,7 +485,7 @@ impl Mla {
     /// tokens only. Old keys are never expanded: each head's content query is
     /// pulled back through `W_UK` onto the latent, and the attention-weighted
     /// latent is pushed through `W_UV` afterwards.
-    // ponytail: reads the host weights and ignores LoRA adapters on key_up and
+    // Reads the host weights and ignores LoRA adapters on key_up and
     // value_up; merge adapters before decoding with them.
     pub fn forward_cached(
         &self,

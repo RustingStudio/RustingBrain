@@ -16,3 +16,18 @@ lm.vocab
 
 # Drafts of posts about the library
 .posts/
+
+# Python benchmark and tutorial tools
+__pycache__/
+*.py[cod]
+.venv*/
+.ruff_cache/
+
+# Local weights, datasets and optional reference fixtures
+/models/
+/data/
+/tests/fixtures/yolo
+/tests/fixtures/wan
+/tutorials/code/10_full_project/target/
+/tutorials/code/10_full_project/Cargo.lock
+/tutorials/code/10_full_project/churn_model.*

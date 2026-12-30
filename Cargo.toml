@@ -1,9 +1,10 @@
 [package]
 name = "rusting_brain"
-version = "6.1.0"
+version = "6.2.0"
 edition = "2024"
 description = "Deep learning in Rust for language models, image generation and neural network training on CPU and CUDA"
 readme = "README.md"
+exclude = ["/.cargo", "/.github", "/.gitignore", "/.posts", "/spark"]
 license-file = "LICENSE.md"
 rust-version = "1.88"
 documentation = "https://docs.rs/rusting_brain"

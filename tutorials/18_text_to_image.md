@@ -39,7 +39,7 @@ Build with the `images` feature, which writes PNGs, and with `cuda` if you
 have an NVIDIA card:
 
 ```toml
-rusting_brain = { version = "3", features = ["images", "cuda"] }
+rusting_brain = { version = "6.2", features = ["images", "cuda"] }
 ```
 
 ## 18.2 Load
