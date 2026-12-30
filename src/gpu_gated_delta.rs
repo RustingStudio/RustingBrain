@@ -2187,12 +2187,16 @@ mod tests {
             return;
         };
         let gdn = Gdn::new(&context).unwrap();
-        // The last case exercises the full-chunk SM 12.0 specialization
-        // with both live and masked rows in the final chunk.
+        // Include a whole chunk, a one-row tail, a nearly full tail,
+        // and a sequence shorter than one chunk. The second sequence
+        // always has padding, including a completely masked tail at 129.
         for (conv_size, n_heads, key_dim, value_dim, seq_len) in [
             (4, 2, 8, 12, 150),
             (0, 2, 8, 12, 150),
             (4, 10, 64, 128, 128),
+            (4, 10, 64, 128, 129),
+            (4, 10, 64, 128, 127),
+            (4, 10, 64, 128, 35),
         ] {
             let config = GatedDeltaConfig {
                 n_heads,

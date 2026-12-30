@@ -354,11 +354,10 @@ extern "C" __global__ void gdn_chunk_prepare(float*u,float*w,float*m,float*cum_o
     [&](int t,int c,float x){w[(size_t)b*C*dk+t*dk+c]=x;});
 }
 
-// On SM 12.0, specialize the full-chunk Spark shape in the three recurrent
-// kernels. This lets NVRTC fold dynamic tile/stride arithmetic and tail
-// predicates in gdn_mm. Keep the same reduction order and three TF32 terms.
-// A partial final chunk, different head shape, or other SM takes the general
-// path. The sequence length and number of sequences are still dynamic.
+// On SM 12.0, specialize every complete 64-row Spark chunk, even in a
+// ragged sequence. Feed the exact count to the final partial chunk. The
+// scans share the live state across that boundary in opposite directions.
+// Keep the original three TF32 terms and K order throughout.
 //
 // The scan over chunks, first to last, inside one launch. Every value column
 // a of the state S [dv, dk] evolves on its own (the write uses k, beta and
@@ -384,8 +383,8 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(float*o,float*states,const f
   const float*s0=states+(size_t)s*(chunks+1)*dv*dk+(size_t)a0*dk;
   for(int idx=tid;idx<T*ld;idx+=nt){int j=idx/ld,c=idx%ld;S[idx]=(j<ta&&c<dk)?s0[j*dk+c]:0.f;}
   __syncthreads();
-  for(int chunk=0;chunk<chunks;chunk++){
-    int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C);size_t b=(size_t)s*chunks+chunk;
+  auto step=[&](int chunk,int count){
+    int row0=seq*seq_len+chunk*C;size_t b=(size_t)s*chunks+chunk;
     const float*U=u+b*C*dv,*W=w+b*C*dk,*M=m+b*C*C,*cum=cum_in+b*C;
     float*s1=states+((size_t)s*(chunks+1)+chunk+1)*dv*dk+(size_t)a0*dk;
     float cl=cum[count-1];
@@ -405,13 +404,20 @@ __device__ __forceinline__ void gdn_chunk_scan_impl(float*o,float*states,const f
     gdn_mm(ta,dk,count,[&](int j,int t){return D[t*T+j]*e[t];},[&](int t,int c){return K[(size_t)t*qk+c];},
       [&](int j,int c,float x){x+=gl*S[j*ld+c];S[j*ld+c]=x;s1[j*dk+c]=x;});
     __syncthreads();
+  };
+  if(Full){
+    int complete=seq_len/64,tail=seq_len%64;
+    for(int chunk=0;chunk<complete;chunk++)step(chunk,64);
+    if(tail)step(complete,tail);
+  }else{
+    for(int chunk=0;chunk<chunks;chunk++)step(chunk,min(C,seq_len-chunk*C));
   }
 }
 extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,const float*w,
     const float*m,const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,
     int seq_len,int C,int chunks,int T){
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0&&T==16){
+  if(heads==10&&dk==64&&dv==128&&C==64&&T==16){
     gdn_chunk_scan_impl<true>(o,states,u,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
     return;
   }
@@ -437,8 +443,8 @@ __device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*g
   float*GS=sh,*GS2=GS+T*ld,*GD=GS2+T*ld,*gam=GD+C*T,*e=gam+C;
   for(int idx=tid;idx<T*ld;idx+=nt)GS[idx]=0.f;
   __syncthreads();
-  for(int chunk=chunks-1;chunk>=0;chunk--){
-    int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C),last=count-1;size_t b=(size_t)s*chunks+chunk;
+  auto step=[&](int chunk,int count){
+    int row0=seq*seq_len+chunk*C;int last=count-1;size_t b=(size_t)s*chunks+chunk;
     const float*W=w+b*C*dk,*M=m+b*C*C,*cm=cum_in+b*C;
     float*out=dstate+b*dv*dk+(size_t)a0*dk;
     for(int idx=tid;idx<ta*dk;idx+=nt)out[idx]=GS[(idx/dk)*ld+idx%dk];
@@ -458,13 +464,20 @@ __device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*g
 #undef GOJ
     __syncthreads();
     float*swap=GS;GS=GS2;GS2=swap;
+  };
+  if(Full){
+    int complete=seq_len/64,tail=seq_len%64;
+    if(tail)step(complete,tail);
+    for(int chunk=complete-1;chunk>=0;chunk--)step(chunk,64);
+  }else{
+    for(int chunk=chunks-1;chunk>=0;chunk--)step(chunk,min(C,seq_len-chunk*C));
   }
 }
 extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const float*w,const float*m,
     const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,int seq_len,
     int C,int chunks,int T){
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0&&T==16){
+  if(heads==10&&dk==64&&dv==128&&C==64&&T==16){
     gdn_chunk_dstate_impl<true>(dstate,go,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
     return;
   }
@@ -484,7 +497,7 @@ template<bool Full>
 __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*gv,int ldgv,int gvoff,
     float*gbeta,float*glog,float*scratch,const float*dstate,const float*go,const float*u,const float*w,const float*m,
     const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
-    const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
+    const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items,bool tails){
   if(Full){heads=10;dk=64;dv=128;C=64;}
   extern __shared__ float sh[];
   float*cum=sh,*bt=cum+C,*gam=bt+C,*e=gam+C,*gg=e+C,*gb=gg+C,*gc=gb+C;
@@ -492,8 +505,11 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
   size_t per=3*(size_t)C*C+2*(size_t)C*dv+(size_t)C*max(dv,dk)+2*(size_t)C*dk;
   float*N=scratch+(size_t)blockIdx.x*per,*GM=N+C*C,*GN=GM+C*C,*D=GN+C*C,*GD=D+C*max(dv,dk),*RU=GD+C*dv,
     *GW=RU+C*dv,*GP=GW+C*dk;
+  // Backward reads saved states and processes independent chunks. A
+  // compact index over each prefix leaves the physical state stride intact.
+  int stride=Full?seq_len/64:chunks;
   for(int item=blockIdx.x;item<items;item+=gridDim.x){
-    int s=item/chunks,chunk=item%chunks,h=s%heads,seq=s/heads;
+    int s=tails?item:item/stride,chunk=tails?chunks-1:item%stride,h=s%heads,seq=s/heads;
     int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C),last=count-1;
     size_t b=(size_t)s*chunks+chunk;
     const float*S0=states+((size_t)s*(chunks+1)+chunk)*dv*dk,*U=u+b*C*dv,*W=w+b*C*dk,*M=m+b*C*C,
@@ -597,13 +613,17 @@ extern "C" __global__ void gdn_chunk_backward(float*gq,float*gk,float*gv,int ldg
     float*gbeta,float*glog,float*scratch,const float*dstate,const float*go,const float*u,const float*w,const float*m,
     const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
     const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
+  bool tails=false;
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len%64==0){
-    gdn_chunk_backward_impl<true>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,items);
-    return;
+  if(heads==10&&dk==64&&dv==128&&C==64&&seq_len>=64){
+    int pairs=items/chunks;
+    gdn_chunk_backward_impl<true>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,pairs*(seq_len/64),false);
+    if(seq_len%64==0)return;
+    items=pairs;
+    tails=true;
   }
 #endif
-  gdn_chunk_backward_impl<false>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,items);
+  gdn_chunk_backward_impl<false>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,items,tails);
 }
 "#;
 
