@@ -736,6 +736,18 @@ impl<'a> Gdn<'a> {
         Ok((u, w, m, cum))
     }
 
+    // Keep host scratch, grid sizing and the specialized scan kernels in
+    // agreement. All other shapes and devices keep the generic value tile.
+    fn value_tile(&self, shape: ChunkShape) -> usize {
+        if self.kernels.sm120
+            && (shape.heads, shape.key_dim, shape.value_dim, shape.chunk) == (10, 64, 128, 64)
+        {
+            32
+        } else {
+            VALUE_TILE.min(shape.value_dim)
+        }
+    }
+
     /// `(o, states)`: the scan over chunks, first to last.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunk_scan(
@@ -771,7 +783,7 @@ impl<'a> Gdn<'a> {
                     .map_err(cuda_err("host to device copy"))?;
             }
         }
-        let tile = VALUE_TILE.min(dv);
+        let tile = self.value_tile(shape);
         let tiles = dv.div_ceil(tile);
         let dims = [heads, dk, dv, shape.seq_len, c, chunks, tile].map(|v| v as i32);
         unsafe {
@@ -945,7 +957,7 @@ impl<'a> Gdn<'a> {
         let per = 3 * c * c + 2 * c * dv + c * dv.max(dk) + 2 * c * dk;
         let mut scratch = self.gpu.uninit(grid * per)?;
         let mut dstate = self.gpu.uninit(items * dv * dk)?;
-        let tile = VALUE_TILE.min(dv);
+        let tile = self.value_tile(shape);
         let dims = [heads, dk, dv, shape.seq_len, c, chunks].map(|v| v as i32);
         unsafe {
             let _dstate = crate::gpu_transformer::fp8_profile::section(
