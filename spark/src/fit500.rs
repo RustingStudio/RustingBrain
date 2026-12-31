@@ -1,6 +1,6 @@
 //! The real trainer and the synthetic probe share one global optimizer update.
 use crate::{
-    spark500::{Execution, checkpoint_count, groups_with_limit},
+    spark500::{DEFAULT_GROUP_OVERHEAD, Execution, checkpoint_count, groups_with_overhead},
     training::{self, gather_memory},
 };
 use anyhow::{Result, ensure};
@@ -25,6 +25,10 @@ pub struct Tuning {
     /// Cap the padded rows per grouped batch (default 1536). Never split a fragment.
     #[arg(long, value_parser=clap::value_parser!(u32).range(256..=8192))]
     pub group_rows: Option<u32>,
+    /// Cost of launching one grouped batch, in padded rows (default 145).
+    /// Larger values favor fewer groups and can change routing thresholds.
+    #[arg(long, value_parser=clap::value_parser!(u32).range(0..=8192))]
+    pub group_overhead: Option<u32>,
     /// Fixed number of checkpointed blocks instead of the adaptive 2K policy.
     #[arg(long, value_parser=clap::value_parser!(u32).range(0..=24))]
     pub group_checkpoints: Option<u32>,
@@ -68,7 +72,24 @@ pub fn update(
     let mut total = 0.;
     let mut used = 0;
     let tuning = tuning.for_update(docs, mode);
-    let batches = groups_with_limit(docs, mode, tuning.group_rows.unwrap_or(1536) as usize);
+    let batches = groups_with_overhead(
+        docs,
+        mode,
+        tuning.group_rows.unwrap_or(1536) as usize,
+        tuning
+            .group_overhead
+            .map_or(DEFAULT_GROUP_OVERHEAD, |v| v as usize),
+    );
+    if trace {
+        for group in &batches {
+            eprintln!(
+                "fit_group step={} sequences={} width={}",
+                step + 1,
+                group.len(),
+                group[0].len()
+            );
+        }
+    }
     let mut processed_rows = 0;
     let mut fragments =
         rusting_brain::gpu_transformer::SparkFragments::new(model, tuning.reuse_weights);
@@ -125,12 +146,13 @@ pub fn update(
 
 #[test]
 fn tuning_keeps_long_windows_and_defaults() {
-    use crate::spark500::groups;
+    use crate::spark500::{groups, groups_with_limit};
     let docs = vec![vec![1; 1024], vec![2; 1024], vec![3; 731], vec![4; 369]];
     let mode = Execution::Grouped;
     let base = Tuning::default();
     let tuned = Tuning {
         group_rows: Some(2048),
+        group_overhead: Some(320),
         group_checkpoints: Some(0),
         reuse_weights: true,
     };
@@ -143,7 +165,13 @@ fn tuning_keeps_long_windows_and_defaults() {
     );
     assert_eq!(base.checkpoints(mode, 2048), 14);
     assert_eq!(tuned.for_update(&docs, mode).checkpoints(mode, 2048), 0);
+    assert_eq!(
+        tuned.for_update(&docs, Execution::Serial).group_overhead,
+        None
+    );
+    assert_eq!(tuned.for_update(&docs, mode).group_overhead, Some(320));
     for n in [4096, 8192] {
+        assert_eq!(tuned.for_update(&[vec![1; n]], mode).group_overhead, None);
         assert_eq!(
             tuned.for_update(&[vec![1; n]], mode).checkpoints(mode, n),
             24

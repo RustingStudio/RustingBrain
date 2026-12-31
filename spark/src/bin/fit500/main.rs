@@ -405,6 +405,15 @@ fn probes_require_a_checkpoint_and_positive_step_count() {
     let plain = parse(&[]).unwrap();
     assert!(plain.fp8.is_none() && !plain.tuning.reuse_weights);
     assert_eq!(plain.tuning.group_rows, None);
+    assert_eq!(plain.tuning.group_overhead, None);
+    assert_eq!(
+        parse(&["--group-overhead", "320"])
+            .unwrap()
+            .tuning
+            .group_overhead,
+        Some(320)
+    );
+    assert!(parse(&["--group-overhead", "8193"]).is_err());
     assert_eq!(plain.tuning.group_checkpoints, None);
     assert!(parse(&["--fp8", "int8"]).is_err());
     for mode in ["wide", "wgrad", "compact"] {

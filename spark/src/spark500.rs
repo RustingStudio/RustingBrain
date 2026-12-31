@@ -135,6 +135,19 @@ pub fn groups(docs: &[Vec<u32>], mode: Execution) -> Vec<Vec<&[u32]>> {
 /// Keep the same cost function and fragment order with a tunable row cap.
 /// An individual fragment is never split to satisfy the grouping limit.
 pub fn groups_with_limit(docs: &[Vec<u32>], mode: Execution, max_rows: usize) -> Vec<Vec<&[u32]>> {
+    groups_with_overhead(docs, mode, max_rows, DEFAULT_GROUP_OVERHEAD)
+}
+
+pub(crate) const DEFAULT_GROUP_OVERHEAD: usize = 145;
+
+/// Minimize padded rows plus the per-group overhead in equivalent rows.
+/// The row cap still takes precedence, except for an indivisible fragment.
+pub(crate) fn groups_with_overhead(
+    docs: &[Vec<u32>],
+    mode: Execution,
+    max_rows: usize,
+    overhead: usize,
+) -> Vec<Vec<&[u32]>> {
     let mut seq: Vec<_> = docs
         .iter()
         .filter(|x| x.len() > 1)
@@ -144,8 +157,6 @@ pub fn groups_with_limit(docs: &[Vec<u32>], mode: Execution, max_rows: usize) ->
         return seq.into_iter().map(|x| vec![x]).collect();
     }
     seq.sort_by_key(|x| std::cmp::Reverse(x.len()));
-    // Estimate a separate launch in equivalent padded token positions.
-    const LAUNCH_COST: usize = 145;
     let n = seq.len();
     let mut cost = vec![0; n + 1];
     let mut next = vec![0; n];
@@ -153,7 +164,7 @@ pub fn groups_with_limit(docs: &[Vec<u32>], mode: Execution, max_rows: usize) ->
         let width = seq[i].len();
         let limit = (max_rows / width).max(1).min(n - i);
         let (price, j) = (i + 1..=i + limit)
-            .map(|j| (LAUNCH_COST + width * (j - i) + cost[j], j))
+            .map(|j| (overhead + width * (j - i) + cost[j], j))
             .min()
             .unwrap();
         cost[i] = price;
@@ -179,6 +190,57 @@ pub fn checkpoint_count(mode: Execution, rows: usize) -> usize {
         1153..=1536 => 9,
         1537..=2048 => 14,
         _ => 24,
+    }
+}
+
+#[test]
+fn grouping_matches_exhaustive_partitions_and_preserves_targets() {
+    // All cuts of a small ragged workload, including equal widths and
+    // an indivisible oversized fragment. Distinct content pins stable order.
+    let docs: Vec<_> = [12, 2, 9, 1, 6, 9, 17, 5, 0, 3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| vec![i as u32; n])
+        .collect();
+    let mut expected: Vec<_> = docs
+        .iter()
+        .filter(|x| x.len() > 1)
+        .map(Vec::as_slice)
+        .collect();
+    expected.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    let targets = expected.iter().map(|x| x.len() - 1).sum::<usize>();
+    for cap in [1, 9, 16, 19, 45, 128] {
+        for overhead in [0, 1, 5, 11, 145, 320, 8192] {
+            let actual = groups_with_overhead(&docs, Execution::Grouped, cap, overhead);
+            let mut used = 0;
+            let mut cost = 0;
+            for batch in &actual {
+                let b = TokenBatch::new(batch).unwrap();
+                assert!(b.rows() <= cap || batch.len() == 1);
+                used += b.predicted();
+                cost += b.rows() + overhead;
+            }
+            assert_eq!(used, targets);
+            assert_eq!(actual.concat(), expected);
+            let best = (0..1 << (expected.len() - 1))
+                .filter_map(|cuts| {
+                    let (mut begin, mut price) = (0, 0);
+                    for i in 0..expected.len() {
+                        if i + 1 == expected.len() || cuts & (1 << i) != 0 {
+                            let rows = (i + 1 - begin) * expected[begin].len();
+                            if i != begin && rows > cap {
+                                return None;
+                            }
+                            price += rows + overhead;
+                            begin = i + 1;
+                        }
+                    }
+                    Some(price)
+                })
+                .min()
+                .unwrap();
+            assert_eq!(cost, best);
+        }
     }
 }
 
