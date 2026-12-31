@@ -1,0 +1,82 @@
+fit_group step=2 sequences=1 width=1718
+fit_group step=2 sequences=2 width=1348
+fit_group step=2 sequences=3 width=1021
+fit_group step=2 sequences=4 width=550
+fit_group step=2 sequences=6 width=420
+fit_group step=2 sequences=7 width=370
+fit_group step=2 sequences=5 width=244
+fit_group step=2 sequences=11 width=174
+fit_profile step=2 fragment_ms=1539.753 lookup_ms=33.177 optimizer_ms=48.661
+tile_work step=2 phase=flash_bwd width=174 heads=10 dim=128 sequences=66
+tile_work step=2 phase=flash_bwd width=174 heads=20 dim=64 sequences=110
+tile_work step=2 phase=flash_bwd width=244 heads=10 dim=128 sequences=30
+tile_work step=2 phase=flash_bwd width=244 heads=20 dim=64 sequences=50
+tile_work step=2 phase=flash_bwd width=370 heads=10 dim=128 sequences=42
+tile_work step=2 phase=flash_bwd width=370 heads=20 dim=64 sequences=70
+tile_work step=2 phase=flash_bwd width=420 heads=10 dim=128 sequences=36
+tile_work step=2 phase=flash_bwd width=420 heads=20 dim=64 sequences=60
+tile_work step=2 phase=flash_bwd width=550 heads=10 dim=128 sequences=24
+tile_work step=2 phase=flash_bwd width=550 heads=20 dim=64 sequences=40
+tile_work step=2 phase=flash_bwd width=1021 heads=10 dim=128 sequences=18
+tile_work step=2 phase=flash_bwd width=1021 heads=20 dim=64 sequences=30
+tile_work step=2 phase=flash_bwd width=1348 heads=10 dim=128 sequences=12
+tile_work step=2 phase=flash_bwd width=1348 heads=20 dim=64 sequences=20
+tile_work step=2 phase=flash_bwd width=1718 heads=10 dim=128 sequences=6
+tile_work step=2 phase=flash_bwd width=1718 heads=20 dim=64 sequences=10
+tile_work step=2 phase=flash_fwd width=174 heads=10 dim=128 sequences=66
+tile_work step=2 phase=flash_fwd width=174 heads=20 dim=64 sequences=110
+tile_work step=2 phase=flash_fwd width=244 heads=10 dim=128 sequences=30
+tile_work step=2 phase=flash_fwd width=244 heads=20 dim=64 sequences=50
+tile_work step=2 phase=flash_fwd width=370 heads=10 dim=128 sequences=42
+tile_work step=2 phase=flash_fwd width=370 heads=20 dim=64 sequences=70
+tile_work step=2 phase=flash_fwd width=420 heads=10 dim=128 sequences=36
+tile_work step=2 phase=flash_fwd width=420 heads=20 dim=64 sequences=60
+tile_work step=2 phase=flash_fwd width=550 heads=10 dim=128 sequences=24
+tile_work step=2 phase=flash_fwd width=550 heads=20 dim=64 sequences=40
+tile_work step=2 phase=flash_fwd width=1021 heads=10 dim=128 sequences=18
+tile_work step=2 phase=flash_fwd width=1021 heads=20 dim=64 sequences=30
+tile_work step=2 phase=flash_fwd width=1348 heads=10 dim=128 sequences=12
+tile_work step=2 phase=flash_fwd width=1348 heads=20 dim=64 sequences=20
+tile_work step=2 phase=flash_fwd width=1718 heads=10 dim=128 sequences=6
+tile_work step=2 phase=flash_fwd width=1718 heads=20 dim=64 sequences=10
+tile_work step=2 phase=gdn_chunk_bwd width=174 heads=10 dim=64 sequences=132
+tile_work step=2 phase=gdn_chunk_bwd width=244 heads=10 dim=64 sequences=60
+tile_work step=2 phase=gdn_chunk_bwd width=370 heads=10 dim=64 sequences=84
+tile_work step=2 phase=gdn_chunk_bwd width=420 heads=10 dim=64 sequences=72
+tile_work step=2 phase=gdn_chunk_bwd width=550 heads=10 dim=64 sequences=48
+tile_work step=2 phase=gdn_chunk_bwd width=1021 heads=10 dim=64 sequences=36
+tile_work step=2 phase=gdn_chunk_bwd width=1348 heads=10 dim=64 sequences=24
+tile_work step=2 phase=gdn_chunk_bwd width=1718 heads=10 dim=64 sequences=12
+tile_work step=2 phase=gdn_prepare width=174 heads=10 dim=64 sequences=132
+tile_work step=2 phase=gdn_prepare width=244 heads=10 dim=64 sequences=60
+tile_work step=2 phase=gdn_prepare width=370 heads=10 dim=64 sequences=84
+tile_work step=2 phase=gdn_prepare width=420 heads=10 dim=64 sequences=72
+tile_work step=2 phase=gdn_prepare width=550 heads=10 dim=64 sequences=48
+tile_work step=2 phase=gdn_prepare width=1021 heads=10 dim=64 sequences=36
+tile_work step=2 phase=gdn_prepare width=1348 heads=10 dim=64 sequences=24
+tile_work step=2 phase=gdn_prepare width=1718 heads=10 dim=64 sequences=12
+gemm_work step=2 type=bf16 calls=560 flops=2710091038720 logical_bytes=9121068032
+gemm_work step=2 type=bf16_cast calls=1424 flops=263063075840 logical_bytes=19400745392
+gemm_work step=2 type=fp8 calls=2464 flops=38296141824000 logical_bytes=73472997120
+gemm_work step=2 type=fp8_bf16_out calls=528 flops=14986281615360 logical_bytes=16732076032
+fp8_profile step=2 phase=attn_bwd calls=80 ms=112.99590
+fp8_profile step=2 phase=attn_fwd calls=80 ms=35.96330
+fp8_profile step=2 phase=backward calls=8 ms=1050.68072
+fp8_profile step=2 phase=ffn_bwd calls=224 ms=342.37926
+fp8_profile step=2 phase=ffn_fwd calls=224 ms=142.85507
+fp8_profile step=2 phase=forward calls=8 ms=424.88835
+fp8_profile step=2 phase=gdn_bwd calls=96 ms=390.17197
+fp8_profile step=2 phase=gdn_chunk_bwd calls=96 ms=181.27667
+fp8_profile step=2 phase=gdn_dstate calls=96 ms=56.90643
+fp8_profile step=2 phase=gdn_fwd calls=96 ms=153.65514
+fp8_profile step=2 phase=gdn_grad_add calls=96 ms=4.38518
+fp8_profile step=2 phase=gdn_prepare calls=96 ms=38.18093
+fp8_profile step=2 phase=gdn_project_bwd calls=576 ms=103.30122
+fp8_profile step=2 phase=gdn_project_fwd calls=672 ms=39.54470
+fp8_profile step=2 phase=gdn_scan calls=96 ms=36.93382
+fp8_profile step=2 phase=gdn_weights calls=10 ms=1.26160
+fp8_profile step=2 phase=lm_head calls=8 ms=56.29488
+fp8_profile step=2 phase=mla_bwd calls=48 ms=102.04848
+fp8_profile step=2 phase=mla_fwd calls=48 ms=42.01386
+gpu=0 pool_peak_MiB=13280
+measured_updates=1 wall_s=1.625223 positions_s=10081.1

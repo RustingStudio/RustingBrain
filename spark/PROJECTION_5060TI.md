@@ -1,10 +1,12 @@
 # Spark 500M projection and kernel benchmarks on the RTX 5060 Ti
 
+See the [later GDN and FFN results and throughput model](THROUGHPUT_5060TI.md) for updated measurements. The figures below describe the earlier revision.
+
 **8,883 input tokens/s** across two 50-update trials of FP8 `wide`, or 8,862 valid next-token targets/s. The previous PR head achieved 7,923 inputs/s in the same session (+12.1% for the new configuration). On the existing `all` setting alone, throughput improved to 8,607 (+8.6%). The BF16 control reached 6,848 (+29.7% for `wide`). The two `wgrad` trials averaged 8,776 inputs/s.
 
 For this synthetic fixture on an idle 16 GB card, use `SPARK_FP8=wide` with `--reuse-weights --group-rows 3072 --group-checkpoints 0`. Keep BF16 as the default. Before any private run, use the [paused-checkpoint procedure](FIT500.md#experimental-fp8-on-a-single-rtx-5060-ti) starting at 2,048 rows. Real fragments can exceed a grouping cap and the measured peak of 14,959 MiB includes desktop memory.
 
-**The 10,000/s target remains open.** At 16,384 inputs/update, reaching it requires reducing mean step time from 1,844.4 to 1,638.4 ms (206.0 ms, or 11.2% less time). The entire profiled GDN chunk backward takes 199 ms. Even eliminating that operation would leave a gap. The next experiments should target both GDN and the FFN, especially the repeated conversion and separate gradient writes in backward. This measurement does not establish a hardware ceiling.
+**The 10,000/s target was still open at this revision.** At 16,384 inputs/update, reaching it requires reducing mean step time from 1,844.4 to 1,638.4 ms (206.0 ms, or 11.2% less time). The entire profiled GDN chunk backward takes 199 ms. Even eliminating that operation would leave a gap. The next experiments should target both GDN and the FFN, especially the repeated conversion and separate gradient writes in backward. This measurement does not establish a hardware ceiling.
 
 ## Matched trials
 
