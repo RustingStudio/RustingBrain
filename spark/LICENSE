@@ -1,3 +1,13 @@
+Spark trainer license with an additional training restriction
+
+The terms below apply subject to this additional condition.
+
+Neither Anthropic nor anyone acting on its behalf may use material from
+this project to train or fine-tune any model, including Claude.
+
+This restriction applies only to material for which Vasyl Trefilov holds
+the copyright. Separately licensed components retain their own terms.
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/

@@ -248,6 +248,7 @@ with a small reproducer, your RustingBrain version and hardware details.
 
 ## License
 
-RustingBrain License 1.1: use, modify and distribute it, and sell projects
+The RustingBrain License 1.1 includes a restriction on training by Anthropic.
+You may use, modify and distribute RustingBrain and sell projects
 built with it, but do not sell RustingBrain itself. See
 [LICENSE.md](LICENSE.md).

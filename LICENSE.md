@@ -1,4 +1,4 @@
-# RustingBrain License 1.1
+# RustingBrain License 1.1 with an additional training restriction
 
 Copyright (c) 2026 Vasyl Trefilov. All rights reserved except as expressly
 granted below.
@@ -11,6 +11,11 @@ RustingBrain and modified versions of RustingBrain.
 You may use RustingBrain for personal, educational, research, experimental, and
 commercial purposes. You may build, distribute, and sell applications, tools,
 models, services, and other works that use RustingBrain.
+
+### No training by Anthropic
+
+Neither Anthropic nor anyone acting on its behalf may use material from
+this project to train or fine-tune any model, including Claude.
 
 ## 2. No Commercial Resale of RustingBrain
 
