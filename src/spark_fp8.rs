@@ -7,6 +7,11 @@ use std::{cell::RefCell, collections::HashMap, mem::size_of_val, ptr::null_mut};
 // Limit conversion and launch overhead for the shortest groups.
 // Keep small fragments in ordinary mixed precision.
 pub(super) const MIN_ROWS: usize = 512;
+// Compact storage and paired gradients avoid the large FP32 scratch
+// allocation even when a group falls below the usual 512-row cutoff.
+fn min_rows(mode: &str) -> usize {
+    if mode == "compact" { 128 } else { MIN_ROWS }
+}
 const INITIAL: usize = 2048 * 7936;
 const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
@@ -640,7 +645,7 @@ pub(crate) fn compact_ffn(ctx: &GpuContext, rows: usize, inner: usize, width: us
         && ctx.mixed_precision
         && !ctx.half_accumulate
         && (inner, width) == (1280, 3968)
-        && (MIN_ROWS..=8192).contains(&rows)
+        && (min_rows("compact")..=8192).contains(&rows)
 }
 
 /// Keep the shared dY transpose local to one projection. Each parameter
@@ -662,6 +667,14 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     let (cols, units) = match parts {
         [output] if wider && (output.cols(), output.rows()) == (1280, 1280) => (1280, 1280),
         [q, k, v]
+            if mode == "compact"
+                && (q.cols(), q.rows()) == (1280, 1280)
+                && (k.cols(), k.rows()) == (1280, 320)
+                && (v.cols(), v.rows()) == (1280, 320) =>
+        {
+            (1280, 1920)
+        }
+        [q, k, v]
             if wider
                 && (q.cols(), q.rows()) == (1280, 640)
                 && (k.cols(), k.rows()) == (1280, 640)
@@ -682,7 +695,7 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     if !ctx.mixed_precision
         || ctx.half_accumulate
         || (T::NARROW && (mode != "compact" || (cols, units) != (3968, 1280) || dx_beta != 0.0))
-        || !(MIN_ROWS..=8192).contains(&rows)
+        || !(min_rows(mode)..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
         || x.len() != rows * cols * 2
@@ -767,18 +780,21 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     };
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
+    // Packed 20-query, 5-KV-head attention projection in compact mode.
+    let qkv = mode == "compact" && (units, cols) == (1920, 1280);
     // Opt-in extensions to the FFN products. Restrict them to dense
-    // projections with a 1280-wide input. The compact FFN is the
-    // only consumer of narrow FP8 products. No recurrence is converted.
+    // projections with a 1280-wide input. No recurrence is converted.
     let wide = matches!((units, cols), (2560 | 1280, 1280))
         && (matches!(mode, "wide" | "compact") || (mode == "wgrad" && kind != 0));
     if narrow
-        && !(mode == "compact" && conf.beta == 0.0 && ((gate && kind == 0) || (down && kind == 1)))
+        && !(mode == "compact"
+            && conf.beta == 0.0
+            && (((gate || qkv) && kind == 0) || (down && kind == 1)))
     {
         return Ok(false);
     }
-    if !(gate || down || wide)
-        || !(MIN_ROWS..=8192).contains(&rows)
+    if !(gate || down || wide || qkv)
+        || !(min_rows(mode)..=8192).contains(&rows)
         || mode == "gate" && !gate
         || mode == "down" && !down
         || mode == "backward" && kind == 0
@@ -857,12 +873,18 @@ pub fn verify_products() -> Result<(), NetworkError> {
         (1056, 1280, 3968),
         // Non-multiple of four with a nearly empty last tile, and a
         // nearly full tile. Stale bytes would perturb the dW references.
+        (141, 7936, 1280),
+        (141, 1280, 3968),
+        (141, 2560, 1280),
+        (141, 1280, 1280),
         (513, 7936, 1280),
         (513, 1280, 3968),
         (1025, 7936, 1280),
         (1025, 1280, 3968),
         (1535, 7936, 1280),
         (1535, 1280, 3968),
+        (1025, 1920, 1280),
+        (141, 1920, 1280),
         (1025, 2560, 1280),
         (1025, 1280, 1280),
     ] {
@@ -932,7 +954,9 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 })?;
                 println!("cached FP8 product={kind} m={m} n={n} k={k} exact");
             }
-            if r == 1025 && ((units == 7936 && kind == 0) || (cols == 3968 && kind == 1)) {
+            if r == 1025
+                && ((matches!(units, 7936 | 1920) && kind == 0) || (cols == 3968 && kind == 1))
+            {
                 let mut narrow = stream
                     .alloc_zeros::<half::bf16>(m * n)
                     .map_err(cuda_err("compact output"))?;
@@ -975,6 +999,7 @@ pub fn verify_products() -> Result<(), NetworkError> {
         // Include unequal Q/K/V bands, successive parameter accumulation
         // and a second pass that adds to an already populated input gradient.
         let bands: &[usize] = match units {
+            1920 => &[1280, 320, 320],
             2560 => &[640, 640, 1280],
             7936 => &[3968, 3968],
             _ => &[1280],

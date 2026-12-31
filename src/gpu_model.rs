@@ -9340,6 +9340,28 @@ fn backward_attention(
         gpu.narrowed(&grad_qkv.wide(), rows * qkv_width, narrow)?
     };
     let mut grad_input = gpu.uninit(rows * d_model)?;
+    if narrow
+        && qkv_width == 1920
+        && attention.query.lora.is_none()
+        && attention.key.lora.is_none()
+        && attention.value.lora.is_none()
+        && crate::gpu_transformer::spark_fp8::backward_pair(
+            gpu.context,
+            &cache.qkv_weights.all(),
+            &attention_normed.all(),
+            &grad_qkv.all(),
+            &mut grad_input,
+            &mut [
+                device_of_mut(&mut attention.query)?,
+                device_of_mut(&mut attention.key)?,
+                device_of_mut(&mut attention.value)?,
+            ],
+            rows,
+            0.0,
+        )?
+    {
+        return Ok(grad_input);
+    }
     gpu.linear_packed_backward_input(
         &cache.qkv_weights.all(),
         qkv_width,
