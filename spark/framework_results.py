@@ -43,12 +43,19 @@ def main():
         action="store_true",
         help="compare eager and max-autotune on all fixtures",
     )
+    parser.add_argument(
+        "--before",
+        action="store_true",
+        help="include pre-optimization Rust logs (baseSIZE)",
+    )
     args = parser.parse_args()
     sizes = (98,) if args.dense else (10, 50, 200, 500)
     backends = ("rust", "tf", "torch")
     if args.pytorch:
         sizes = (98, *sizes)
         backends = ("rust", "eager", "max")
+    if args.before:
+        backends = ("base", *backends)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
         [

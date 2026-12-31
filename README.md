@@ -144,17 +144,17 @@ training recipe. The table uses fixed settings for all three frameworks.
 
 ### 3. Compiled PyTorch
 
-We reran all five models with the same settings, adding
-`torch.compile(mode="max-autotune")`. The table includes fresh
-RustingBrain and eager PyTorch runs for comparison.
+We reran all five models after optimizing the CUDA training path.
+The change column compares RustingBrain before and after the update.
+PyTorch compiled the model and loss with `mode="max-autotune"`.
 
-| Model | RustingBrain | PyTorch eager | PyTorch compiled |
-|---|---:|---:|---:|
-| Dense 98M | 17,001 | 11,209 | **17,789** |
-| Spark 10M | **25,186** | 8,560 | 547 (unstable) |
-| Spark 50M | 14,367 | 8,564 | **16,193** |
-| Spark 200M | 5,246 | 3,476 | **6,099** |
-| Spark 500M | 2,652 | 1,830 | **3,023** |
+| Model | Rust before | Rust after | Change | PyTorch eager | PyTorch compiled |
+|---|---:|---:|---:|---:|---:|
+| Dense 98M | 17,242 | 18,102 | +5.0% | 11,137 | 17,700 |
+| Spark 10M | 24,914 | 25,587 | +2.7% | 7,550 | 967 (unstable) |
+| Spark 50M | 14,575 | 15,212 | +4.4% | 8,451 | 16,189 |
+| Spark 200M | 5,272 | 5,581 | +5.8% | 3,505 | 6,120 |
+| Spark 500M | 2,662 | 2,864 | +7.6% | 1,832 | 3,024 |
 
 Spark 10M hit PyTorch’s recompilation limit and continued recording CUDA
 graphs during timing in a diagnostic run. Its compiled rate is unstable.
