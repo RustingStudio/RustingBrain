@@ -3095,7 +3095,17 @@ mod tests {
         let Some(context) = cuda_or_skip() else {
             return;
         };
-        let gdn = Gdn::new(&context).unwrap();
+        check_strided_chunk(&context);
+    }
+
+    #[test]
+    fn mixed_strided_chunk_backward_matches_host_or_skips_without_device() {
+        let Some(_) = cuda_or_skip() else { return };
+        check_strided_chunk(&GpuContext::with_precision(0, true).unwrap());
+    }
+
+    fn check_strided_chunk(context: &Arc<GpuContext>) {
+        let gdn = Gdn::new(context).unwrap();
         let gpu = &gdn.gpu;
         let (heads, dk, dv, c, seq_len) = (10, 64, 128, 64, 769);
         let shape = ChunkShape {

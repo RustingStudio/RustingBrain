@@ -5511,8 +5511,10 @@ impl TransformerLm {
     /// Restores the moments and step counter written by
     /// [`TransformerLm::save_optimizer_state`].
     ///
-    /// Order matters on a device-resident model: uploading a parameter zeroes
-    /// its moments, so call this after `TransformerLm::to_cuda`, not before.
+    /// Loading on the host before `TransformerLm::to_cuda` transfers the
+    /// restored moments with the weights. On an already resident model,
+    /// `Param::set_moments` uploads them directly. An 8-bit device optimizer
+    /// quantizes the restored FP32 values in either case.
     pub fn load_optimizer_state<P: AsRef<Path>>(&mut self, path: P) -> Result<(), NetworkError> {
         let file = std::fs::File::open(path)?;
         let mut reader = std::io::BufReader::new(file);

@@ -364,7 +364,10 @@ __device__ __forceinline__ void gdn_mm(int rows,int cols,int K,FA A,FB B,FO out)
   int tc=(cols+8*Tiles-1)/(8*Tiles),tiles=((rows+15)>>4)*tc,g=lane>>2,q=lane&3;
   for(int tile=warp;tile<tiles;tile+=warps){
     int r0=(tile/tc)<<4,n0=(tile%tc)*(8*Tiles);
-    float c[Tiles][4]={};
+    // Accumulate the two small cross terms separately. Feeding them
+    // into the large running dot product at each K tile loses low bits
+    // that can accumulate across long weight-gradient reductions.
+    float c[Tiles][4]={},tail[Tiles][4]={};
 #if __CUDA_ARCH__>=800
     int ra=r0+g,rb=ra+8;bool va=ra<rows,vb=rb<rows;
     for(int k0=0;k0<K;k0+=8){int ka=k0+q,kb=ka+4;bool ok=ka<K,ok2=kb<K;
@@ -385,8 +388,8 @@ __device__ __forceinline__ void gdn_mm(int rows,int cols,int K,FA A,FB B,FO out)
         int nb=n0+8*i+g;unsigned h0,h1,l0,l1;
         split(nb<cols&&ok?B(ka,nb):0.f,h0,l0);
         split(nb<cols&&ok2?B(kb,nb):0.f,h1,l1);
-        gdn_mma(c[i],lo[0],lo[1],lo[2],lo[3],h0,h1);
-        gdn_mma(c[i],hi[0],hi[1],hi[2],hi[3],l0,l1);
+        gdn_mma(tail[i],lo[0],lo[1],lo[2],lo[3],h0,h1);
+        gdn_mma(tail[i],hi[0],hi[1],hi[2],hi[3],l0,l1);
         gdn_mma(c[i],hi[0],hi[1],hi[2],hi[3],h0,h1);
       }
     }
@@ -400,7 +403,7 @@ __device__ __forceinline__ void gdn_mm(int rows,int cols,int K,FA A,FB B,FO out)
 #if __CUDA_ARCH__<800
         for(int k=0;k<K;k++)c[i][j]+=A(r,k)*B(k,n);
 #endif
-        out(r,n,c[i][j]);
+        out(r,n,c[i][j]+tail[i][j]);
       }
     }
   }
@@ -659,7 +662,7 @@ extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const fl
   gdn_chunk_dstate_impl<false>(dstate,go,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
 }
 // A full tile has 16 rows and 32 columns. Reuse A across four MMA
-// fragments and retain the three TF32 products in the same order as
+// fragments and keep the same separate cross-term accumulator as
 // gdn_mm. The full backward only uses multiples of 32 columns and K % 8 == 0.
 template<bool Full,bool Spark,class FA,class FB,class FO>
 __device__ __forceinline__ void gdn_bwd_mm(int rows,int cols,int K,FA A,FB B,FO out){
@@ -669,7 +672,7 @@ __device__ __forceinline__ void gdn_bwd_mm(int rows,int cols,int K,FA A,FB B,FO 
   int tc=cols/32,tiles=rows/16*tc,g=lane>>2,q=lane&3;
   for(int tile=warp;tile<tiles;tile+=warps){
     int r=(tile/tc)*16+g,n=(tile%tc)*32;
-    float c[4][4]={};
+    float c[4][4]={},tail[4][4]={};
 #pragma unroll 1
     for(int k0=0;k0<K;k0+=8){
       int a=k0+q,b=a+4;
@@ -681,15 +684,15 @@ __device__ __forceinline__ void gdn_bwd_mm(int rows,int cols,int K,FA A,FB B,FO 
 #pragma unroll
       for(int x=0;x<4;x++){
         int z=4+x*2;
-        gdn_mma(c[x],lo[0],lo[1],lo[2],lo[3],hi[z],hi[z+1]);
-        gdn_mma(c[x],hi[0],hi[1],hi[2],hi[3],lo[z],lo[z+1]);
+        gdn_mma(tail[x],lo[0],lo[1],lo[2],lo[3],hi[z],hi[z+1]);
+        gdn_mma(tail[x],hi[0],hi[1],hi[2],hi[3],lo[z],lo[z+1]);
         gdn_mma(c[x],hi[0],hi[1],hi[2],hi[3],hi[z],hi[z+1]);
       }
     }
 #pragma unroll
     for(int x=0;x<4;x++){
 #pragma unroll
-      for(int j=0;j<4;j++)out(r+8*(j/2),n+x*8+2*q+j%2,c[x][j]);
+      for(int j=0;j<4;j++)out(r+8*(j/2),n+x*8+2*q+j%2,c[x][j]+tail[x][j]);
     }
   }
 #else
