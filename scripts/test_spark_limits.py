@@ -12,13 +12,12 @@ class Limits(unittest.TestCase):
         self.assertEqual(recurrence(64, True), 26 * unit)
         # Second full chunk additionally propagates state backwards.
         self.assertEqual(recurrence(128, True), (2*26 + 8) * unit)
-        self.assertEqual(recurrence(128, True, True), (2*26 + 4) * unit)
 
     def test_partial_chunk(self):
         # A 63-token tail rounds to 64 and repeats one QK product.
         self.assertEqual(recurrence(63, False), recurrence(64, False))
         self.assertEqual(recurrence(63, True), recurrence(64, True) + 3*2*64**3)
-        self.assertEqual(recurrence(65, True), recurrence(65, True, True))
+        self.assertGreater(recurrence(65, True), recurrence(64, True) + recurrence(1, True))
 
     def test_causal_flash(self):
         self.assertEqual(attention(64, 64, False), 2 * 2 * 64**3)

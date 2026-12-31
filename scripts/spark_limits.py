@@ -17,7 +17,7 @@ def mma(m, n, k):
     return 3 * 2 * math.ceil(m / 16) * 16 * math.ceil(n / 8) * 8 * math.ceil(k / 8) * 8
 
 
-def recurrence(width, backward, reuse_dd=False):
+def recurrence(width, backward):
     """One sequence and one head. K=64, V=128 and chunk size 64."""
     c, d, v = 64, 64, 128
     total = 0
@@ -32,8 +32,7 @@ def recurrence(width, backward, reuse_dd=False):
         # at chunk zero. The parallel chunk pass also needs dD.
         if start:
             total += mma(r, v, d+r) + mma(v, d, 2*r)
-        if not (reuse_dd and start and r == c):
-            total += mma(r, v, d+r)
+        total += mma(r, v, d+r)
         # N, D, dP, dM, dGamma, the RHS for dW, two solves, dN, dQ, dK.
         total += sum([
             mma(r, c, d), mma(r, v, d), mma(r, d, v), mma(r, c, v),
@@ -52,7 +51,7 @@ def attention(width, dim, backward):
     return causal_pairs * 64 * 64 * dim * 2 * (7 if backward else 2)
 
 
-def work(lines, reuse_dd=False):
+def work(lines):
     totals = Counter()
     seen = set()
     logical = 0
@@ -77,7 +76,7 @@ def work(lines, reuse_dd=False):
             if phase in ("gdn_prepare", "gdn_chunk_bwd"):
                 if heads != 10 or dim != 64:
                     raise ValueError("expected Spark 500M GDN layout")
-                f = recurrence(width, phase == "gdn_chunk_bwd", reuse_dd)
+                f = recurrence(width, phase == "gdn_chunk_bwd")
             elif phase in ("flash_fwd", "flash_bwd"):
                 f = attention(width, dim, phase == "flash_bwd")
             else:
@@ -109,7 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", nargs="+", type=Path, help="one 16,384-input update per file")
     parser.add_argument("--mhz", default=2570, type=float, help="SM clock for 36 SMs")
-    parser.add_argument("--reuse-dd", action="store_true", help="full GDN chunks reuse dD")
+    parser.add_argument("--plain", action="store_true", help="model FP8 with 1024 FLOPs/SM clock instead of 2048")
     parser.add_argument("--rates", nargs=3, type=float, metavar=("FP8", "BF16", "TF32"),
                         help="replace nominal TFLOPS by measured GEMM rates for a scenario")
     args = parser.parse_args()
@@ -117,10 +116,12 @@ def main():
     logical = 0
     steps = len(args.logs)
     for path in args.logs:
-        step, size = work(path.read_text(encoding="utf-8").splitlines(), args.reuse_dd)
+        step, size = work(path.read_text(encoding="utf-8").splitlines())
         totals.update(step)
         logical += size
-    peaks = args.rates or [args.mhz * 36 * n / 1e6 for n in (1024, 512, 256)]
+    if args.rates and args.plain:
+        parser.error("--rates overrides format-specific assumptions, omit --plain")
+    peaks = args.rates or [args.mhz * 36 * n / 1e6 for n in (1024 if args.plain else 2048, 512, 256)]
     if not all(math.isfinite(x) and x > 0 for x in peaks):
         parser.error("rates and clock must be positive and finite")
     rates = dict(zip(("fp8", "bf16", "tf32"), peaks))
