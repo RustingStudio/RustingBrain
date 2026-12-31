@@ -1,5 +1,7 @@
 # Grouped Spark 500M training on the RTX 5060 Ti
 
+This report covers `30c1aaa`. See the [subsequent wider projection measurements](PROJECTION_5060TI.md) for the updated kernels, memory use and FP8 modes.
+
 **7,367 input positions/s on optimized FP8 versus 6,631 on the previous FP8 code (+11.1%)** across two 50-update trials per build. The fastest individual trial reached 7,497/s. Neither reached 10,000/s. The new build reduced mean step time from 2,471 to 2,224 ms. Reaching the target still requires removing about 586 ms (26.3%) per update.
 
 For this synthetic fixture on an otherwise available 16 GB card, use `SPARK_FP8=all`, `--reuse-weights --group-rows 3072 --group-checkpoints 0`. The peak observed during the two new FP8 runs was 15,068 MiB. Keep BF16 as the default until private validation covers the gradient spikes below. Start any private-pack probe with [2,048 rows and the paused-checkpoint procedure](FIT500.md#experimental-fp8-on-a-single-rtx-5060-ti). Individual fragments can exceed a grouping cap.
