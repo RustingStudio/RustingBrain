@@ -546,7 +546,10 @@ static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Opt a dedicated, single-GPU Spark process into E4M3. Other executables
 /// ignore SPARK_FP8, even when they happen to have matching layer widths.
 pub fn enable(mode: &str) -> Result<(), NetworkError> {
-    if !matches!(mode, "all" | "gate" | "down" | "backward") {
+    if !matches!(
+        mode,
+        "all" | "gate" | "down" | "backward" | "wide" | "wgrad"
+    ) {
         return Err(NetworkError::InvalidConfig(
             "unknown FP8 projection mode".into(),
         ));
@@ -668,7 +671,9 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     };
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
-    if !(gate || down)
+    let wide = matches!((units, cols), (2560 | 1280, 1280))
+        && (mode == "wide" || (mode == "wgrad" && kind != 0));
+    if !(gate || down || wide)
         || !(MIN_ROWS..=8192).contains(&rows)
         || mode == "gate" && !gate
         || mode == "down" && !down
@@ -719,7 +724,7 @@ pub fn finish() {
 /// each. Inputs have separate representable scales and asymmetric patterns.
 pub fn verify_products() -> Result<(), NetworkError> {
     use cublasOperation_t::*;
-    enable("all")?;
+    enable("wide")?;
     let ctx = GpuContext::with_precision(0, true)?;
     let stream = &ctx.stream;
     let val = |i: usize, side: usize| -> f32 {
@@ -753,6 +758,8 @@ pub fn verify_products() -> Result<(), NetworkError> {
         (1025, 1280, 3968),
         (1535, 7936, 1280),
         (1535, 1280, 3968),
+        (1025, 2560, 1280),
+        (1025, 1280, 1280),
     ] {
         for (kind, (m, n, k)) in [(units, r, cols), (cols, r, units), (cols, units, r)]
             .into_iter()
@@ -815,6 +822,9 @@ pub fn verify_products() -> Result<(), NetworkError> {
             }
             println!("FP8 product={kind} m={m} n={n} k={k} max_error={max_err}");
             assert!(max_err < 0.001, "FP8 product numerical disagreement");
+        }
+        if matches!(units, 2560 | 1280) && cols == 1280 {
+            continue;
         }
         // The fused backward writes directly into one down matrix or two
         // gate/up matrices. Exercise both beta=0 and beta=1 on the same dY.

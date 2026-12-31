@@ -19,6 +19,7 @@ struct Cache {
     // All keys point into the same, exclusively borrowed model. Keep the
     // immutable BF16 source alive as long as its device address is a key.
     gdn: HashMap<usize, Arc<DeviceGatedDelta>>,
+    fusions: HashMap<usize, Arc<crate::gpu_model::FusionWeights>>,
     sources: HashMap<(usize, bool), Arc<Act>>,
     layouts: HashMap<u64, [Option<Packed>; 2]>,
 }
@@ -116,8 +117,36 @@ pub(crate) fn gated_delta(
         }
         let mut packed = DeviceGatedDelta::from_params(gpu, layer)?;
         packed.pack_projections(gpu)?;
+        if let Some(operands) = &packed.projected {
+            for w in operands {
+                let view = w.all();
+                let (ptr, _guard) = view.device_ptr(&gpu.context.stream);
+                cache.layouts.insert(ptr, [None, None]);
+            }
+        }
         let weights = Arc::new(packed);
         cache.gdn.insert(key, weights.clone());
+        Ok(weights)
+    })
+}
+
+// Only weights are immutable across fragments. Inputs, gates, row maps
+// and their gradients must always belong to the current fragment.
+pub(crate) fn fusion(
+    layer: &crate::ngram_memory::MemoryFusion,
+    make: impl FnOnce() -> Result<crate::gpu_model::FusionWeights, NetworkError>,
+) -> Result<Arc<crate::gpu_model::FusionWeights>, NetworkError> {
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let Some(cache) = active.as_mut() else {
+            return make().map(Arc::new);
+        };
+        let key = std::ptr::from_ref(layer) as usize;
+        if let Some(weights) = cache.fusions.get(&key) {
+            return Ok(weights.clone());
+        }
+        let weights = Arc::new(make()?);
+        cache.fusions.insert(key, weights.clone());
         Ok(weights)
     })
 }

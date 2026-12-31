@@ -1001,6 +1001,30 @@ extern "C" __global__ void gemv_routed_q8(const signed char*w,const float*scales
   acc=warp_sum(acc);
   if(lane==0){size_t i=(size_t)o*units+n;y[i]=acc+(beta!=0.f?beta*y[i]:0.f);}
 }
+// Each row here has the identity mapping. Keep the reduction order of
+// row_dot_scatter and the signed square root and clamp of ngram_memory.
+extern "C" __global__ void memory_gate(float*out,float*slope,const float*a,const float*b,
+                                      int rows,int width,float scale,int backward){
+  int lane=threadIdx.x&(WARP-1);
+  int warp=(blockIdx.x*blockDim.x+threadIdx.x)/WARP;
+  int warps=(gridDim.x*blockDim.x)/WARP;
+  for(int r=warp;r<rows;r+=warps){
+    const float*x=a+(size_t)r*width;
+    const float*y=b+(size_t)r*width;
+    float s=0.f;
+    for(int c=lane;c<width;c+=WARP)s+=x[c]*y[c];
+    s=warp_sum(s);
+    if(lane==0){
+      if(backward){out[r]=s*slope[r]*scale;continue;}
+      float score=s*scale, mag=fabsf(score);
+      float root=score==0.f?0.f:copysignf(sqrtf(fmaxf(mag,1.e-6f)),score);
+      float gate=isnan(score)?score:1.f/(1.f+expf(-root));
+      out[r]=gate;
+      slope[r]=mag>1.e-6f?gate*(1.f-gate)/(2.f*sqrtf(mag)):0.f;
+    }
+  }
+}
+
 extern "C" __global__ void topk_gate(int*expert_of,float*gate_of,const float*p,const int*valid,int rows,int experts,int top_k){int r=blockIdx.x*blockDim.x+threadIdx.x;if(r>=rows)return;int base=r*top_k;if(valid!=0&&valid[r]==0){for(int k=0;k<top_k;k++){expert_of[base+k]=-1;gate_of[base+k]=0;}return;}const float*row=p+(size_t)r*experts;float total=0;for(int k=0;k<top_k;k++){int best=-1;for(int e=0;e<experts;e++){int taken=0;for(int j=0;j<k;j++)if(expert_of[base+j]==e)taken=1;if(taken)continue;if(best<0||row[e]>row[best])best=e;}expert_of[base+k]=best;gate_of[base+k]=row[best];total+=row[best];}if(total>0)for(int k=0;k<top_k;k++)gate_of[base+k]/=total;}
 // The routed layer's gathers: rows of `src` by `rows_of`, times `scale` if
 // `scaled`, read and written at either precision so the expert GEMMs read BF16.

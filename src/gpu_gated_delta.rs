@@ -43,7 +43,7 @@ const NORM_EPS: f32 = 1e-6;
 /// One layer's weights in FP32 device buffers, row-major as on the host.
 pub(crate) struct DeviceGatedDelta {
     /// Optional BF16 QKV/output operands. The recurrence stays FP32.
-    projected: Option<[Act; 2]>,
+    pub(crate) projected: Option<[Act; 2]>,
     pub(crate) config: GatedDeltaConfig,
     pub(crate) d_model: usize,
     /// `W_q | W_k | W_v` stacked by rows, `[2 H d_k + H d_v, d_model]`.

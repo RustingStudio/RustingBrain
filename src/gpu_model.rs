@@ -88,6 +88,7 @@ pub(crate) struct ModelKernels {
     scatter: CudaFunction,
     scatter_negated: CudaFunction,
     row_dot: CudaFunction,
+    memory_gate: CudaFunction,
     stats: CudaFunction,
     grad_probabilities: CudaFunction,
     aux_grad: CudaFunction,
@@ -149,6 +150,7 @@ impl ModelKernels {
             scatter: get("scatter_add_rows")?,
             scatter_negated: get("scatter_rows_neg")?,
             row_dot: get("row_dot_scatter")?,
+            memory_gate: get("memory_gate")?,
             stats: get("moe_stats")?,
             grad_probabilities: get("moe_grad_probs")?,
             aux_grad: get("moe_aux_grad")?,
@@ -370,12 +372,12 @@ struct DeviceMemory {
     rows_of: CudaSlice<u32>,
     /// The block each fusion sits before.
     before: Vec<usize>,
-    fusions: Vec<FusionWeights>,
+    fusions: Vec<Arc<FusionWeights>>,
 }
 
 /// One fusion's weights: `[W_K | b_K]` and `[W_V | b_V]`, `[d_model, width]`,
 /// and the two norm scales with their epsilons.
-struct FusionWeights {
+pub(crate) struct FusionWeights {
     key: CudaSlice<f32>,
     value: CudaSlice<f32>,
     query_norm: CudaSlice<f32>,
@@ -385,10 +387,12 @@ struct FusionWeights {
 
 /// `data`, `cols` wide, with `column` appended as one more column.
 fn with_column(data: &[f32], cols: usize, column: &[f32]) -> Vec<f32> {
-    data.chunks(cols)
-        .zip(column)
-        .flat_map(|(row, &last)| row.iter().copied().chain(std::iter::once(last)))
-        .collect()
+    let mut result = Vec::with_capacity(data.len() + column.len());
+    for (row, &last) in data.chunks(cols).zip(column) {
+        result.extend_from_slice(row);
+        result.push(last);
+    }
+    result
 }
 
 impl DeviceMemory {
@@ -411,12 +415,14 @@ impl DeviceMemory {
         let fusions = fusions
             .iter()
             .map(|fusion| {
-                Ok(FusionWeights {
-                    key: weight(&fusion.key, &fusion.key_bias)?,
-                    value: weight(&fusion.value, &fusion.value_bias)?,
-                    query_norm: gpu.upload(&fusion.query_norm.weight.value.data)?,
-                    key_norm: gpu.upload(&fusion.key_norm.weight.value.data)?,
-                    eps: (fusion.query_norm.eps, fusion.key_norm.eps),
+                crate::gpu_transformer::fp8_weights::fusion(fusion, || {
+                    Ok(FusionWeights {
+                        key: weight(&fusion.key, &fusion.key_bias)?,
+                        value: weight(&fusion.value, &fusion.value_bias)?,
+                        query_norm: gpu.upload(&fusion.query_norm.weight.value.data)?,
+                        key_norm: gpu.upload(&fusion.key_norm.weight.value.data)?,
+                        eps: (fusion.query_norm.eps, fusion.key_norm.eps),
+                    })
                 })
             })
             .collect::<Result<_, NetworkError>>()?;
@@ -442,8 +448,7 @@ struct FusionSaved {
     query_inverse_rms: CudaSlice<f32>,
     key_normed: CudaSlice<f32>,
     key_inverse_rms: CudaSlice<f32>,
-    scores: Vec<f32>,
-    gates: Vec<f32>,
+    gate_slope: CudaSlice<f32>,
     gates_device: CudaSlice<f32>,
 }
 
@@ -451,93 +456,122 @@ struct FusionSaved {
 /// backward pass and read back once by [`MemoryGrads::finish`].
 struct MemoryGrads<'m> {
     memory: &'m DeviceMemory,
-    rows: CudaSlice<f32>,
-    /// Per fusion: key, value, query norm and key norm.
-    fusions: Vec<[CudaSlice<f32>; 4]>,
+    /// One transfer at the end of backward, even with multiple fusion points.
+    /// Each point owns its key, value and two scales. Memory rows come last.
+    data: CudaSlice<f32>,
+}
+
+impl DeviceMemory {
+    fn fusion_stride(&self) -> usize {
+        2 * self.d_model * (self.width + 1)
+    }
+    fn rows_offset(&self) -> usize {
+        self.fusions.len() * self.fusion_stride()
+    }
 }
 
 impl<'m> MemoryGrads<'m> {
     fn new(gpu: &Gpu<'_>, memory: &'m DeviceMemory) -> Result<Self, NetworkError> {
-        let (d_model, width) = (memory.d_model, memory.width);
-        let fusions = (0..memory.fusions.len())
-            .map(|_| {
-                Ok([
-                    gpu.zeros(d_model * width)?,
-                    gpu.zeros(d_model * width)?,
-                    gpu.zeros(d_model)?,
-                    gpu.zeros(d_model)?,
-                ])
-            })
-            .collect::<Result<_, NetworkError>>()?;
         Ok(Self {
             memory,
-            rows: gpu.zeros(memory.count * width)?,
-            fusions,
+            data: gpu.zeros(memory.rows_offset() + memory.count * memory.width)?,
         })
     }
 
-    /// Adds the fusion gradients to their host parameters and returns
-    /// `dL/dmemory`, the ones column dropped.
     fn finish(
         self,
         gpu: &Gpu<'_>,
         fusions: &mut [crate::ngram_memory::MemoryFusion],
     ) -> Result<Matrix, NetworkError> {
-        let width = self.memory.width;
-        let strip = |values: &[f32]| -> (Vec<f32>, Vec<f32>) {
-            let weight = values
-                .chunks(width)
-                .flat_map(|row| &row[..width - 1])
-                .copied()
-                .collect();
-            let last = values.chunks(width).map(|row| row[width - 1]).collect();
-            (weight, last)
-        };
-        let add = |param: &mut Param, values: &[f32]| {
-            if !param.is_frozen() {
-                Gpu::accumulate_host_grad(param, values);
+        let memory = self.memory;
+        let width = memory.width;
+        let matrix = memory.d_model * width;
+        let data = gpu.download(&self.data)?;
+        let (points, rows) = data.split_at(memory.rows_offset());
+        for (fusion, point) in fusions
+            .iter_mut()
+            .zip(points.chunks_exact(memory.fusion_stride()))
+        {
+            let (key, rest) = point.split_at(matrix);
+            let (value, norms) = rest.split_at(matrix);
+            let (query_norm, key_norm) = norms.split_at(memory.d_model);
+            for (linear, bias, packed) in [
+                (&mut fusion.key, &mut fusion.key_bias, key),
+                (&mut fusion.value, &mut fusion.value_bias, value),
+            ] {
+                let learn_weight = !linear.weight.is_frozen();
+                let learn_bias = !bias.is_frozen();
+                for (i, row) in packed.chunks_exact(width).enumerate() {
+                    let start = i * (width - 1);
+                    if learn_weight {
+                        for (dst, g) in linear.weight.grad.data[start..start + width - 1]
+                            .iter_mut()
+                            .zip(row)
+                        {
+                            *dst += g;
+                        }
+                    }
+                    if learn_bias {
+                        bias.grad.data[i] += row[width - 1];
+                    }
+                }
             }
-        };
-        for (fusion, grads) in fusions.iter_mut().zip(&self.fusions) {
-            let (key, key_bias) = strip(&gpu.download(&grads[0])?);
-            let (value, value_bias) = strip(&gpu.download(&grads[1])?);
-            add(&mut fusion.key.weight, &key);
-            add(&mut fusion.key_bias, &key_bias);
-            add(&mut fusion.value.weight, &value);
-            add(&mut fusion.value_bias, &value_bias);
-            add(&mut fusion.query_norm.weight, &gpu.download(&grads[2])?);
-            add(&mut fusion.key_norm.weight, &gpu.download(&grads[3])?);
+            for (param, grad) in [
+                (&mut fusion.query_norm.weight, query_norm),
+                (&mut fusion.key_norm.weight, key_norm),
+            ] {
+                if !param.is_frozen() {
+                    Gpu::accumulate_host_grad(param, grad);
+                }
+            }
         }
-        let (grad, _) = strip(&gpu.download(&self.rows)?);
-        Ok(Matrix::from_vec(self.memory.count, width - 1, grad))
+        let mut output = Vec::with_capacity(memory.count * (width - 1));
+        for row in rows.chunks_exact(width) {
+            output.extend_from_slice(&row[..width - 1]);
+        }
+        Ok(Matrix::from_vec(memory.count, width - 1, output))
     }
 }
 
-/// `out[r] = <a[r], b[r]>` over `rows` rows `width` wide.
-fn row_dot(
+enum GateSlope<'a> {
+    Save(&'a mut CudaSlice<f32>),
+    Read(&'a CudaSlice<f32>),
+}
+
+/// Evaluate all memory gates or their score gradients without a host
+/// round trip. Forward saves one local derivative per row for backward.
+fn memory_gate(
     gpu: &Gpu<'_>,
-    rows_of: &CudaSlice<u32>,
     a: &CudaSlice<f32>,
     b: &CudaSlice<f32>,
     rows: usize,
     width: usize,
-) -> Result<Vec<f32>, NetworkError> {
-    let mut out = gpu.zeros(rows)?;
+    slope: GateSlope<'_>,
+) -> Result<CudaSlice<f32>, NetworkError> {
+    let mut out = gpu.uninit(rows)?;
+    let scale = 1.0 / (width as f32).sqrt();
+    let backward = i32::from(matches!(slope, GateSlope::Read(_)));
     unsafe {
-        gpu.context
+        let mut launch = gpu
+            .context
             .stream
-            .launch_builder(&gpu.context.model.row_dot)
-            .arg(&mut out)
-            .arg(rows_of)
+            .launch_builder(&gpu.context.model.memory_gate);
+        launch.arg(&mut out);
+        match slope {
+            GateSlope::Save(dest) => launch.arg(dest),
+            GateSlope::Read(src) => launch.arg(src),
+        };
+        launch
             .arg(a)
-            .arg(rows_of)
             .arg(b)
             .arg(&(rows as i32))
             .arg(&(width as i32))
+            .arg(&scale)
+            .arg(&backward)
             .launch(warp_per_row_grid(rows))
-            .map_err(cuda_err("row dot kernel"))?;
+            .map_err(cuda_err("memory fusion gate"))?;
     }
-    gpu.download(&out)
+    Ok(out)
 }
 
 /// The host's `MemoryFusion::forward` on the device: `h + a * (W_V m + b_V)`
@@ -582,26 +616,15 @@ fn fuse_forward(
     let value = project(&weights.value)?;
     let (query_normed, query_inverse_rms) = norm(&hidden, &weights.query_norm, weights.eps.0)?;
     let (key_normed, key_inverse_rms) = norm(&key, &weights.key_norm, weights.eps.1)?;
-    // The gate is a host function of one score a row, so a fusion
-    // reads back `rows` floats (and its backward as many); a device gate
-    // kernel drops the two syncs if a profile shows them.
-    let scale = 1.0 / (d_model as f32).sqrt();
-    let scores: Vec<f32> = row_dot(
+    let mut gate_slope = gpu.uninit(rows)?;
+    let gates_device = memory_gate(
         gpu,
-        &memory.rows_of,
         &query_normed,
         &key_normed,
         rows,
         d_model,
-    )?
-    .into_iter()
-    .map(|dot| dot * scale)
-    .collect();
-    let gates: Vec<f32> = scores
-        .iter()
-        .map(|&score| crate::ngram_memory::gate(score))
-        .collect();
-    let gates_device = gpu.upload(&gates)?;
+        GateSlope::Save(&mut gate_slope),
+    )?;
     let mut output = gpu
         .context
         .stream
@@ -626,8 +649,7 @@ fn fuse_forward(
             query_inverse_rms,
             key_normed,
             key_inverse_rms,
-            scores,
-            gates,
+            gate_slope,
             gates_device,
         },
     ))
@@ -643,35 +665,20 @@ fn fuse_backward(
     grad_output: &CudaSlice<f32>,
     operand: Option<bool>,
 ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
-    let MemoryGrads {
-        memory,
-        rows: grad_rows,
-        fusions,
-    } = grads;
+    let memory = grads.memory;
     let weights = &memory.fusions[saved.point];
-    let [
-        grad_key_weight,
-        grad_value_weight,
-        grad_query_norm,
-        grad_key_norm,
-    ] = &mut fusions[saved.point];
     let (rows, d_model, width) = (memory.count, memory.d_model, memory.width);
-    let scale = 1.0 / (d_model as f32).sqrt();
-    let grad_scores: Vec<f32> = row_dot(
+    let point = saved.point * memory.fusion_stride();
+    let matrix = d_model * width;
+    let norms = point + 2 * matrix;
+    let grad_scores = memory_gate(
         gpu,
-        &memory.rows_of,
         grad_output,
         &saved.value,
         rows,
         d_model,
-    )?
-    .iter()
-    .zip(saved.scores.iter().zip(&saved.gates))
-    .map(|(grad_gate, (&score, &gate))| {
-        grad_gate * crate::ngram_memory::gate_slope(score, gate) * scale
-    })
-    .collect();
-    let grad_scores = gpu.upload(&grad_scores)?;
+        GateSlope::Read(&saved.gate_slope),
+    )?;
     let scaled = |source: &CudaSlice<f32>, by: &CudaSlice<f32>| {
         let mut out = gpu.zeros(rows * d_model)?;
         gpu.scatter_scaled(&mut out, source, &memory.rows_of, by, rows, d_model)?;
@@ -685,7 +692,7 @@ fn fuse_backward(
         &grad_query_normed,
         &weights.query_norm,
         &saved.query_inverse_rms,
-        &mut grad_query_norm.slice_mut(..),
+        &mut grads.data.slice_mut(norms..norms + d_model),
         grad_output,
         true,
         operand,
@@ -697,7 +704,7 @@ fn fuse_backward(
         &grad_key_normed,
         &weights.key_norm,
         &saved.key_inverse_rms,
-        &mut grad_key_norm.slice_mut(..),
+        &mut grads.data.slice_mut(norms + d_model..norms + 2 * d_model),
         &grad_key_normed,
         false,
         None,
@@ -705,9 +712,9 @@ fn fuse_backward(
         d_model,
     )?;
     // `dW += dL/dout^T m` and `dL/dm += dL/dout W`, the bias in the last column.
-    for (grad, weight, grad_weight) in [
-        (&grad_value, &weights.value, grad_value_weight),
-        (&grad_key, &weights.key, grad_key_weight),
+    for (grad, weight, offset) in [
+        (&grad_value, &weights.value, point + matrix),
+        (&grad_key, &weights.key, point),
     ] {
         gemm_lhs_transposed(
             gpu.context,
@@ -715,7 +722,7 @@ fn fuse_backward(
             d_model,
             &memory.rows,
             width,
-            grad_weight,
+            &mut grads.data.slice_mut(offset..offset + matrix),
             width,
             rows,
             d_model,
@@ -729,7 +736,7 @@ fn fuse_backward(
             d_model,
             weight,
             width,
-            grad_rows,
+            &mut grads.data.slice_mut(memory.rows_offset()..),
             width,
             rows,
             width,
@@ -10960,6 +10967,32 @@ mod tests {
                 exited,
                 gate,
             })
+    }
+
+    #[test]
+    fn memory_gate_matches_host_at_the_clamp_and_on_both_sides() {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gpu = Gpu { context: &context };
+        let scores = [
+            -16., -1., -1.01e-6, -1.0e-6, -1.0e-9, 0., 1.0e-9, 1.0e-6, 1.01e-6, 1., 16.,
+        ];
+        let n = scores.len();
+        let ones = gpu.upload(&vec![1.0; n]).unwrap();
+        let x = gpu.upload(&scores).unwrap();
+        let mut slopes = gpu.uninit(n).unwrap();
+        let gates = memory_gate(&gpu, &x, &ones, n, 1, GateSlope::Save(&mut slopes)).unwrap();
+        let dy = gpu.upload(&vec![-0.25; n]).unwrap();
+        let dx = memory_gate(&gpu, &dy, &ones, n, 1, GateSlope::Read(&slopes)).unwrap();
+        let got = gpu.download(&gates).unwrap();
+        let grad = gpu.download(&dx).unwrap();
+        for (i, score) in scores.into_iter().enumerate() {
+            let gate = crate::ngram_memory::gate(score);
+            let want = -0.25 * crate::ngram_memory::gate_slope(score, gate);
+            assert!((got[i] - gate).abs() <= 2e-7);
+            assert!((grad[i] - want).abs() <= 3e-7 * want.abs());
+        }
     }
 
     fn memory_config(fuse_before: Vec<usize>) -> crate::NgramMemoryConfig {
