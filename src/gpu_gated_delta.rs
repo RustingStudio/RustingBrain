@@ -2864,28 +2864,174 @@ mod tests {
         }
     }
 
+    // 240 full chunks exceed the 224 scratch slots. Compare every row of
+    // all five recurrence derivatives before the weight-gradient reductions.
     #[test]
-    fn gated_delta_backward_matches_cpu_or_skips_without_device() {
+    fn strided_chunk_backward_matches_host_or_skips_without_device() {
         let Some(context) = cuda_or_skip() else {
             return;
         };
         let gdn = Gdn::new(&context).unwrap();
+        let gpu = &gdn.gpu;
+        let (heads, dk, dv, c, seq_len) = (10, 64, 128, 64, 769);
+        let shape = ChunkShape {
+            sequences: 2,
+            heads,
+            key_dim: dk,
+            value_dim: dv,
+            chunk: c,
+            seq_len,
+        };
+        assert!(shape.sequences * heads * (seq_len / c) > BACKWARD_BLOCKS);
+        let cfg = GatedDeltaConfig {
+            n_heads: heads,
+            key_dim: dk,
+            value_dim: dv,
+            conv_size: 4,
+            gate_rank: 4,
+            chunk: c,
+        };
+        let mut layer = GatedDeltaNet::new(&cfg, 16, &mut StdRng::seed_from_u64(6));
+        layer.decay_bias.value.data = [0.5, -1.0].repeat(heads / 2);
+        let rows = seq_len * shape.sequences;
+        let valid: Vec<bool> = (0..rows).map(|r| r < rows - 20).collect();
+        let layout = Layout {
+            seq_len: Some(seq_len),
+            valid: Some(&valid),
+        };
+        let device = DeviceGatedDelta::upload(gpu, &layer).unwrap();
+        let input = gpu.upload(&matrix(rows, 16, 22).data).unwrap();
+        let (_, acts) = gdn.forward(&device, &input, rows, layout).unwrap();
+        let keys = heads * dk;
+        let values = heads * dv;
+        let width = 2 * keys + values;
+        let (_, v) = gdn
+            .conv_silu(
+                &acts.pre,
+                &device.conv,
+                rows,
+                width,
+                4,
+                seq_len,
+                Some(2 * keys),
+            )
+            .unwrap();
+        let mut go = matrix(rows, values, 23);
+        let mut grad_act = gpu.zeros(rows * width).unwrap();
+        let [dq, dk_out, db, dl] = gdn
+            .chunk_backward(
+                shape,
+                &acts,
+                &v,
+                &gpu.upload(&go.data).unwrap(),
+                &mut grad_act,
+                2 * keys,
+                width,
+                true,
+            )
+            .unwrap();
+        go.data[(rows - 20) * values..].fill(0.);
+        let read =
+            |b: &CudaSlice<f32>| Matrix::from_vec(rows, b.len() / rows, gpu.download(b).unwrap());
+        let (q, k, v, beta, log) = (
+            read(&acts.q),
+            read(&acts.k),
+            read(&v),
+            read(&acts.beta),
+            read(&acts.log_alpha),
+        );
+        let (dq, dk_out, dv_out, db, dl) = (
+            read(&dq),
+            read(&dk_out),
+            read(&grad_act),
+            read(&db),
+            read(&dl),
+        );
+        for seq in 0..shape.sequences {
+            for h in 0..heads {
+                let mut state = Matrix::new(dv, dk);
+                let mut chunks = Vec::new();
+                for index in 0..shape.chunks() {
+                    let row = seq * seq_len + index * c;
+                    let count = c.min(seq_len - index * c);
+                    let q = block(&q, row, count, h * dk, dk);
+                    let k = block(&k, row, count, h * dk, dk);
+                    let v = block(&v, row, count, h * dv, dv);
+                    let b = block(&beta, row, count, h, 1).data;
+                    let l = block(&log, row, count, h, 1).data;
+                    let chunk = chunk_forward(&q, &k, &v, &b, &l, &state);
+                    let next = chunk.end_state.clone();
+                    chunks.push((row, count, q, k, v, b, state, chunk));
+                    state = next;
+                }
+                let mut ds = Matrix::new(dv, dk);
+                for (row, count, q, k, v, b, start, chunk) in chunks.into_iter().rev() {
+                    let (gq, gk, gv, mut gb, mut gl, prev) = crate::gated_delta::chunk_backward(
+                        &chunk,
+                        &q,
+                        &k,
+                        &v,
+                        &b,
+                        &start,
+                        &block(&go, row, count, h * dv, dv),
+                        &ds,
+                    );
+                    ds = prev;
+                    for i in 0..count {
+                        if !valid[row + i] {
+                            gb[i] = 0.;
+                            gl[i] = 0.;
+                        }
+                    }
+                    for (name, actual, col, n, expected) in [
+                        ("dq", &dq, h * dk, dk, gq.data),
+                        ("dk", &dk_out, h * dk, dk, gk.data),
+                        ("dv", &dv_out, 2 * keys + h * dv, dv, gv.data),
+                        ("dbeta", &db, h, 1, gb),
+                        ("dlog", &dl, h, 1, gl),
+                    ] {
+                        assert_close(
+                            &format!("{name} row={row} head={h}"),
+                            &block(actual, row, count, col, n).data,
+                            &expected,
+                            2e-4,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gated_delta_backward_matches_cpu_or_skips_without_device() {
         // Include a whole chunk, a one-row tail, a nearly full tail,
         // and a sequence shorter than one chunk. The second sequence
         // always has padding, including a completely masked tail at 129.
-        for (conv_size, n_heads, key_dim, value_dim, seq_len) in [
+        check_layer_backward(&[
             (4, 2, 8, 12, 150),
             (0, 2, 8, 12, 150),
             (4, 10, 64, 128, 128),
             (4, 10, 64, 128, 129),
             (4, 10, 64, 128, 127),
             (4, 10, 64, 128, 35),
-            // 240 full chunks exceed the 224 scratch slots. Each block
-            // must read dD by physical chunk even on its second iteration.
-            (4, 10, 64, 128, 769),
             // The smaller full-chunk SM86 specialization.
             (4, 4, 32, 96, 128),
-        ] {
+        ]);
+    }
+
+    /// Keep the full aggregate check separate from the strided recurrence
+    /// check. The unscaled weight sum spans 1,538 rows in this stress case.
+    #[test]
+    fn long_gated_delta_weight_gradients_match_cpu_or_skip_without_device() {
+        check_layer_backward(&[(4, 10, 64, 128, 769)]);
+    }
+
+    fn check_layer_backward(cases: &[(usize, usize, usize, usize, usize)]) {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gdn = Gdn::new(&context).unwrap();
+        for &(conv_size, n_heads, key_dim, value_dim, seq_len) in cases {
             let config = GatedDeltaConfig {
                 n_heads,
                 key_dim,
