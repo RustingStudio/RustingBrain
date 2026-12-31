@@ -55,7 +55,22 @@ __device__ __forceinline__ float load_act(const void*p,size_t i,int narrow){
 // `dst = src`, narrowed or not, for an operand whose producer is a cuBLAS call
 // rather than one of the kernels above.
 extern "C" __global__ void cast_act(void*dst,const float*src,int n,int narrow){
-  int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)store_act(dst,i,src[i],narrow);
+  size_t i=blockIdx.x*blockDim.x+threadIdx.x;
+#if __CUDA_ARCH__ >= 800
+  // Packed weights normally start on a vector boundary. A view into an
+  // odd-sized projection may not, in which case use the scalar loop.
+  if(narrow && !(n&3) && !((size_t)dst&7) && !((size_t)src&15)){
+    if(i<(unsigned)n/4){
+      float4 x=((const float4*)src)[i];
+      uint2 y;
+      asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(y.x) : "f"(x.y),"f"(x.x));
+      asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(y.y) : "f"(x.w),"f"(x.z));
+      ((uint2*)dst)[i]=y;
+    }
+    return;
+  }
+#endif
+  for(;i<n;i+=(size_t)gridDim.x*blockDim.x)store_act(dst,i,src[i],narrow);
 }
 
 // MLA's head layout shuffles: for every row and each of `groups` groups,
@@ -447,7 +462,16 @@ extern "C" __global__ void scatter_rows_neg(float*grad,const float*upstream,cons
 #define ROW_THREADS 256
 __device__ __forceinline__ float row_sum(float v,float*red){
   int tid=threadIdx.x;red[tid]=v;__syncthreads();
-  for(int s=ROW_THREADS/2;s>0;s>>=1){if(tid<s)red[tid]+=red[tid+s];__syncthreads();}
+  // Keep the 256-lane reduction tree in the same order. The first
+  // warp can perform the last five stages without block barriers.
+  if(tid<32){
+    float a=(v+red[tid+128])+(red[tid+64]+red[tid+192]);
+    float b=(red[tid+32]+red[tid+160])+(red[tid+96]+red[tid+224]);
+    float sum=a+b;
+    for(int s=16;s;s>>=1)sum+=__shfl_down_sync(0xffffffff,sum,s);
+    if(!tid)red[0]=sum;
+  }
+  __syncthreads();
   float r=red[0];__syncthreads();return r;
 }
 // `do_copy` asks for a plain duplicate of `x` in `copy`. A residual branch
@@ -928,6 +952,26 @@ __device__ inline float silu_mul(float x,float u){return x*u/(1.f+expf(-x));}
 // T5 1.1 trains.
 __device__ inline float gate_mul(float x,float u,int gelu){if(!gelu)return silu_mul(x,u);return 0.5f*x*(1.f+tanhf(0.7978846f*(x+0.044715f*x*x*x)))*u;}
 __device__ inline void silu_mul_grad(float x,float u,float p,float&dg,float&du){float s=1.f/(1.f+expf(-x));dg=p*u*s*(1.f+x*(1.f-s));du=p*x*s;}
+// Four BF16 values per thread, with FP32 SiLU and derivative arithmetic.
+__device__ __forceinline__ float4 expand_gate(ushort4 x){
+  return make_float4(bf16_to_f32(x.x),bf16_to_f32(x.y),bf16_to_f32(x.z),bf16_to_f32(x.w));
+}
+extern "C" __global__ void swiglu_bf16(void*h,const ushort4*gu,int rows,int q){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*q)return;
+  int b=i+i/q*q;
+  float4 g=expand_gate(gu[b]),u=expand_gate(gu[b+q]);
+  store_act4(h,i,make_float4(silu_mul(g.x,u.x),silu_mul(g.y,u.y),silu_mul(g.z,u.z),silu_mul(g.w,u.w)),1);
+}
+extern "C" __global__ void swiglu_bf16_backward(void*ggu,const ushort4*gu,const ushort4*gh,int rows,int q){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*q)return;
+  int b=i+i/q*q;
+  float4 g=expand_gate(gu[b]),u=expand_gate(gu[b+q]),p=expand_gate(gh[i]),dg,du;
+  silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);
+  silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);
+  store_act4(ggu,b,dg,1);store_act4(ggu,b+q,du,1);
+}
 // These two are memory bound, so an even width is read and written four floats
 // at a time. The host picks the thread count to match; the scalar tail below
 // serves an odd width, which no preset uses but a caller may configure.
@@ -1022,6 +1066,48 @@ extern "C" __global__ void row_dot_scatter(float*out,const unsigned int*out_of,c
     for(int c=lane;c<width;c+=WARP)s+=x[c]*y[c];
     s=warp_sum(s);
     if(lane==0)out[out_of[r]]=s;
+  }
+}
+// Keep each n-gram fusion on one warp per row. The dot product is
+// broadcast to every lane by warp_sum. Each destination is unique.
+__device__ __forceinline__ float memory_dot(const float*a,const float*b,int width,int lane){
+  float dot=0.f;
+  for(int c=lane;c<width;c+=WARP)dot+=a[c]*b[c];
+  return warp_sum(dot);
+}
+extern "C" __global__ void memory_gate(float*out,float*gates,float*slopes,const float*hidden,
+    const float*value,const float*q,const float*k,int rows,int width,float scale){
+  int lane=threadIdx.x&(WARP-1);
+  int warp=(blockIdx.x*blockDim.x+threadIdx.x)/WARP;
+  for(int r=warp;r<rows;r+=gridDim.x*blockDim.x/WARP){
+    size_t base=(size_t)r*width;
+    float score=memory_dot(q+base,k+base,width,lane)*scale;
+    // Match ngram_memory::gate and gate_slope at zero and the clamp.
+    float root=sqrtf(fmaxf(fabsf(score),1e-6f));
+    float z=score==0.f?0.f:copysignf(root,score);
+    float gate=1.f/(1.f+expf(-z));
+    if(!lane){
+      gates[r]=gate;
+      slopes[r]=fabsf(score)>1e-6f?gate*(1.f-gate)/(2.f*root):0.f;
+    }
+    for(int c=lane;c<width;c+=WARP)out[base+c]=hidden[base+c]+gate*value[base+c];
+  }
+}
+extern "C" __global__ void memory_gate_backward(float*gv,float*gq,float*gk,const float*grad,
+    const float*value,const float*q,const float*k,const float*gates,const float*slopes,
+    int rows,int width,float scale){
+  int lane=threadIdx.x&(WARP-1);
+  int warp=(blockIdx.x*blockDim.x+threadIdx.x)/WARP;
+  for(int r=warp;r<rows;r+=gridDim.x*blockDim.x/WARP){
+    size_t base=(size_t)r*width;
+    float ds=memory_dot(grad+base,value+base,width,lane)*slopes[r]*scale;
+    float gate=gates[r];
+    for(int c=lane;c<width;c+=WARP){
+      size_t i=base+c;
+      gv[i]=grad[i]*gate;
+      gq[i]=k[i]*ds;
+      gk[i]=q[i]*ds;
+    }
   }
 }
 extern "C" __global__ void moe_stats(float*sums,const float*p,const float*lse,const int*valid,int rows,int experts){int r=blockIdx.x*blockDim.x+threadIdx.x;if(r>=rows)return;if(valid!=0&&valid[r]==0)return;const float*row=p+(size_t)r*experts;for(int e=0;e<experts;e++)atomicAdd(&sums[e],row[e]);atomicAdd(&sums[experts],lse[r]*lse[r]);}

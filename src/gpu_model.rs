@@ -72,6 +72,8 @@ pub(crate) struct ModelKernels {
     quantize_e4m3: CudaFunction,
     dequantize_q4: CudaFunction,
     gemv_q8: CudaFunction,
+    swiglu_bf16: CudaFunction,
+    swiglu_bf16_backward: CudaFunction,
     swiglu_forward: CudaFunction,
     swiglu_backward: CudaFunction,
     adaln_modulate: CudaFunction,
@@ -87,6 +89,8 @@ pub(crate) struct ModelKernels {
     scatter_scaled: CudaFunction,
     scatter: CudaFunction,
     scatter_negated: CudaFunction,
+    memory_gate: CudaFunction,
+    memory_gate_backward: CudaFunction,
     row_dot: CudaFunction,
     stats: CudaFunction,
     grad_probabilities: CudaFunction,
@@ -133,6 +137,8 @@ impl ModelKernels {
             quantize_e4m3: get("quantize_rows_e4m3")?,
             dequantize_q4: get("dequantize_q4")?,
             gemv_q8: get("gemv_q8")?,
+            swiglu_bf16: get("swiglu_bf16")?,
+            swiglu_bf16_backward: get("swiglu_bf16_backward")?,
             swiglu_forward: get("swiglu_fwd")?,
             swiglu_backward: get("swiglu_bwd")?,
             adaln_modulate: get("adaln_modulate")?,
@@ -148,6 +154,8 @@ impl ModelKernels {
             scatter_scaled: get("scatter_add_scaled")?,
             scatter: get("scatter_add_rows")?,
             scatter_negated: get("scatter_rows_neg")?,
+            memory_gate: get("memory_gate")?,
+            memory_gate_backward: get("memory_gate_backward")?,
             row_dot: get("row_dot_scatter")?,
             stats: get("moe_stats")?,
             grad_probabilities: get("moe_grad_probs")?,
@@ -366,8 +374,6 @@ struct DeviceMemory {
     /// `token_width + 1`.
     width: usize,
     d_model: usize,
-    /// `0..count`, the identity row map of the row kernels.
-    rows_of: CudaSlice<u32>,
     /// The block each fusion sits before.
     before: Vec<usize>,
     fusions: Vec<FusionWeights>,
@@ -385,10 +391,12 @@ struct FusionWeights {
 
 /// `data`, `cols` wide, with `column` appended as one more column.
 fn with_column(data: &[f32], cols: usize, column: &[f32]) -> Vec<f32> {
-    data.chunks(cols)
-        .zip(column)
-        .flat_map(|(row, &last)| row.iter().copied().chain(std::iter::once(last)))
-        .collect()
+    let mut result = Vec::with_capacity(data.len() + column.len());
+    for (row, &bias) in data.chunks_exact(cols).zip(column) {
+        result.extend_from_slice(row);
+        result.push(bias);
+    }
+    result
 }
 
 impl DeviceMemory {
@@ -425,7 +433,6 @@ impl DeviceMemory {
             count,
             width: memory.cols + 1,
             d_model,
-            rows_of: gpu.upload_indices(&(0..count as u32).collect::<Vec<_>>())?,
             before: before.to_vec(),
             fusions,
         })
@@ -438,13 +445,12 @@ struct FusionSaved {
     hidden: CudaSlice<f32>,
     key: CudaSlice<f32>,
     value: CudaSlice<f32>,
-    query_normed: CudaSlice<f32>,
+    query_normed: Act,
     query_inverse_rms: CudaSlice<f32>,
-    key_normed: CudaSlice<f32>,
+    key_normed: Act,
     key_inverse_rms: CudaSlice<f32>,
-    scores: Vec<f32>,
-    gates: Vec<f32>,
-    gates_device: CudaSlice<f32>,
+    gate_slope: CudaSlice<f32>,
+    gates: CudaSlice<f32>,
 }
 
 /// `dL/dmemory` and each fusion's gradients, summed on the device over a
@@ -484,60 +490,48 @@ impl<'m> MemoryGrads<'m> {
         fusions: &mut [crate::ngram_memory::MemoryFusion],
     ) -> Result<Matrix, NetworkError> {
         let width = self.memory.width;
-        let strip = |values: &[f32]| -> (Vec<f32>, Vec<f32>) {
-            let weight = values
-                .chunks(width)
-                .flat_map(|row| &row[..width - 1])
-                .copied()
-                .collect();
-            let last = values.chunks(width).map(|row| row[width - 1]).collect();
-            (weight, last)
-        };
-        let add = |param: &mut Param, values: &[f32]| {
-            if !param.is_frozen() {
-                Gpu::accumulate_host_grad(param, values);
-            }
-        };
+        // Add the packed gradients directly, without allocating a dense
+        // matrix and bias vector for each projection.
         for (fusion, grads) in fusions.iter_mut().zip(&self.fusions) {
-            let (key, key_bias) = strip(&gpu.download(&grads[0])?);
-            let (value, value_bias) = strip(&gpu.download(&grads[1])?);
-            add(&mut fusion.key.weight, &key);
-            add(&mut fusion.key_bias, &key_bias);
-            add(&mut fusion.value.weight, &value);
-            add(&mut fusion.value_bias, &value_bias);
-            add(&mut fusion.query_norm.weight, &gpu.download(&grads[2])?);
-            add(&mut fusion.key_norm.weight, &gpu.download(&grads[3])?);
+            for (linear, bias, source) in [
+                (&mut fusion.key, &mut fusion.key_bias, &grads[0]),
+                (&mut fusion.value, &mut fusion.value_bias, &grads[1]),
+            ] {
+                let values = gpu.download(source)?;
+                if !linear.weight.is_frozen() {
+                    for (dst, src) in linear
+                        .weight
+                        .grad
+                        .data
+                        .chunks_exact_mut(width - 1)
+                        .zip(values.chunks_exact(width))
+                    {
+                        for (g, x) in dst.iter_mut().zip(src) {
+                            *g += x;
+                        }
+                    }
+                }
+                if !bias.is_frozen() {
+                    for (g, src) in bias.grad.data.iter_mut().zip(values.chunks_exact(width)) {
+                        *g += src[width - 1];
+                    }
+                }
+            }
+            for (norm, source) in [
+                (&mut fusion.query_norm.weight, &grads[2]),
+                (&mut fusion.key_norm.weight, &grads[3]),
+            ] {
+                if !norm.is_frozen() {
+                    Gpu::accumulate_host_grad(norm, &gpu.download(source)?);
+                }
+            }
         }
-        let (grad, _) = strip(&gpu.download(&self.rows)?);
+        let mut grad = Vec::with_capacity(self.memory.count * (width - 1));
+        for row in gpu.download(&self.rows)?.chunks_exact(width) {
+            grad.extend_from_slice(&row[..width - 1]);
+        }
         Ok(Matrix::from_vec(self.memory.count, width - 1, grad))
     }
-}
-
-/// `out[r] = <a[r], b[r]>` over `rows` rows `width` wide.
-fn row_dot(
-    gpu: &Gpu<'_>,
-    rows_of: &CudaSlice<u32>,
-    a: &CudaSlice<f32>,
-    b: &CudaSlice<f32>,
-    rows: usize,
-    width: usize,
-) -> Result<Vec<f32>, NetworkError> {
-    let mut out = gpu.zeros(rows)?;
-    unsafe {
-        gpu.context
-            .stream
-            .launch_builder(&gpu.context.model.row_dot)
-            .arg(&mut out)
-            .arg(rows_of)
-            .arg(a)
-            .arg(rows_of)
-            .arg(b)
-            .arg(&(rows as i32))
-            .arg(&(width as i32))
-            .launch(warp_per_row_grid(rows))
-            .map_err(cuda_err("row dot kernel"))?;
-    }
-    gpu.download(&out)
 }
 
 /// The host's `MemoryFusion::forward` on the device: `h + a * (W_V m + b_V)`
@@ -571,50 +565,32 @@ fn fuse_forward(
     let norm = |input: &CudaSlice<f32>, weight: &CudaSlice<f32>, eps: f32| {
         let (normed, inverse, _) =
             gpu.rmsnorm(input, &weight.as_view(), rows, d_model, eps, false, false)?;
-        let normed = gpu
-            .context
-            .stream
-            .clone_dtod(&normed.wide())
-            .map_err(cuda_err("device copy"))?;
         Ok::<_, NetworkError>((normed, inverse))
     };
     let key = project(&weights.key)?;
     let value = project(&weights.value)?;
     let (query_normed, query_inverse_rms) = norm(&hidden, &weights.query_norm, weights.eps.0)?;
     let (key_normed, key_inverse_rms) = norm(&key, &weights.key_norm, weights.eps.1)?;
-    // The gate is a host function of one score a row, so a fusion
-    // reads back `rows` floats (and its backward as many); a device gate
-    // kernel drops the two syncs if a profile shows them.
-    let scale = 1.0 / (d_model as f32).sqrt();
-    let scores: Vec<f32> = row_dot(
-        gpu,
-        &memory.rows_of,
-        &query_normed,
-        &key_normed,
-        rows,
-        d_model,
-    )?
-    .into_iter()
-    .map(|dot| dot * scale)
-    .collect();
-    let gates: Vec<f32> = scores
-        .iter()
-        .map(|&score| crate::ngram_memory::gate(score))
-        .collect();
-    let gates_device = gpu.upload(&gates)?;
-    let mut output = gpu
-        .context
-        .stream
-        .clone_dtod(&hidden)
-        .map_err(cuda_err("device copy"))?;
-    gpu.scatter_scaled(
-        &mut output,
-        &value,
-        &memory.rows_of,
-        &gates_device,
-        rows,
-        d_model,
-    )?;
+    let mut gates = gpu.uninit(rows)?;
+    let mut gate_slope = gpu.uninit(rows)?;
+    let mut output = gpu.uninit(rows * d_model)?;
+    unsafe {
+        gpu.context
+            .stream
+            .launch_builder(&gpu.context.model.memory_gate)
+            .arg(&mut output)
+            .arg(&mut gates)
+            .arg(&mut gate_slope)
+            .arg(&hidden)
+            .arg(&value)
+            .arg(&query_normed.wide())
+            .arg(&key_normed.wide())
+            .arg(&(rows as i32))
+            .arg(&(d_model as i32))
+            .arg(&(1.0 / (d_model as f32).sqrt()))
+            .launch(warp_per_row_grid(rows))
+            .map_err(cuda_err("memory gate"))?;
+    }
     Ok((
         output,
         FusionSaved {
@@ -626,9 +602,8 @@ fn fuse_forward(
             query_inverse_rms,
             key_normed,
             key_inverse_rms,
-            scores,
+            gate_slope,
             gates,
-            gates_device,
         },
     ))
 }
@@ -656,30 +631,28 @@ fn fuse_backward(
         grad_key_norm,
     ] = &mut fusions[saved.point];
     let (rows, d_model, width) = (memory.count, memory.d_model, memory.width);
-    let scale = 1.0 / (d_model as f32).sqrt();
-    let grad_scores: Vec<f32> = row_dot(
-        gpu,
-        &memory.rows_of,
-        grad_output,
-        &saved.value,
-        rows,
-        d_model,
-    )?
-    .iter()
-    .zip(saved.scores.iter().zip(&saved.gates))
-    .map(|(grad_gate, (&score, &gate))| {
-        grad_gate * crate::ngram_memory::gate_slope(score, gate) * scale
-    })
-    .collect();
-    let grad_scores = gpu.upload(&grad_scores)?;
-    let scaled = |source: &CudaSlice<f32>, by: &CudaSlice<f32>| {
-        let mut out = gpu.zeros(rows * d_model)?;
-        gpu.scatter_scaled(&mut out, source, &memory.rows_of, by, rows, d_model)?;
-        Ok::<_, NetworkError>(out)
-    };
-    let grad_value = scaled(grad_output, &saved.gates_device)?;
-    let grad_query_normed = scaled(&saved.key_normed, &grad_scores)?;
-    let grad_key_normed = scaled(&saved.query_normed, &grad_scores)?;
+    let mut grad_value = gpu.uninit(rows * d_model)?;
+    let mut grad_query_normed = gpu.uninit(rows * d_model)?;
+    let mut grad_key_normed = gpu.uninit(rows * d_model)?;
+    unsafe {
+        gpu.context
+            .stream
+            .launch_builder(&gpu.context.model.memory_gate_backward)
+            .arg(&mut grad_value)
+            .arg(&mut grad_query_normed)
+            .arg(&mut grad_key_normed)
+            .arg(grad_output)
+            .arg(&saved.value)
+            .arg(&saved.query_normed.wide())
+            .arg(&saved.key_normed.wide())
+            .arg(&saved.gates)
+            .arg(&saved.gate_slope)
+            .arg(&(rows as i32))
+            .arg(&(d_model as i32))
+            .arg(&(1.0 / (d_model as f32).sqrt()))
+            .launch(warp_per_row_grid(rows))
+            .map_err(cuda_err("memory gate backward"))?;
+    }
     let (grad_hidden, grad_hidden_act) = gpu.rmsnorm_backward(
         &saved.hidden,
         &grad_query_normed,
@@ -951,9 +924,10 @@ impl MixerCache {
     }
 }
 
-/// A Gated DeltaNet layer's input, FP32, and its forward activations. The
-/// weights are packed again from the parameters in the backward pass.
+/// Keep BF16 projections for both passes. The wide path rebuilds its
+/// weight buffers in backward to bound peak device memory.
 struct GatedDeltaCache {
+    weights: Option<crate::gpu_gated_delta::DeviceGatedDelta>,
     input: CudaSlice<f32>,
     acts: crate::gpu_gated_delta::GatedDeltaActivations,
 }
@@ -978,11 +952,22 @@ struct AttentionCache {
     joined: Option<Joined>,
 }
 
+enum GateUp {
+    Wide(CudaSlice<f32>),
+    Bf16(Act),
+}
+impl GateUp {
+    fn wide(&self) -> &CudaSlice<f32> {
+        let Self::Wide(w) = self else { unreachable!() };
+        w
+    }
+}
+
 /// The three buffers a SwiGLU backward pass cannot recover from its output.
 pub(crate) struct SwiGluCache {
     /// Gate and up in one buffer, two halves of every row, because they are
     /// produced by one GEMM at twice the width.
-    pub(crate) gate_up: CudaSlice<f32>,
+    gate_up: GateUp,
     pub(crate) hidden: Act,
     /// The gate and up weights concatenated, which the input gradient reads
     /// again in the backward pass.
@@ -1107,7 +1092,11 @@ impl Gpu<'_> {
                 .arg(src)
                 .arg(&(n as i32))
                 .arg(&i32::from(narrow))
-                .launch(cfg(n))
+                .launch(cfg(if narrow && n.is_multiple_of(4) {
+                    n / 4
+                } else {
+                    n
+                }))
                 .map_err(cuda_err("activation cast kernel"))?;
         }
         Ok(())
@@ -4150,7 +4139,7 @@ pub(crate) fn stack_backward(
         None => None,
     };
     // Slot 0 is the final norm's, which this stack does not have.
-    let mut grad_norms = gpu.zeros(norm_slots(blocks.len()) * d_model)?;
+    let mut grad_norms = gpu.zeros(norm_size(blocks, d_model))?;
     let grad = backward_stack(&gpu, blocks, stack, grad, grad_act, &mut grad_norms, None)?;
     let values = gpu.download(&grad_norms)?;
     accumulate_block_norms(blocks, &values, d_model);
@@ -4203,6 +4192,15 @@ fn backward_stack(
             )
         })
         .collect();
+    let mut latent = latent_start(blocks.len(), d_model);
+    let latent_offsets: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let offset = latent;
+            latent += latent_width(block);
+            offset
+        })
+        .collect();
     let mut frozen_grad: Option<CudaSlice<f32>> = None;
     for (position, (&index, saved)) in schedule.iter().zip(&stack.blocks).enumerate().rev() {
         let block = &mut blocks[index];
@@ -4240,6 +4238,7 @@ fn backward_stack(
             stack,
             grad_norms,
             index,
+            latent_offsets[index],
         )?;
         // A read-only row's input gradient skips the fusion and the blocks
         // below: its input was the frozen stream.
@@ -4288,7 +4287,13 @@ fn backward_stack(
 /// norm weights.
 fn accumulate_block_norms(blocks: &mut [TransformerBlock], values: &[f32], d_model: usize) {
     let at = |slot: usize| &values[slot * d_model..(slot + 1) * d_model];
+    let mut latent = latent_start(blocks.len(), d_model);
     for (index, block) in blocks.iter_mut().enumerate() {
+        if let Mixer::Mla(mla) = &mut block.mixer {
+            let end = latent + mla.config().kv_rank;
+            Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &values[latent..end]);
+            latent = end;
+        }
         let (attention, feed_forward) = norm_slot(index);
         Gpu::accumulate_host_grad(&mut block.attention_norm.weight, at(attention));
         Gpu::accumulate_host_grad(&mut block.feed_forward_norm.weight, at(feed_forward));
@@ -4559,10 +4564,16 @@ fn forward_mixer(
         .map(MixerCache::Attention),
         Mixer::GatedDelta(layer) => {
             let gdn = gated_delta_gpu(gpu)?;
-            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
-            // One FP32 copy of the normed input per layer, widened
-            // from BF16 under mixed precision, because the layer's kernels
-            // are FP32 only; BF16 kernels if a profile ever shows the casts.
+            // Packed gradient accumulation requires Q/K/V to freeze as a unit.
+            let packed = gpu.context.can_fuse_sgd()
+                && rows >= 256
+                && layer.d_model() >= 512
+                && [&layer.query, &layer.key, &layer.value, &layer.output]
+                    .iter()
+                    .all(|l| !l.weight.is_frozen());
+            let weights =
+                crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer, packed)?;
+            // The gate and decay projections still consume FP32 activations.
             let input = gpu.widened(attention_normed, rows * weights.d_model)?;
             let valid = gpu
                 .context
@@ -4583,6 +4594,7 @@ fn forward_mixer(
                 1.0,
             )?;
             Ok(MixerCache::GatedDelta(Box::new(GatedDeltaCache {
+                weights: packed.then_some(weights),
                 input,
                 acts,
             })))
@@ -5138,18 +5150,51 @@ pub(crate) fn forward_swiglu(
     let weights = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, false), || {
         gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow)
     })?;
-    let mut gate_up = gpu.uninit(rows * 2 * width)?;
-    gpu.project(
-        &weights,
-        2 * width,
-        inner,
-        &input.all(),
-        narrow,
-        &mut gate_up.slice_mut(..),
-        rows,
-        0.0,
-    )?;
-    let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
+    let (gate_up, hidden) = if narrow
+        && gpu.context.bf16_swiglu
+        && gpu.context.can_fuse_sgd()
+        && width.is_multiple_of(4)
+        && weights.scales.is_none()
+        && rows >= 256
+    {
+        let mut pair = gpu.act(rows * 2 * width, true)?;
+        gpu.linear_packed_act(
+            &weights.all(),
+            2 * width,
+            inner,
+            &input.all(),
+            true,
+            &mut pair,
+            rows,
+        )?;
+        let mut hidden = gpu.act(rows * width, true)?;
+        unsafe {
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.swiglu_bf16)
+                .arg(hidden.destination())
+                .arg(&pair.bytes)
+                .arg(&(rows as i32))
+                .arg(&((width / 4) as i32))
+                .launch(cfg(rows * width / 4))
+                .map_err(cuda_err("BF16 SwiGLU"))?;
+        }
+        (GateUp::Bf16(pair), hidden)
+    } else {
+        let mut gate_up = gpu.uninit(rows * 2 * width)?;
+        gpu.project(
+            &weights,
+            2 * width,
+            inner,
+            &input.all(),
+            narrow,
+            &mut gate_up.slice_mut(..),
+            rows,
+            0.0,
+        )?;
+        let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
+        (GateUp::Wide(gate_up), hidden)
+    };
     let down = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, true), || {
         gpu.decode_pack(&[&ffn.down], narrow)
     })?;
@@ -5650,7 +5695,7 @@ fn forward_moe(
             mass: sums[..experts].to_vec(),
             input: gathered,
             expert: SwiGluCache {
-                gate_up,
+                gate_up: GateUp::Wide(gate_up),
                 hidden,
                 weights: expert_weights,
                 down: Some(down_weights),
@@ -5694,7 +5739,15 @@ pub(crate) fn backward(
         gpu.accumulate_weight_grad(head, &upstream, &cache.final_output.wide(), rows)?;
     }
 
-    backward_from_final(model, context, cache, &grad_final, None, None)
+    backward_from_final(
+        model,
+        context,
+        cache,
+        cache.memory.as_ref(),
+        &grad_final,
+        None,
+        None,
+    )
 }
 
 /// Forward, loss and backward with the logits never leaving the device.
@@ -5745,7 +5798,7 @@ pub(crate) fn train_step(
     }
     let targets = causal_targets(batch, vocab)?;
 
-    let cache = forward_hidden(model, context, batch, memory, true, carry)?;
+    let mut cache = forward_hidden(model, context, batch, memory, true, carry)?;
     let gpu = Gpu { context };
     let rows = cache.stack.rows;
     let pass = if mtp {
@@ -5812,17 +5865,20 @@ pub(crate) fn train_step(
     };
     // After the backward pass, not before: this download drains the stream,
     // and the backward pass does not need the value.
+    let stack_loss = cache.stack.auxiliary_loss;
+    let memory = cache.memory.take();
     let grad_memory = backward_from_final(
         model,
         context,
-        &cache,
+        cache,
+        memory.as_ref(),
         &grad_final,
         grad_trunk.as_ref(),
         prefetch,
     )?;
     let loss = gpu.download(&loss)?;
     let lm_loss = loss[0] / predicted as f32;
-    let mut auxiliary_loss = cache.stack.auxiliary_loss + loss[1] / predicted as f32;
+    let mut auxiliary_loss = stack_loss + loss[1] / predicted as f32;
     let mut mtp_loss = 0.0;
     if let Some(pass) = &pass {
         let mut total = 0.0;
@@ -6081,10 +6137,11 @@ fn mtp_backward(
     let rows = trunk.stack.rows;
     let d_model = model.config.d_model;
     let head = model.mtp.as_mut().expect("a pass implies a head");
-    // Slot 0 is the shared final norm, 1 and 2 the block's, then the hidden
-    // and embedding norms; every depth adds into the same five.
-    let mut grad_norms = gpu.zeros(5 * d_model)?;
-    let slot = |index: usize| index * d_model..(index + 1) * d_model;
+    // Keep the hidden and embedding gradients after the shared block norms.
+    let end = norm_size(std::slice::from_ref(&head.block), d_model);
+    let mut grad_norms = gpu.zeros(end + 2 * d_model)?;
+    let hidden_slot = end..end + d_model;
+    let embedding_slot = end + d_model..end + 2 * d_model;
     let mut carry: Option<CudaSlice<f32>> = None;
     for (index, depth) in pass.depths.iter().enumerate().rev() {
         let grad = &grads[index];
@@ -6094,7 +6151,7 @@ fn mtp_backward(
             grad,
             &trunk.final_weight,
             &depth.final_inverse_rms,
-            &mut grad_norms.slice_mut(slot(0)),
+            &mut grad_norms.slice_mut(0..d_model),
             carry.as_ref().unwrap_or(grad),
             carry.is_some(),
             stack_operand(gpu, blocks, Some(0)),
@@ -6160,7 +6217,7 @@ fn mtp_backward(
             &grad_halves[0],
             &pass.hidden_weight,
             &depth.hidden_inverse_rms,
-            &mut grad_norms.slice_mut(slot(3)),
+            &mut grad_norms.slice_mut(hidden_slot.clone()),
             &grad_halves[0],
             false,
             None,
@@ -6172,7 +6229,7 @@ fn mtp_backward(
             &grad_halves[1],
             &pass.embedding_weight,
             &depth.embedded_inverse_rms,
-            &mut grad_norms.slice_mut(slot(4)),
+            &mut grad_norms.slice_mut(embedding_slot.clone()),
             &grad_halves[1],
             false,
             None,
@@ -6198,10 +6255,10 @@ fn mtp_backward(
     }
 
     let values = gpu.download(&grad_norms)?;
-    Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[slot(0)]);
+    Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[0..d_model]);
     accumulate_block_norms(std::slice::from_mut(&mut head.block), &values, d_model);
-    Gpu::accumulate_host_grad(&mut head.hidden_norm.weight, &values[slot(3)]);
-    Gpu::accumulate_host_grad(&mut head.embedding_norm.weight, &values[slot(4)]);
+    Gpu::accumulate_host_grad(&mut head.hidden_norm.weight, &values[hidden_slot]);
+    Gpu::accumulate_host_grad(&mut head.embedding_norm.weight, &values[embedding_slot]);
     Ok(carry)
 }
 
@@ -7550,19 +7607,21 @@ fn rmsnorm_smem(cols: usize) -> Option<u32> {
 fn backward_from_final(
     model: &mut TransformerLm,
     context: &Arc<GpuContext>,
-    cache: &GpuCache,
+    saved: impl std::borrow::Borrow<GpuCache>,
+    memory: Option<&DeviceMemory>,
     grad_final: &CudaSlice<f32>,
     grad_trunk: Option<&CudaSlice<f32>>,
     mut prefetch: Option<&mut crate::multi_gpu::pipeline::Window<'_>>,
 ) -> Result<Matrix, NetworkError> {
     let gpu = Gpu { context };
+    let cache = saved.borrow();
     let rows = cache.stack.rows;
     let d_model = model.config.d_model;
 
     // Every RMSNorm scale gradient in the model, in one buffer: slot 0 is the
     // final norm, then two slots per block. See [`Gpu::accumulate_host_grad`]
     // for why they are not downloaded where they are produced.
-    let mut grad_norms = gpu.zeros(norm_slots(model.blocks.len()) * d_model)?;
+    let mut grad_norms = gpu.zeros(norm_size(&model.blocks, d_model))?;
     let (grad_hidden, grad_hidden_act) = gpu.rmsnorm_backward(
         &cache.final_input,
         grad_final,
@@ -7582,9 +7641,7 @@ fn backward_from_final(
         .ngram_memory
         .as_ref()
         .map_or(0, crate::NgramMemoryConfig::token_width);
-    let mut grad_memory = cache
-        .memory
-        .as_ref()
+    let mut grad_memory = memory
         .map(|memory| MemoryGrads::new(&gpu, memory))
         .transpose()?;
     let mut grad_hidden = backward_stack(
@@ -7646,8 +7703,10 @@ fn backward_from_final(
         }
     }
 
-    // The one host round trip of the backward pass, after everything else is
-    // enqueued.
+    // A standalone training step owns the cache. Enqueue its stream-ordered
+    // releases while the GPU is still busy instead of after the first sync.
+    // The separate backward API borrows its cache and can reuse it.
+    drop(saved);
     let values = gpu.download(&grad_norms)?;
     Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[..d_model]);
     accumulate_block_norms(&mut model.blocks, &values, d_model);
@@ -7794,9 +7853,19 @@ fn backward_routed(
     )
 }
 
-/// Slots in the scale-gradient block: the final norm, then two per block.
-fn norm_slots(blocks: usize) -> usize {
-    1 + 2 * blocks
+/// The final norm and two block norms per layer precede a packed tail of
+/// variable-width MLA latent norms. Repeated passes add to the same ranges.
+fn latent_start(count: usize, d_model: usize) -> usize {
+    (1 + 2 * count) * d_model
+}
+fn latent_width(block: &TransformerBlock) -> usize {
+    match &block.mixer {
+        Mixer::Mla(mla) => mla.config().kv_rank,
+        _ => 0,
+    }
+}
+fn norm_size(blocks: &[TransformerBlock], d_model: usize) -> usize {
+    latent_start(blocks.len(), d_model) + blocks.iter().map(latent_width).sum::<usize>()
 }
 
 /// The mixer half of [`decode_block`]: from the normed new rows to the branch
@@ -8703,6 +8772,7 @@ fn backward_block(
     batch: &GpuStack,
     grad_norms: &mut CudaSlice<f32>,
     index: usize,
+    latent_offset: usize,
 ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
     let rows = batch.rows;
     let d_model = block.d_model();
@@ -8821,7 +8891,15 @@ fn backward_block(
         None => grad_residual_act,
     };
 
-    let grad_attention_normed = backward_mixer(gpu, block, cache, &grad_residual_act, batch)?;
+    let grad_attention_normed = backward_mixer(
+        gpu,
+        block,
+        cache,
+        &grad_residual_act,
+        batch,
+        grad_norms,
+        latent_offset,
+    )?;
 
     let (grad_input, grad_input_act) = gpu.rmsnorm_backward(
         &cache.input,
@@ -8850,6 +8928,8 @@ fn backward_mixer(
     cache: &BlockCache,
     grad_output: &Act,
     batch: &GpuStack,
+    grad_norms: &mut CudaSlice<f32>,
+    latent_offset: usize,
 ) -> Result<CudaSlice<f32>, NetworkError> {
     match (&mut block.mixer, &cache.mixer) {
         (Mixer::Attention(attention), MixerCache::Attention(mixer)) => backward_attention(
@@ -8862,23 +8942,26 @@ fn backward_mixer(
         ),
         (Mixer::GatedDelta(layer), MixerCache::GatedDelta(cache)) => {
             let gdn = gated_delta_gpu(gpu)?;
-            let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
+            let fresh;
+            let weights = if let Some(weights) = &cache.weights {
+                weights
+            } else {
+                fresh = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer, false)?;
+                &fresh
+            };
             let mut grads = weights.gradient_buffers(gpu)?;
-            let grad_output = gpu
-                .context
-                .stream
-                .clone_dtod(&grad_output.wide())
-                .map_err(cuda_err("device copy"))?;
             let layout = crate::batch::Layout {
                 seq_len: Some(batch.seq_len),
                 valid: None,
             };
+            let direct = cache.weights.is_some();
             let grad_input = gdn.backward(
-                &weights,
+                weights,
                 &mut grads,
+                direct.then_some(layer),
                 &cache.acts,
                 &cache.input,
-                &grad_output,
+                &grad_output.wide(),
                 batch.rows,
                 layout,
             )?;
@@ -8886,23 +8969,19 @@ fn backward_mixer(
             Ok(grad_input)
         }
         (Mixer::Mla(mla), MixerCache::Mla(mixer)) => {
-            // One small download per MLA layer for the latent norm's
-            // scale gradient; give it a slot in `grad_norms` if it shows up.
-            let mut grad_norm = gpu.zeros(mla.config().kv_rank)?;
-            let grad_input = crate::gpu_mla::backward(
+            let end = latent_offset + mla.config().kv_rank;
+            crate::gpu_mla::backward(
                 gpu,
                 mla,
                 mixer,
                 &cache.attention_normed,
                 grad_output,
-                &mut grad_norm.slice_mut(..),
+                &mut grad_norms.slice_mut(latent_offset..end),
                 padding(&batch.valid, batch.valid_tokens, batch.rows),
                 batch.rows,
                 batch.seq_len,
                 batch.sequences,
-            )?;
-            Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &gpu.download(&grad_norm)?);
-            Ok(grad_input)
+            )
         }
         _ => Err(NetworkError::Cuda(
             "the device cache does not match the layer that produced it".into(),
@@ -9290,40 +9369,75 @@ pub(crate) fn backward_swiglu(
         .down
         .as_ref()
         .ok_or_else(|| NetworkError::Cuda("the SwiGLU cache has no down projection".into()))?;
-    let mut grad_hidden = gpu.uninit(rows * width)?;
-    if !(narrow
-        && ffn.down.lora.is_none()
-        && crate::gpu_transformer::spark_fp8::backward_pair(
-            gpu.context,
-            &down.all(),
-            &cache.hidden.all(),
-            &grad_output.all(),
-            &mut grad_hidden,
-            &mut [device_of_mut(&mut ffn.down)?],
-            rows,
-        )?)
-    {
+    let grad_gate_up = if let GateUp::Bf16(pair) = &cache.gate_up {
+        let mut grad_hidden = gpu.act(rows * width, true)?;
         gpu.linear_packed_backward_input(
             &down.all(),
             inner,
             width,
-            &grad_output_act.all(),
-            narrow,
-            false,
-            &mut grad_hidden,
+            &grad_output.all(),
+            true,
+            true,
+            grad_hidden.destination(),
             rows,
-            0.0,
+            0.,
         )?;
         gpu.accumulate_projection_grad(
             &mut ffn.down,
-            &grad_output_act.all(),
+            &grad_output.all(),
             &cache.hidden.all(),
-            narrow,
+            true,
             rows,
         )?;
-    }
-    let grad_gate_up = gpu.swiglu_backward(&cache.gate_up, &grad_hidden, rows, width, narrow)?;
-
+        let mut grad = gpu.act(rows * 2 * width, true)?;
+        unsafe {
+            gpu.context
+                .stream
+                .launch_builder(&gpu.context.model.swiglu_bf16_backward)
+                .arg(grad.destination())
+                .arg(&pair.bytes)
+                .arg(&grad_hidden.bytes)
+                .arg(&(rows as i32))
+                .arg(&((width / 4) as i32))
+                .launch(cfg(rows * width / 4))
+                .map_err(cuda_err("BF16 SwiGLU backward"))?;
+        }
+        grad
+    } else {
+        let mut grad_hidden = gpu.uninit(rows * width)?;
+        if !(narrow
+            && ffn.down.lora.is_none()
+            && crate::gpu_transformer::spark_fp8::backward_pair(
+                gpu.context,
+                &down.all(),
+                &cache.hidden.all(),
+                &grad_output.all(),
+                &mut grad_hidden,
+                &mut [device_of_mut(&mut ffn.down)?],
+                rows,
+            )?)
+        {
+            gpu.linear_packed_backward_input(
+                &down.all(),
+                inner,
+                width,
+                &grad_output_act.all(),
+                narrow,
+                false,
+                &mut grad_hidden,
+                rows,
+                0.0,
+            )?;
+            gpu.accumulate_projection_grad(
+                &mut ffn.down,
+                &grad_output_act.all(),
+                &cache.hidden.all(),
+                narrow,
+                rows,
+            )?;
+        }
+        gpu.swiglu_backward(cache.gate_up.wide(), &grad_hidden, rows, width, narrow)?
+    };
     // The fused projection *writes* `grad_input`, and in the MoE layer the
     // shared expert runs before anything scatters into the same buffer. That is
     // what lets the caller leave it uninitialized.
@@ -9494,8 +9608,13 @@ fn backward_moe(
             )?;
         }
 
-        let grad_gate_up =
-            gpu.swiglu_backward(&cache.expert.gate_up, &grad_hidden, routed, width, narrow)?;
+        let grad_gate_up = gpu.swiglu_backward(
+            cache.expert.gate_up.wide(),
+            &grad_hidden,
+            routed,
+            width,
+            narrow,
+        )?;
 
         let packed_stride = 2 * width * d_model;
         let mut grad_expert_input = if grouped {

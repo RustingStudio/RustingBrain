@@ -28,9 +28,9 @@ synchronization at the end. Startup and initial compilation are excluded.
 ## What RustingBrain optimized
 
 Set `RB_CUDA_AUTOTUNE=1` before creating the CUDA context. For large
-BF16 products with FP32 outputs, the library times cuBLASLt candidates
+BF16 products with FP32 or BF16 outputs, the library times cuBLASLt candidates
 on scratch storage and caches a plan for each shape, transpose and
-stride combination. The cache holds up to 64 plans per context.
+stride combination and output type. The cache holds up to 64 plans per context.
 It uses a 32 MiB workspace and up to 64 MiB more during tuning. A shape
 with no usable plan takes the existing cuBLAS path.
 
@@ -45,6 +45,22 @@ Gradient accumulation, clipping, multi-GPU reduction and other optimizers
 keep separate updates. Only single-batch SGD was benchmarked here.
 Tuning is off by default because it adds startup time and memory use,
 and a short or variable-shape workload may see little benefit.
+
+### Subsequent CUDA changes
+
+The table above predates these changes. On SM 8.6, Gated DeltaNet
+specializes 64-token chunks for key/value dimensions 32/96 and 64/128.
+When each chunk has its own backward scratch slot, the reverse scan
+stores the innovation gradient there for the next kernel. Partial chunks
+and larger grids retain the general backward path.
+
+For the experimental SwiGLU path, set both `RB_CUDA_AUTOTUNE=1` and
+`RB_CUDA_BF16_SWIGLU=1` before creating a BF16 context. With at least
+256 rows and an intermediate width divisible by four, eligible dense
+layers store the gate and up projections and the hidden gradient in BF16.
+This adds rounding. Check convergence on your workload before enabling
+it for long runs. The Gated DeltaNet training cache also retains extra
+intermediates to avoid recomputing them during backpropagation.
 
 ## What PyTorch compiled
 

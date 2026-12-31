@@ -94,6 +94,7 @@ pub struct GpuContext {
     pub device: usize,
     pub(crate) stream: Arc<CudaStream>,
     pub(crate) blas: CudaBlas,
+    pub(crate) bf16_swiglu: bool,
     autotune: Option<std::sync::Mutex<autotune::Plans>>,
     /// Set by [`GpuContext::with_precision`]. Read by the training step, which
     /// runs the LM head in bf16 when it is on.
@@ -217,6 +218,7 @@ impl GpuContext {
             device,
             stream,
             blas,
+            bf16_swiglu: std::env::var("RB_CUDA_BF16_SWIGLU").as_deref() == Ok("1"),
             autotune: autotune::enabled(),
             mixed_precision,
             half_accumulate: false,
@@ -1575,7 +1577,7 @@ impl DeviceParam {
         let (d, _d) = self.negated_grad.device_ptr_mut(stream);
         // The narrow input spans were checked above. C and D are independent
         // FP32 allocations owned by this trainable parameter on this stream.
-        self.staged = unsafe { autotune::run(&self.context, &g, a, b, c, d)? };
+        self.staged = unsafe { autotune::run(&self.context, &g, a, b, c, d, false)? };
         if !self.staged {
             self.fused_sgd = None;
         }
@@ -2314,9 +2316,10 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     let (c_pointer, _c_guard) = c.device_ptr_mut(&context.stream);
     unsafe {
         if narrow
-            && !out_narrow
             && !half
-            && autotune::run(context, &config, a_pointer, b_pointer, c_pointer, c_pointer)?
+            && autotune::run(
+                context, &config, a_pointer, b_pointer, c_pointer, c_pointer, out_narrow,
+            )?
         {
             return Ok(());
         }
@@ -2865,6 +2868,69 @@ mod tests {
                 false
             }
             Err(error) => panic!("CUDA is present but the CUDA doctor failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn bf16_swiglu_tracks_wide_outputs_and_gradients_or_skips_without_device() {
+        use super::{DeviceParam, GpuContext};
+        use crate::{
+            ffn::SwiGlu,
+            gpu_model::{Gpu, backward_swiglu, forward_swiglu},
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::sync::Arc;
+        if !cuda_or_skip() {
+            return;
+        }
+        let run = |bf16| {
+            let mut ctx = GpuContext::with_precision(0, true).unwrap();
+            let config = Arc::get_mut(&mut ctx).unwrap();
+            config.autotune = Some(Default::default());
+            config.bf16_swiglu = bf16;
+            let gpu = Gpu { context: &ctx };
+            let (rows, d, width) = (256, 512, 768);
+            let mut ffn = SwiGlu::new(d, width, &mut StdRng::seed_from_u64(509));
+            for p in ffn.params_mut() {
+                p.device = Some(Box::new(
+                    DeviceParam::new(ctx.clone(), &p.value, false).unwrap(),
+                ));
+            }
+            let input = |offset| {
+                let values: Vec<_> = (0..rows * d)
+                    .map(|i| (((i + offset) * 31) % 139) as f32 / 69. - 1.)
+                    .collect();
+                let wide = gpu.upload(&values).unwrap();
+                gpu.narrowed(&wide.slice(..), values.len(), true).unwrap()
+            };
+            let x = input(0usize);
+            let mut output = gpu.zeros(rows * d).unwrap();
+            let cache = forward_swiglu(&gpu, &ffn, &x, &mut output, rows).unwrap();
+            let mut dx = gpu.uninit(rows * d).unwrap();
+            backward_swiglu(&gpu, &mut ffn, &cache, &x, &input(42), &mut dx, rows).unwrap();
+            let mut results = vec![gpu.download(&output).unwrap(), gpu.download(&dx).unwrap()];
+            for p in ffn.params_mut() {
+                p.device
+                    .as_ref()
+                    .unwrap()
+                    .download_grad(&mut p.grad)
+                    .unwrap();
+                results.push(p.grad.data.clone());
+            }
+            results
+        };
+        for (index, (actual, reference)) in run(true).iter().zip(run(false)).enumerate() {
+            let energy = reference.iter().map(|x| x * x).sum::<f32>();
+            let error = actual
+                .iter()
+                .zip(reference)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f32>();
+            let relative = (error / energy).sqrt();
+            assert!(
+                relative < 0.015,
+                "BF16 SwiGLU tensor {index}: relative error {relative}"
+            );
         }
     }
 

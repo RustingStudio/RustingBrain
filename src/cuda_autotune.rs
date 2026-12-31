@@ -1,4 +1,4 @@
-//! Per-context cuBLASLt plans for repeated BF16 products with FP32 outputs.
+//! Per-context cuBLASLt plans for repeated BF16 products with BF16 or FP32 outputs.
 use super::{GemmConfig, GpuContext, NetworkError};
 use cudarc::{
     cublaslt::sys as lt,
@@ -11,7 +11,7 @@ use std::{collections::HashMap, sync::Mutex};
 const MAX_PLANS: usize = 64;
 const MAX_OUTPUT: i64 = 16 * 1024 * 1024;
 const WORK: usize = 32 << 20;
-type Key = [i32; 10];
+type Key = [i32; 11];
 #[derive(Default)]
 pub(super) struct Plans {
     handle: lt::cublasLtHandle_t,
@@ -95,6 +95,7 @@ impl Plan {
             )
         }
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn tune(
         ctx: &GpuContext,
         handle: lt::cublasLtHandle_t,
@@ -103,6 +104,7 @@ impl Plan {
         a: u64,
         b: u64,
         source: Option<u64>,
+        bf16_out: bool,
     ) -> Option<Self> {
         use lt::{cublasLtMatmulDescAttributes_t::*, cudaDataType_t::*};
         let mut p = Self::default();
@@ -127,7 +129,13 @@ impl Plan {
             for (i, (r, c, ld, t, ty)) in [
                 (m, k, g.lda, g.transa as i32, CUDA_R_16BF),
                 (k, n, g.ldb, g.transb as i32, CUDA_R_16BF),
-                (m, n, g.ldc, 0, CUDA_R_32F),
+                (
+                    m,
+                    n,
+                    g.ldc,
+                    0,
+                    if bf16_out { CUDA_R_16BF } else { CUDA_R_32F },
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -212,13 +220,14 @@ pub(super) unsafe fn run(
     b: u64,
     c: u64,
     d: u64,
+    bf16_out: bool,
 ) -> Result<bool, NetworkError> {
     let Some(cache) = &ctx.autotune else {
         return Ok(false);
     };
     // Small standalone products rarely amortize Lt dispatch. An out-of-place
     // SGD product also eliminates a bandwidth-bound optimizer launch.
-    if (c == d && i128::from(g.m) * i128::from(g.n) * i128::from(g.k) < 1_200_000_000)
+    if (c == d && i128::from(g.m) * i128::from(g.n) * i128::from(g.k) < 90_000_000)
         || g.m < 256
         || g.n < 256
         || g.k < 256
@@ -239,6 +248,7 @@ pub(super) unsafe fn run(
         g.ldc,
         i32::from(g.beta != 0.0),
         i32::from(c != d),
+        i32::from(bf16_out),
     ];
     let mut plans = cache
         .lock()
@@ -261,10 +271,9 @@ pub(super) unsafe fn run(
         }
         let Some(buf) = work else { return Ok(false) };
         let (work, _guard) = buf.device_ptr_mut(&ctx.stream);
-        let Some(plan) = choices
-            .entry(key)
-            .or_insert_with(|| Plan::tune(ctx, handle, work, g, a, b, (c != d).then_some(c)))
-        else {
+        let Some(plan) = choices.entry(key).or_insert_with(|| {
+            Plan::tune(ctx, handle, work, g, a, b, (c != d).then_some(c), bf16_out)
+        }) else {
             return Ok(false);
         };
         let status = plan.launch(ctx, handle, work, g, a, b, c, d);

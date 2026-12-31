@@ -1,5 +1,5 @@
 //! Gated DeltaNet on the device: the training forward of
-//! [`GatedDeltaNet`](crate::gated_delta::GatedDeltaNet), FP32 throughout.
+//! [`GatedDeltaNet`](crate::gated_delta::GatedDeltaNet), with FP32 recurrence.
 //!
 //! The projections are cuBLAS GEMMs; everything between them is a kernel from
 //! [`crate::cuda_gated_delta`]. `gdn_chunk_prepare` solves every chunk's
@@ -18,11 +18,11 @@ use crate::batch::Layout;
 use crate::cuda_gated_delta::{GdnKernels, kernels};
 use crate::cuda_training::{cfg, cuda_err};
 use crate::gated_delta::{GatedDeltaConfig, GatedDeltaNet};
-use crate::gpu_model::Gpu;
+use crate::gpu_model::{Act, Gpu};
 use crate::gpu_transformer::{gemm_lhs_transposed, gemm_plain, gemm_rhs_transposed};
 use crate::network::NetworkError;
 use crate::param::{Linear, Param};
-use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaSlice, CudaView, DevicePtr, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 /// Threads per block of the chunk kernels.
@@ -37,12 +37,44 @@ const SHARED_LIMIT: usize = 48 * 1024;
 /// `RmsNorm` epsilon of the output norm, as the host layer builds it.
 const NORM_EPS: f32 = 1e-6;
 
-/// One layer's weights in FP32 device buffers, row-major as on the host.
+/// The two large projections can stay in BF16 from forward to backward.
+/// Their gradients then go directly into the owning Linear parameters.
+enum Projection {
+    Wide(CudaSlice<f32>),
+    Packed(Arc<Act>),
+    DirectGradient,
+}
+
+impl Projection {
+    fn gradient(&self, gpu: &Gpu<'_>) -> Result<Self, NetworkError> {
+        match self {
+            Self::Wide(w) => Ok(Self::Wide(gpu.uninit(w.len())?)),
+            Self::Packed(_) => Ok(Self::DirectGradient),
+            _ => unreachable!(),
+        }
+    }
+    fn wide(&self) -> &CudaSlice<f32> {
+        let Self::Wide(w) = self else { unreachable!() };
+        w
+    }
+    fn wide_mut(&mut self) -> &mut CudaSlice<f32> {
+        let Self::Wide(w) = self else { unreachable!() };
+        w
+    }
+    fn packed(&self) -> &Act {
+        let Self::Packed(w) = self else {
+            unreachable!()
+        };
+        w
+    }
+}
+
+/// One layer's weights or gradients, row-major as on the host.
 pub(crate) struct DeviceGatedDelta {
     pub(crate) config: GatedDeltaConfig,
     pub(crate) d_model: usize,
     /// `W_q | W_k | W_v` stacked by rows, `[2 H d_k + H d_v, d_model]`.
-    pub(crate) qkv: CudaSlice<f32>,
+    qkv: Projection,
     pub(crate) decay: CudaSlice<f32>,
     pub(crate) write: CudaSlice<f32>,
     pub(crate) decay_bias: CudaSlice<f32>,
@@ -51,14 +83,23 @@ pub(crate) struct DeviceGatedDelta {
     pub(crate) gate_down: CudaSlice<f32>,
     pub(crate) gate_up: CudaSlice<f32>,
     pub(crate) norm: CudaSlice<f32>,
-    pub(crate) output: CudaSlice<f32>,
+    output: Projection,
 }
+
+type OutputGate = (
+    CudaSlice<f32>,
+    CudaSlice<f32>,
+    CudaSlice<f32>,
+    CudaSlice<f32>,
+);
 
 /// What one forward leaves behind for the backward pass.
 pub(crate) struct GatedDeltaActivations {
     pub(crate) output: CudaSlice<f32>,
-    /// `q | k | v` before the convolution. The backward recomputes the
-    /// convolution output from it.
+    // Packed projections keep their BF16 inputs for the weight gradient.
+    projected_inputs: [Option<Act>; 2],
+    conv: Option<CudaSlice<f32>>,
+    /// `q | k | v` before the convolution.
     pub(crate) pre: CudaSlice<f32>,
     /// After SiLU (equal to `pre` without a convolution); `v` is its last
     /// `H d_v` columns.
@@ -79,8 +120,9 @@ pub(crate) struct GatedDeltaActivations {
     /// `chunks + 1` states per (sequence, head): the state entering each chunk,
     /// then the final state.
     pub(crate) states: CudaSlice<f32>,
-    /// The recurrence output; the backward recomputes the norm and gate
-    /// from it and `gate_hidden` rather than keep four more `[rows, H d_v]`.
+    /// The packed path retains the output gate for backward. The wide path
+    /// recomputes it from the recurrence output and gate_hidden.
+    output_gate: Option<OutputGate>,
     pub(crate) o: CudaSlice<f32>,
     pub(crate) gate_hidden: CudaSlice<f32>,
     pub(crate) valid: CudaSlice<i32>,
@@ -116,6 +158,13 @@ impl ChunkShape {
         self.seq_len.div_ceil(self.chunk)
     }
 
+    fn full_scan(&self) -> bool {
+        self.chunk == 64
+            && matches!((self.key_dim, self.value_dim), (32, 96) | (64, 128))
+            && VALUE_TILE == 16
+            && self.seq_len.is_multiple_of(64)
+    }
+
     fn blocks(&self) -> usize {
         self.sequences * self.heads * self.chunks()
     }
@@ -144,6 +193,33 @@ impl<'a> Gdn<'a> {
             gpu: Gpu { context },
             kernels,
         })
+    }
+
+    fn large_project(
+        &self,
+        weight: &Projection,
+        units: usize,
+        cols: usize,
+        x: &CudaSlice<f32>,
+        rows: usize,
+    ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
+        if let Projection::Packed(w) = weight {
+            let input = self.gpu.narrowed(&x.slice(..), rows * cols, true)?;
+            let mut out = self.gpu.uninit(rows * units)?;
+            self.gpu.project(
+                w,
+                units,
+                cols,
+                &input.all(),
+                true,
+                &mut out.slice_mut(..),
+                rows,
+                0.,
+            )?;
+            Ok((out, Some(input)))
+        } else {
+            Ok((self.project(weight.wide(), units, cols, x, rows)?, None))
+        }
     }
 
     /// `x . weight^T` for a `[out_features, in_features]` weight.
@@ -719,11 +795,13 @@ impl<'a> Gdn<'a> {
         let tiles = dv.div_ceil(tile);
         let dims = [heads, dk, dv, shape.seq_len, c, chunks, tile].map(|v| v as i32);
         unsafe {
-            let mut b = self
-                .gpu
-                .context
-                .stream
-                .launch_builder(&self.kernels.chunk_scan);
+            let mut b = self.gpu.context.stream.launch_builder(
+                self.kernels
+                    .chunk_scan_full
+                    .as_ref()
+                    .filter(|_| shape.full_scan())
+                    .unwrap_or(&self.kernels.chunk_scan),
+            );
             b.arg(&mut o)
                 .arg(&mut states)
                 .arg(u)
@@ -753,7 +831,7 @@ impl<'a> Gdn<'a> {
         out_features: usize,
         in_features: usize,
         x: &CudaSlice<f32>,
-        grad_out: &CudaSlice<f32>,
+        grad_out: &impl DevicePtr<f32>,
         rows: usize,
         grad_in: &mut CudaSlice<f32>,
         keep: f32,
@@ -811,15 +889,19 @@ impl<'a> Gdn<'a> {
         // D holds dW^'s right side too, so it is the wider of d_v and d_k.
         let per = 3 * c * c + 2 * c * dv + c * dv.max(dk) + 2 * c * dk;
         let mut scratch = self.gpu.uninit(grid * per)?;
+        // The specialized reverse scan also fills dD in each item's scratch slot.
+        let reuse = shape.full_scan() && items == grid && self.kernels.chunk_dstate_full.is_some();
         let mut dstate = self.gpu.uninit(items * dv * dk)?;
         let tile = VALUE_TILE.min(dv);
         let dims = [heads, dk, dv, shape.seq_len, c, chunks].map(|v| v as i32);
         unsafe {
-            let mut b = self
-                .gpu
-                .context
-                .stream
-                .launch_builder(&self.kernels.chunk_dstate);
+            let mut b = self.gpu.context.stream.launch_builder(
+                self.kernels
+                    .chunk_dstate_full
+                    .as_ref()
+                    .filter(|_| reuse)
+                    .unwrap_or(&self.kernels.chunk_dstate),
+            );
             b.arg(&mut dstate)
                 .arg(grad_o)
                 .arg(&acts.w)
@@ -833,6 +915,9 @@ impl<'a> Gdn<'a> {
             });
             let tile_arg = tile as i32;
             b.arg(&tile_arg);
+            if reuse {
+                b.arg(&mut scratch);
+            }
             let shared = (2 * tile * (dk + 1) + c * tile + 2 * c) * 4;
             b.launch(blocks(pairs * dv.div_ceil(tile), shared))
                 .map_err(cuda_err("gdn_chunk_dstate"))?;
@@ -843,11 +928,13 @@ impl<'a> Gdn<'a> {
         let mut glog = self.gpu.uninit(rows * heads)?;
         let (ld, off) = (v_stride as i32, v_offset as i32);
         unsafe {
-            let mut b = self
-                .gpu
-                .context
-                .stream
-                .launch_builder(&self.kernels.chunk_backward);
+            let mut b = self.gpu.context.stream.launch_builder(
+                self.kernels
+                    .chunk_backward_full
+                    .as_ref()
+                    .filter(|_| reuse)
+                    .unwrap_or(&self.kernels.chunk_backward),
+            );
             b.arg(&mut gq)
                 .arg(&mut gk)
                 .arg(grad_act)
@@ -881,16 +968,58 @@ impl<'a> Gdn<'a> {
         Ok([gq, gk, gbeta, glog])
     }
 
-    /// Writes one set of gradients into fresh `gradient_buffers` and
+    #[allow(clippy::too_many_arguments)]
+    fn direct_projection(
+        &self,
+        parts: &mut [&mut Linear],
+        w: &Act,
+        input: &Act,
+        grad_out: &CudaView<'_, f32>,
+        rows: usize,
+        grad_in: &mut CudaSlice<f32>,
+        keep: f32,
+    ) -> Result<(), NetworkError> {
+        let cols = parts[0].in_features();
+        let units = parts.iter().map(|p| p.out_features()).sum();
+        let dy = self.gpu.narrowed(grad_out, rows * units, true)?;
+
+        if parts.len() == 1 {
+            self.gpu
+                .accumulate_projection_grad(parts[0], &dy.all(), &input.all(), true, rows)?;
+        } else {
+            self.gpu.accumulate_packed_projection_grad(
+                parts,
+                &dy.all(),
+                &input.all(),
+                true,
+                rows,
+            )?;
+        }
+        self.gpu.linear_packed_backward_input(
+            &w.all(),
+            units,
+            cols,
+            &dy.all(),
+            true,
+            false,
+            grad_in,
+            rows,
+            keep,
+        )
+    }
+
+    /// Packed projections accumulate into `direct`. All other gradients go
+    /// into fresh `gradient_buffers`. The backward pass
     /// returns `dL/dinput`. Mirrors [`GatedDeltaNet::backward`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn backward(
         &self,
         layer: &DeviceGatedDelta,
         grads: &mut DeviceGatedDelta,
+        mut direct: Option<&mut GatedDeltaNet>,
         acts: &GatedDeltaActivations,
         input: &CudaSlice<f32>,
-        grad_output: &CudaSlice<f32>,
+        grad_output: &CudaView<'_, f32>,
         rows: usize,
         layout: Layout<'_>,
     ) -> Result<CudaSlice<f32>, NetworkError> {
@@ -908,34 +1037,50 @@ impl<'a> Gdn<'a> {
             value_dim: dv,
         };
 
-        // out = W_o (norm(o) * sigmoid(W_g2 W_g1 x)), the norm and gate
-        // recomputed here and dropped before the recurrence's backward.
         let (grad_o, grad_gate_logit) = {
-            let gate_logit =
-                self.project(&layer.gate_up, values, c.gate_rank, &acts.gate_hidden, rows)?;
-            let (gated, normed, gate, inv_rms) =
-                self.out_norm_gate(&acts.o, &layer.norm, &gate_logit, rows, heads, dv)?;
-            drop(gate_logit);
+            let recomputed;
+            let (gated, normed, gate, inv_rms) = if let Some(saved) = &acts.output_gate {
+                saved
+            } else {
+                let gate_logit =
+                    self.project(&layer.gate_up, values, c.gate_rank, &acts.gate_hidden, rows)?;
+                recomputed =
+                    self.out_norm_gate(&acts.o, &layer.norm, &gate_logit, rows, heads, dv)?;
+                &recomputed
+            };
             let mut grad_gated = self.gpu.uninit(rows * values)?;
-            self.project_backward(
-                &layer.output,
-                &mut grads.output,
-                d,
-                values,
-                &gated,
-                grad_output,
-                rows,
-                &mut grad_gated,
-                0.0,
-            )?;
-            drop(gated);
+            if let Some(target) = direct.as_deref_mut() {
+                self.direct_projection(
+                    &mut [&mut target.output],
+                    layer.output.packed(),
+                    acts.projected_inputs[1]
+                        .as_ref()
+                        .expect("packed output input"),
+                    grad_output,
+                    rows,
+                    &mut grad_gated,
+                    0.,
+                )?;
+            } else {
+                self.project_backward(
+                    layer.output.wide(),
+                    grads.output.wide_mut(),
+                    d,
+                    values,
+                    gated,
+                    grad_output,
+                    rows,
+                    &mut grad_gated,
+                    0.0,
+                )?;
+            }
             self.out_norm_gate_backward(
                 &grad_gated,
                 &acts.o,
                 &layer.norm,
-                &gate,
-                &normed,
-                &inv_rms,
+                gate,
+                normed,
+                inv_rms,
                 &mut grads.norm,
                 rows,
                 heads,
@@ -1052,18 +1197,26 @@ impl<'a> Gdn<'a> {
             )?;
             self.chunk_of(&grad, sequences, keep, seq_len, width)?
         } else {
-            let (conv, _) = self.conv_silu_at(
-                &acts.pre,
-                &layer.conv,
-                rows,
-                width,
-                c.conv_size,
-                seq_len,
-                acts.sources.as_ref(),
-            )?;
+            let computed;
+            let conv = if let Some(v) = &acts.conv {
+                v
+            } else {
+                computed = self
+                    .conv_silu_at(
+                        &acts.pre,
+                        &layer.conv,
+                        rows,
+                        width,
+                        c.conv_size,
+                        seq_len,
+                        acts.sources.as_ref(),
+                    )?
+                    .0;
+                &computed
+            };
             self.conv_silu_backward_at(
                 &grad_act,
-                &conv,
+                conv,
                 &acts.pre,
                 &layer.conv,
                 &mut grads.conv,
@@ -1074,17 +1227,29 @@ impl<'a> Gdn<'a> {
                 acts.sources.as_ref(),
             )?
         };
-        self.project_backward(
-            &layer.qkv,
-            &mut grads.qkv,
-            width,
-            d,
-            input,
-            &grad_pre,
-            rows,
-            &mut grad_input,
-            1.0,
-        )?;
+        if let Some(target) = direct {
+            self.direct_projection(
+                &mut [&mut target.query, &mut target.key, &mut target.value],
+                layer.qkv.packed(),
+                acts.projected_inputs[0].as_ref().expect("packed QKV input"),
+                &grad_pre.slice(..),
+                rows,
+                &mut grad_input,
+                1.,
+            )?;
+        } else {
+            self.project_backward(
+                layer.qkv.wide(),
+                grads.qkv.wide_mut(),
+                width,
+                d,
+                input,
+                &grad_pre.slice(..),
+                rows,
+                &mut grad_input,
+                1.0,
+            )?;
+        }
         Ok(grad_input)
     }
 
@@ -1200,7 +1365,7 @@ impl<'a> Gdn<'a> {
             value_dim: dv,
         };
 
-        let pre = self.project(&layer.qkv, width, d, input, rows)?;
+        let (pre, qkv_input) = self.large_project(&layer.qkv, width, d, input, rows)?;
         let keep = c.conv_size.saturating_sub(1);
         let tail = match &carried {
             Some(carried) if c.conv_size > 0 => Some(self.gpu.upload(carried.tail)?),
@@ -1220,6 +1385,7 @@ impl<'a> Gdn<'a> {
         } else {
             None
         };
+        let mut saved_conv = None;
         let act = if c.conv_size == 0 {
             self.gpu
                 .context
@@ -1240,7 +1406,7 @@ impl<'a> Gdn<'a> {
             )?;
             self.chunk_of(&act, sequences, keep, seq_len, width)?
         } else {
-            self.conv_silu_at(
+            let (conv, act) = self.conv_silu_at(
                 &pre,
                 &layer.conv,
                 rows,
@@ -1248,8 +1414,9 @@ impl<'a> Gdn<'a> {
                 c.conv_size,
                 seq_len,
                 sources.as_ref(),
-            )?
-            .1
+            )?;
+            saved_conv = qkv_input.is_some().then_some(conv);
+            act
         };
         let (q, q_norms) = self.l2norm(&act, rows, heads, dk, width, 0)?;
         let (k, k_norms) = self.l2norm(&act, rows, heads, dk, width, keys)?;
@@ -1281,9 +1448,13 @@ impl<'a> Gdn<'a> {
 
         let gate_hidden = self.project(&layer.gate_down, c.gate_rank, d, input, rows)?;
         let gate_logit = self.project(&layer.gate_up, values, c.gate_rank, &gate_hidden, rows)?;
-        let (gated, ..) = self.out_norm_gate(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
-        let output = self.project(&layer.output, d, values, &gated, rows)?;
+        let gate = self.out_norm_gate(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
+        let (output, output_input) = self.large_project(&layer.output, d, values, &gate.0, rows)?;
+        let output_gate = matches!(layer.output, Projection::Packed(_)).then_some(gate);
         Ok(GatedDeltaActivations {
+            projected_inputs: [qkv_input, output_input],
+            conv: saved_conv,
+            output_gate,
             output,
             pre,
             act,
@@ -1376,7 +1547,9 @@ impl Gdn<'_> {
         write_only: bool,
     ) -> Result<Option<CudaSlice<f32>>, NetworkError> {
         if state.weights.is_none() {
-            state.weights = Some(Arc::new(DeviceGatedDelta::from_params(&self.gpu, layer)?));
+            state.weights = Some(Arc::new(DeviceGatedDelta::from_params(
+                &self.gpu, layer, false,
+            )?));
         }
         let layer = state.weights.as_deref().expect("set above");
         let c = &layer.config;
@@ -1386,7 +1559,7 @@ impl Gdn<'_> {
         let positions = rows / sequences;
         let stream = &self.gpu.context.stream;
 
-        let pre = self.project(&layer.qkv, width, d, input, rows)?;
+        let pre = self.project(layer.qkv.wide(), width, d, input, rows)?;
         let act = if c.conv_size == 0 {
             pre
         } else {
@@ -1450,7 +1623,7 @@ impl Gdn<'_> {
         let gate_hidden = self.project(&layer.gate_down, c.gate_rank, d, input, rows)?;
         let gate_logit = self.project(&layer.gate_up, values, c.gate_rank, &gate_hidden, rows)?;
         let (gated, ..) = self.out_norm_gate(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
-        self.project(&layer.output, d, values, &gated, rows)
+        self.project(layer.output.wide(), d, values, &gated, rows)
             .map(Some)
     }
 }
@@ -1463,7 +1636,7 @@ impl DeviceGatedDelta {
         Ok(Self {
             config: self.config.clone(),
             d_model: self.d_model,
-            qkv: gpu.uninit(self.qkv.len())?,
+            qkv: self.qkv.gradient(gpu)?,
             decay: gpu.uninit(self.decay.len())?,
             write: gpu.uninit(self.write.len())?,
             decay_bias: zero(&self.decay_bias)?,
@@ -1472,7 +1645,7 @@ impl DeviceGatedDelta {
             gate_down: gpu.uninit(self.gate_down.len())?,
             gate_up: gpu.uninit(self.gate_up.len())?,
             norm: zero(&self.norm)?,
-            output: gpu.uninit(self.output.len())?,
+            output: self.output.gradient(gpu)?,
         })
     }
 
@@ -1503,7 +1676,7 @@ impl DeviceGatedDelta {
         Ok(Self {
             config: layer.config.clone(),
             d_model: layer.d_model(),
-            qkv: gpu.upload(&qkv)?,
+            qkv: Projection::Wide(gpu.upload(&qkv)?),
             decay: weight(&layer.decay)?,
             write: weight(&layer.write)?,
             decay_bias: gpu.upload(&layer.decay_bias.value.data)?,
@@ -1512,7 +1685,7 @@ impl DeviceGatedDelta {
             gate_down: weight(&layer.gate_down)?,
             gate_up: weight(&layer.gate_up)?,
             norm: gpu.upload(&layer.output_norm.weight.value.data)?,
-            output: weight(&layer.output)?,
+            output: Projection::Wide(weight(&layer.output)?),
         })
     }
 }
@@ -1520,7 +1693,11 @@ impl DeviceGatedDelta {
 impl DeviceGatedDelta {
     /// The layer's weights, copied out of their device parameters: the
     /// training path, where the optimizer moves them between steps.
-    pub(crate) fn from_params(gpu: &Gpu<'_>, layer: &GatedDeltaNet) -> Result<Self, NetworkError> {
+    pub(crate) fn from_params(
+        gpu: &Gpu<'_>,
+        layer: &GatedDeltaNet,
+        packed: bool,
+    ) -> Result<Self, NetworkError> {
         let linears = [
             &layer.query,
             &layer.key,
@@ -1545,19 +1722,32 @@ impl DeviceGatedDelta {
                 .clone_dtod(device.value())
                 .map_err(cuda_err("device copy"))
         };
-        let parts = [&layer.query, &layer.key, &layer.value].map(|l| &l.weight);
-        let mut qkv = gpu.uninit(parts.iter().map(|p| p.value.data.len()).sum())?;
-        let mut base = 0;
-        for part in parts {
-            let len = part.value.data.len();
-            let source = part.device.as_ref().ok_or_else(|| {
-                NetworkError::Cuda("a Gated DeltaNet weight is not resident on the device".into())
-            })?;
-            stream
-                .memcpy_dtod(source.value(), &mut qkv.slice_mut(base..base + len))
-                .map_err(cuda_err("device copy"))?;
-            base += len;
-        }
+        let (qkv, output) = if packed {
+            (
+                Projection::Packed(gpu.pack(&[&layer.query, &layer.key, &layer.value], true)?),
+                Projection::Packed(gpu.pack(&[&layer.output], true)?),
+            )
+        } else {
+            let parts = [&layer.query, &layer.key, &layer.value].map(|l| &l.weight);
+            let mut qkv = gpu.uninit(parts.iter().map(|p| p.value.data.len()).sum())?;
+            let mut base = 0;
+            for part in parts {
+                let len = part.value.data.len();
+                let source = part.device.as_ref().ok_or_else(|| {
+                    NetworkError::Cuda(
+                        "a Gated DeltaNet weight is not resident on the device".into(),
+                    )
+                })?;
+                stream
+                    .memcpy_dtod(source.value(), &mut qkv.slice_mut(base..base + len))
+                    .map_err(cuda_err("device copy"))?;
+                base += len;
+            }
+            (
+                Projection::Wide(qkv),
+                Projection::Wide(copy(&layer.output.weight)?),
+            )
+        };
         Ok(Self {
             config: layer.config.clone(),
             d_model: layer.d_model(),
@@ -1570,7 +1760,7 @@ impl DeviceGatedDelta {
             gate_down: copy(&layer.gate_down.weight)?,
             gate_up: copy(&layer.gate_up.weight)?,
             norm: copy(&layer.output_norm.weight)?,
-            output: copy(&layer.output.weight)?,
+            output,
         })
     }
 
@@ -1581,13 +1771,19 @@ impl DeviceGatedDelta {
         gpu: &Gpu<'_>,
         layer: &mut GatedDeltaNet,
     ) -> Result<(), NetworkError> {
-        let q = layer.query.weight.value.data.len();
-        let k = layer.key.weight.value.data.len();
-        // Borrow the packed rows directly until their accumulation is enqueued.
+        if matches!(self.qkv, Projection::Wide(_)) {
+            let q = layer.query.weight.value.data.len();
+            let k = layer.key.weight.value.data.len();
+            add_negated(gpu, &mut layer.query.weight, &self.qkv.wide().slice(..q))?;
+            add_negated(gpu, &mut layer.key.weight, &self.qkv.wide().slice(q..q + k))?;
+            add_negated(
+                gpu,
+                &mut layer.value.weight,
+                &self.qkv.wide().slice(q + k..),
+            )?;
+            add_negated(gpu, &mut layer.output.weight, &self.output.wide().slice(..))?;
+        }
         let pairs = [
-            (&mut layer.query.weight, self.qkv.slice(..q)),
-            (&mut layer.key.weight, self.qkv.slice(q..q + k)),
-            (&mut layer.value.weight, self.qkv.slice(q + k..)),
             (&mut layer.decay.weight, self.decay.slice(..)),
             (&mut layer.write.weight, self.write.slice(..)),
             (&mut layer.decay_bias, self.decay_bias.slice(..)),
@@ -1596,7 +1792,6 @@ impl DeviceGatedDelta {
             (&mut layer.gate_down.weight, self.gate_down.slice(..)),
             (&mut layer.gate_up.weight, self.gate_up.slice(..)),
             (&mut layer.output_norm.weight, self.norm.slice(..)),
-            (&mut layer.output.weight, self.output.slice(..)),
         ];
         for (param, grad) in pairs {
             add_negated(gpu, param, &grad)?;
@@ -2141,6 +2336,81 @@ mod tests {
     }
 
     #[test]
+    fn packed_projection_gradients_match_wide_or_skip_without_device() {
+        let Some(_) = cuda_or_skip() else { return };
+        let context = GpuContext::with_precision(0, true).unwrap();
+        let gdn = Gdn::new(&context).unwrap();
+        let gpu = &gdn.gpu;
+        let config = GatedDeltaConfig {
+            n_heads: 4,
+            key_dim: 64,
+            value_dim: 128,
+            chunk: 64,
+            gate_rank: 32,
+            conv_size: 4,
+        };
+        let (rows, d) = (256, 512);
+        let mut layer = GatedDeltaNet::new(&config, d, &mut StdRng::seed_from_u64(7));
+        for p in layer.params_mut() {
+            p.device = Some(Box::new(
+                crate::gpu_transformer::DeviceParam::new(context.clone(), &p.value, false).unwrap(),
+            ));
+        }
+        let x = gpu.upload(&matrix(rows, d, 34).data).unwrap();
+        let dy = gpu.upload(&matrix(rows, d, 35).data).unwrap();
+        let layout = Layout {
+            seq_len: Some(128),
+            valid: None,
+        };
+        let mut run = |packed| {
+            let weights = DeviceGatedDelta::from_params(gpu, &layer, packed).unwrap();
+            let acts = gdn.forward(&weights, &x, rows, layout).unwrap();
+            let mut results = vec![gpu.download(&acts.output).unwrap()];
+            for p in layer.params_mut() {
+                p.zero_grad();
+            }
+            for _ in 0..2 {
+                let mut grads = weights.gradient_buffers(gpu).unwrap();
+                let dx = gdn
+                    .backward(
+                        &weights,
+                        &mut grads,
+                        packed.then_some(&mut layer),
+                        &acts,
+                        &x,
+                        &dy.slice(..),
+                        rows,
+                        layout,
+                    )
+                    .unwrap();
+                grads.accumulate_into(gpu, &mut layer).unwrap();
+                results.push(gpu.download(&dx).unwrap());
+            }
+            for w in [&layer.query, &layer.key, &layer.value, &layer.output] {
+                let mut grad = Matrix::new(w.out_features(), w.in_features());
+                w.weight
+                    .device
+                    .as_ref()
+                    .unwrap()
+                    .download_grad(&mut grad)
+                    .unwrap();
+                results.push(grad.data);
+            }
+            results
+        };
+        let reference = run(false);
+        for (i, (a, b)) in run(true).iter().zip(reference).enumerate() {
+            let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let delta: Vec<_> = a.iter().zip(&b).map(|(x, y)| x - y).collect();
+            let error = norm(&delta) / norm(&b);
+            assert!(
+                error < 0.02,
+                "packed GDN output or gradient {i}: relative error {error}"
+            );
+        }
+    }
+
+    #[test]
     fn gated_delta_backward_matches_cpu_or_skips_without_device() {
         let Some(context) = cuda_or_skip() else {
             return;
@@ -2151,6 +2421,7 @@ mod tests {
         for (conv_size, n_heads, key_dim, value_dim, seq_len) in [
             (4, 2, 8, 12, 150),
             (0, 2, 8, 12, 150),
+            (4, 4, 32, 96, 128),
             (4, 10, 64, 128, 128),
         ] {
             let config = GatedDeltaConfig {
@@ -2183,9 +2454,10 @@ mod tests {
                 .backward(
                     &device,
                     &mut grads,
+                    None,
                     &acts,
                     &dinput,
-                    &gdn.gpu.upload(&grad_output.data).unwrap(),
+                    &gdn.gpu.upload(&grad_output.data).unwrap().slice(..),
                     rows,
                     layout,
                 )
@@ -2198,7 +2470,7 @@ mod tests {
                 .iter()
                 .flat_map(|l| l.weight.grad.data.clone())
                 .collect::<Vec<_>>();
-            assert_relative(&label("qkv"), &down(&grads.qkv), &qkv, tol);
+            assert_relative(&label("qkv"), &down(grads.qkv.wide()), &qkv, tol);
             for (name, device, host) in [
                 ("decay", &grads.decay, &layer.decay.weight.grad.data),
                 ("write", &grads.write, &layer.write.weight.grad.data),
@@ -2216,7 +2488,11 @@ mod tests {
                 ),
                 ("gate_up", &grads.gate_up, &layer.gate_up.weight.grad.data),
                 ("norm", &grads.norm, &layer.output_norm.weight.grad.data),
-                ("output", &grads.output, &layer.output.weight.grad.data),
+                (
+                    "output",
+                    grads.output.wide(),
+                    &layer.output.weight.grad.data,
+                ),
             ] {
                 if name == "conv" && conv_size == 0 {
                     continue;
