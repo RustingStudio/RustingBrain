@@ -1013,15 +1013,14 @@ __device__ __forceinline__ float4 load_gate4(const void*src,size_t i,int compact
 }
 // The compact Spark FFN consumes the maximum of the *rounded* tensor.
 // Reduce it while the values are live, before the next projection. A full
-// warp fits into each row (3968 / 4 = 992 threads). Keep the SiLU math FP32.
+// warp always fits within a row since widths are multiples of 128.
 __device__ __forceinline__ unsigned store_peak4(ushort4* dst,int i,float4 x){
   ushort4 y=make_ushort4(f32_to_bf16(x.x),f32_to_bf16(x.y),f32_to_bf16(x.z),f32_to_bf16(x.w));
   dst[i]=y;
   return max(max(y.x&32767u,y.y&32767u),max(y.z&32767u,y.w&32767u));
 }
 extern "C" __global__ void swiglu_peak(ushort4*dst,unsigned*peak,const ushort4*gu,
-    const ushort4*gh,int rows){
-  constexpr int q=3968/4;
+    const ushort4*gh,int rows,int q){
   int i=blockIdx.x*blockDim.x+threadIdx.x;
   if(i>=rows*q)return;
   int b=i+i/q*q;

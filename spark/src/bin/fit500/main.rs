@@ -35,6 +35,9 @@ const DOMAIN: [&str; 6] = [
 struct Args {
     #[command(flatten)]
     device: training::Device,
+    /// Alternative architectures start in a fresh run directory. Resume with the same layout.
+    #[arg(long, value_enum, default_value = "spark")]
+    layout: spark500::Layout,
     #[arg(long)]
     inputs: PathBuf,
     #[arg(long)]
@@ -76,6 +79,26 @@ fn slot(s: &str) -> Result<&str> {
     ensure!(matches!(s, "a" | "b"), "invalid checkpoint slot");
     Ok(s)
 }
+fn cursor_record(step: usize, layout: spark500::Layout) -> String {
+    let old = metadata(step);
+    if layout == spark500::Layout::Spark {
+        old
+    } else {
+        format!("layout={layout:?} {old}")
+    }
+}
+
+fn threshold(layout: spark500::Layout, model: &TransformerLm, precision: usize) -> Result<String> {
+    if layout == spark500::Layout::Spark {
+        let t = model.depth_thresholds()[0];
+        ensure!(t.is_finite());
+        Ok(format!("{t:.precision$}"))
+    } else {
+        ensure!(model.depth_thresholds().is_empty());
+        Ok(String::new())
+    }
+}
+
 fn metadata(step: usize) -> String {
     format!(
         "spark500-v1 seed=2020 Adam8 MTP=off step={step} positions={} windows={:?} next_lr={:.10}\n",
@@ -118,7 +141,7 @@ fn save(args: &Args, model: &mut TransformerLm, mem: &NgramMemory) -> Result<()>
         step,
     )?;
     fs::copy(args.inputs.join("SHA256SUMS"), dir.join("inputs.sha256"))?;
-    fs::write(dir.join("cursor.txt"), metadata(step))?;
+    fs::write(dir.join("cursor.txt"), cursor_record(step, args.layout))?;
     let digest = Command::new("sha256sum")
         .current_dir(&dir)
         .args([
@@ -173,7 +196,7 @@ fn validate_mixed(
     step: usize,
     k: usize,
 ) -> Result<()> {
-    model.set_checkpoint(0..24);
+    model.set_checkpoint(0..model.config.n_layers);
     let mut scores = vec![];
     let mut report = String::from("step,domain,windows,loss,repeat\n");
     for d in DOMAIN {
@@ -195,7 +218,9 @@ fn validate_mixed(
             let (_, g) = gather_memory(mem, &batch);
             let (pred, cache) = model.forward_batch_memory(&batch, &g)?;
             loss += causal_lm_loss_batch(&pred, &batch)?.loss as f64;
-            repeats += cache.depth_active()[1].iter().filter(|&&a| a).count();
+            if args.layout == spark500::Layout::Spark {
+                repeats += cache.depth_active()[1].iter().filter(|&&a| a).count();
+            }
         }
         let value = loss / k as f64;
         let repeat = repeats as f64 / (k * 2048) as f64;
@@ -233,7 +258,7 @@ fn run(args: Args) -> Result<()> {
     ensure!((1..=TOTAL).contains(&args.until));
     check(&args.inputs, "SHA256SUMS")?;
     let train = Corpus::open(&args.inputs)?;
-    let config = spark500::config();
+    let config = args.layout.config();
     let optimizer = training::optimizer("adamw", 0.00015, 0.1, 0.95);
     let (mut model, mut memory) = if args.resume {
         let label = fs::read_to_string(args.run.join("CURRENT"))?;
@@ -242,7 +267,11 @@ fn run(args: Args) -> Result<()> {
         ensure!(fs::read(dir.join("inputs.sha256"))? == fs::read(args.inputs.join("SHA256SUMS"))?);
         let mut m = TransformerLm::load_bin(dir.join("model.rbw"))?;
         let step = m.optimizer_step();
-        ensure!(fs::read_to_string(dir.join("cursor.txt"))? == metadata(step));
+        ensure!(
+            m.config == config
+                && fs::read_to_string(dir.join("cursor.txt"))? == cursor_record(step, args.layout),
+            "checkpoint layout or cursor does not match the requested run"
+        );
         m.optimizer = optimizer;
         m.load_optimizer_state(dir.join("model.rbw.opt"))?;
         ensure!(
@@ -267,16 +296,18 @@ fn run(args: Args) -> Result<()> {
     ensure!(
         model.config == config
             && model.config.mtp.is_none()
-            && model.parameter_counts().total == spark500::CORE_PARAMS
+            && model.parameter_counts().total == args.layout.core_params()
     );
     model.check_ngram_memory(&memory)?;
     ensure!(memory.total_rows() * memory.config().width == spark500::LOOKUP_VALUES);
     model.set_8bit_optimizer_state(true)?;
-    model.set_checkpoint(0..24);
+    model.set_checkpoint(0..model.config.n_layers);
     model.set_z_loss(0.0001);
     model.set_mixed_precision(true);
-    args.device
-        .prepare(&mut model, "Spark 500M Dense+MoR, Adam8, MTP off")?;
+    args.device.prepare(
+        &mut model,
+        &format!("Spark 500M {:?}, Adam8, MTP off", args.layout),
+    )?;
     let start = model.optimizer_step();
     println!(
         "start={start} target={} positions={} core={} lookup={}",
@@ -285,7 +316,7 @@ fn run(args: Args) -> Result<()> {
         model.parameter_counts().total,
         memory.total_rows() * memory.config().width
     );
-    println!("{}", metadata(start));
+    println!("{}", cursor_record(start, args.layout));
     ensure!(start < args.until);
     println!("execution={:?} tuning={:?}", args.execution, args.tuning);
     if let Some(steps) = args.probe_steps {
@@ -304,10 +335,9 @@ fn run(args: Args) -> Result<()> {
             )?;
             model.synchronize()?;
             let seconds = time.elapsed().as_secs_f64();
-            let tau = model.depth_thresholds()[0];
-            ensure!(tau.is_finite());
+            let tau = threshold(args.layout, &model, 7)?;
             println!(
-                "probe,{},{},{targets},{docs},{batches},{rows},{seconds:.5},{loss:.7},{norm:.6},{tau:.7}",
+                "probe,{},{},{targets},{docs},{batches},{rows},{seconds:.5},{loss:.7},{norm:.6},{tau}",
                 step + 1,
                 LENGTHS[group(step).0]
             );
@@ -343,12 +373,11 @@ fn run(args: Args) -> Result<()> {
             step,
         )?;
         let done = step + 1;
-        let tau = model.depth_thresholds()[0];
+        let tau = threshold(args.layout, &model, 6)?;
         let speed = (n * count) as f64 / now.elapsed().as_secs_f64();
-        ensure!(tau.is_finite());
         writeln!(
             log,
-            "{done},{},{n},{:.10},{loss:.6},{norm:.5},{tau:.6},{speed:.1},{targets},{docs}",
+            "{done},{},{n},{:.10},{loss:.6},{norm:.5},{tau},{speed:.1},{targets},{docs}",
             (done * BATCH).min(POSITIONS),
             rate(step)
         )?;
@@ -415,6 +444,14 @@ fn probes_require_a_checkpoint_and_positive_step_count() {
     );
     assert!(parse(&["--group-overhead", "8193"]).is_err());
     assert_eq!(plain.tuning.group_checkpoints, None);
+    assert_eq!(plain.layout, spark500::Layout::Spark);
+    assert_eq!(cursor_record(5, plain.layout), metadata(5));
+    let wide = parse(&["--layout", "gqa12"]).unwrap();
+    assert_eq!(wide.layout, spark500::Layout::Gqa12);
+    assert_ne!(
+        cursor_record(5, plain.layout),
+        cursor_record(5, wide.layout)
+    );
     assert!(parse(&["--fp8", "int8"]).is_err());
     for mode in ["wide", "wgrad", "compact"] {
         assert_eq!(parse(&["--fp8", mode]).unwrap().fp8.as_deref(), Some(mode));

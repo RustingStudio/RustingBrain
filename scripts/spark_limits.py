@@ -58,7 +58,16 @@ def work(lines, sections=None):
     seen = set()
     logical = 0
     layouts = Counter()
+    # Older logs predate the optional layout header and always contain GDN.
+    architecture = "Spark"
+    gqa_heads = {"Gqa16": 24, "Gqa12": 32, "Gqa10": 40}
     for line in lines:
+        if line.startswith("architecture="):
+            name = line.split()[0].split("=", 1)[1]
+            if name not in ("Spark", "Hybrid12", *gqa_heads) or (seen and architecture != name):
+                raise ValueError(f"unexpected architecture header {name}")
+            architecture = name
+            continue
         if not line.startswith(("gemm_work ", "tile_work ")):
             continue
         tag, *items = line.split()
@@ -85,11 +94,13 @@ def work(lines, sections=None):
                 phase = "gdn_chunk_bwd"
             layouts[(phase, width, heads, dim)] += count
             if phase in ("gdn_prepare", "gdn_chunk_bwd"):
-                if heads != 10 or dim != 64:
+                if architecture in gqa_heads or heads != (16 if architecture == "Hybrid12" else 10) or dim != 64:
                     raise ValueError("expected Spark 500M GDN layout")
                 f = recurrence(width, phase == "gdn_chunk_bwd", cached_tail=cached, saved_dd=saved_dd)
                 section = "gdn"
             elif phase in ("flash_fwd", "flash_bwd"):
+                if architecture != "Spark" and (heads != gqa_heads.get(architecture, 32) or dim != 64):
+                    raise ValueError(f"unexpected attention shape for {architecture}")
                 f = attention(width, dim, phase == "flash_bwd")
                 section = "other"
             else:
@@ -97,7 +108,10 @@ def work(lines, sections=None):
             totals[phase] += count * heads * f
             if sections is not None:
                 sections.setdefault(section, Counter())[phase] += count * heads * f
-    if len(seen) != 1 or not {"gdn_prepare", "gdn_chunk_bwd", "flash_fwd", "flash_bwd"} <= totals.keys():
+    required = {"flash_fwd", "flash_bwd"}
+    if architecture not in gqa_heads:
+        required.update(("gdn_prepare", "gdn_chunk_bwd"))
+    if len(seen) != 1 or not required <= totals.keys():
         raise ValueError("expected exactly one full Spark 500M profile")
     for (phase, width, heads, dim), count in layouts.items():
         opposite = {
@@ -123,12 +137,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", nargs="+", type=Path, help="one 16,384-input update per file")
     parser.add_argument("--mhz", default=2570, type=float, help="SM clock for 36 SMs")
+    parser.add_argument("--target", default=10000, type=float, help="input positions/s for target_share")
     parser.add_argument("--plain", action="store_true", help="model FP8 with 1024 FLOPs/SM clock instead of 2048")
     parser.add_argument("--sections", action="store_true",
                         help="attribute the arithmetic floor to FFN, GDN and the rest of the model")
     parser.add_argument("--rates", nargs=3, type=float, metavar=("FP8", "BF16", "TF32"),
                         help="replace nominal TFLOPS by measured GEMM rates for a scenario")
     args = parser.parse_args()
+    if not math.isfinite(args.target) or args.target <= 0:
+        parser.error("target must be positive and finite")
     totals = Counter()
     sections = {} if args.sections else None
     logical = 0
@@ -152,7 +169,7 @@ def main():
             cost_ms = 1000 * estimate(counts, rates) / steps
             print(f"section={section} TFLOP_per_step={sum(counts.values())/steps/1e12:.5f} ideal_ms_per_step={cost_ms:.3f}")
     print(f"total_TFLOP={sum(totals.values())/1e12:.5f} logical_GEMM_GB={logical/1e9:.4f}")
-    print(f"compute_ms_per_step={1000*seconds:.3f} inputs_s={16384/seconds:.1f} target_share={seconds/1.6384:.2%}")
+    print(f"compute_ms_per_step={1000*seconds:.3f} inputs_s={16384/seconds:.1f} target_share={seconds*args.target/16384:.2%}")
 
 
 if __name__ == "__main__":

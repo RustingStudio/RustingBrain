@@ -13,7 +13,7 @@ fn min_rows(mode: &str) -> usize {
     if mode == "compact" { 128 } else { MIN_ROWS }
 }
 const INITIAL: usize = 2048 * 7936;
-const CAP: usize = 8192 * 7936;
+const CAP: usize = 8192 * 10240;
 const WORK: usize = 16 << 20;
 const PACK: &str = r#"
 extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b,
@@ -667,13 +667,30 @@ pub(crate) fn mode() -> Option<&'static str> {
     (!DISABLED.get()).then_some(mode.as_str())
 }
 
+// Benchmarked dense SwiGLU layouts. Match the complete (model, FFN)
+// pair so adding a width does not silently opt unrelated layers into FP8.
+fn compact_shape(inner: usize, width: usize) -> bool {
+    matches!(
+        (inner, width),
+        (1280, 3968) | (1536, 5120) | (2048, 4608) | (2560, 3840)
+    )
+}
+
+fn model_width(cols: usize) -> bool {
+    matches!(cols, 1280 | 1536 | 2048 | 2560)
+}
+
+pub(crate) fn gqa_shape(cols: usize, units: usize) -> bool {
+    model_width(cols) && units == cols + cols / 2
+}
+
 /// Only the two large intermediate tensors inside SwiGLU opt into
 /// BF16 storage. The residual, input gradient and weight gradients stay FP32.
 pub(crate) fn compact_ffn(ctx: &GpuContext, rows: usize, inner: usize, width: usize) -> bool {
     mode() == Some("compact")
         && ctx.mixed_precision
         && !ctx.half_accumulate
-        && (inner, width) == (1280, 3968)
+        && compact_shape(inner, width)
         && (min_rows("compact")..=8192).contains(&rows)
 }
 
@@ -695,36 +712,47 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     let Some(mode) = mode() else { return Ok(false) };
     let wider = matches!(mode, "wide" | "wgrad" | "compact");
     let (cols, units) = match parts {
-        [output] if wider && (output.cols(), output.rows()) == (1280, 1280) => (1280, 1280),
+        [output] if wider && model_width(output.cols()) && output.rows() == output.cols() => {
+            (output.cols(), output.rows())
+        }
         [q, k, v]
             if mode == "compact"
-                && (q.cols(), q.rows()) == (1280, 1280)
-                && (k.cols(), k.rows()) == (1280, 320)
-                && (v.cols(), v.rows()) == (1280, 320) =>
+                && model_width(q.cols())
+                && q.cols() == q.rows()
+                && k.cols() == q.cols()
+                && v.cols() == q.cols()
+                && k.rows() == q.cols() / 4
+                && v.rows() == k.rows() =>
         {
-            (1280, 1920)
+            (q.cols(), q.rows() + k.rows() + v.rows())
         }
         [q, k, v]
             if wider
-                && (q.cols(), q.rows()) == (1280, 640)
-                && (k.cols(), k.rows()) == (1280, 640)
-                && (v.cols(), v.rows()) == (1280, 1280) =>
+                && matches!(q.cols(), 1280 | 2048)
+                && q.rows() == q.cols() / 2
+                && k.cols() == q.cols()
+                && v.cols() == q.cols()
+                && k.rows() == q.rows()
+                && v.rows() == q.cols() =>
         {
-            (1280, 2560)
+            (q.cols(), 2 * q.cols())
         }
-        [down] if (down.cols(), down.rows()) == (3968, 1280) && mode != "gate" => (3968, 1280),
+        [down] if compact_shape(down.rows(), down.cols()) && mode != "gate" => {
+            (down.cols(), down.rows())
+        }
         [gate, up]
-            if (gate.cols(), gate.rows()) == (1280, 3968)
-                && (up.cols(), up.rows()) == (1280, 3968)
+            if compact_shape(gate.cols(), gate.rows())
+                && gate.rows() == up.rows()
+                && gate.cols() == up.cols()
                 && mode != "down" =>
         {
-            (1280, 7936)
+            (gate.cols(), 2 * gate.rows())
         }
         _ => return Ok(false),
     };
     if !ctx.mixed_precision
         || ctx.half_accumulate
-        || (T::NARROW && (mode != "compact" || (cols, units) != (3968, 1280) || dx_beta != 0.0))
+        || (T::NARROW && (mode != "compact" || !compact_shape(units, cols) || dx_beta != 0.0))
         || !(min_rows(mode)..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
@@ -799,15 +827,24 @@ pub(crate) fn project_hidden(
     rows: usize,
 ) -> Result<bool, NetworkError> {
     use cublasOperation_t::*;
+    if rows == 0 {
+        return Ok(false);
+    }
+    let inner = out.len() / rows;
+    let width = hidden.len() / rows / 2;
+    if !compact_shape(inner, width) || out.len() != rows * inner || hidden.len() != rows * width * 2
+    {
+        return Ok(false);
+    }
     let conf = GemmConfig {
         transa: CUBLAS_OP_T,
         transb: CUBLAS_OP_N,
-        m: 1280,
+        m: inner as i32,
         n: rows as i32,
-        k: 3968,
-        lda: 3968,
-        ldb: 3968,
-        ldc: 1280,
+        k: width as i32,
+        lda: width as i32,
+        ldb: width as i32,
+        ldc: inner as i32,
         alpha: 1.,
         beta: 1.,
     };
@@ -845,13 +882,11 @@ fn run_with_peak<T, C: DevicePtrMut<T>>(
         (CUBLAS_OP_N, CUBLAS_OP_T) => (2, n, k, m, m, n),
         _ => return Ok(false),
     };
-    let gate = (units, cols) == (7936, 1280);
-    let down = (units, cols) == (1280, 3968);
-    // Packed 20-query, 5-KV-head attention projection in compact mode.
-    let qkv = mode == "compact" && (units, cols) == (1920, 1280);
-    // Opt-in extensions to the FFN products. Restrict them to dense
-    // projections with a 1280-wide input. No recurrence is converted.
-    let wide = matches!((units, cols), (2560 | 1280, 1280))
+    let gate = units.is_multiple_of(2) && compact_shape(cols, units / 2);
+    let down = compact_shape(units, cols);
+    let qkv = mode == "compact" && gqa_shape(cols, units);
+    let wide = ((model_width(cols) && units == cols)
+        || (matches!(cols, 1280 | 2048) && units == 2 * cols))
         && (matches!(mode, "wide" | "compact") || (mode == "wgrad" && kind != 0));
     if narrow
         && !(mode == "compact"
@@ -954,6 +989,20 @@ pub fn verify_products() -> Result<(), NetworkError> {
         (141, 1920, 1280),
         (1025, 2560, 1280),
         (1025, 1280, 1280),
+        // Wider dense candidates including partial last tiles.
+        (141, 10240, 1536),
+        (141, 1536, 5120),
+        (141, 2304, 1536),
+        (141, 1536, 1536),
+        (1025, 9216, 2048),
+        (1025, 2048, 4608),
+        (1025, 3072, 2048),
+        (141, 2048, 2048),
+        (141, 4096, 2048),
+        (141, 7680, 2560),
+        (141, 2560, 3840),
+        (141, 3840, 2560),
+        (141, 2560, 2560),
     ] {
         for (kind, (m, n, k)) in [(units, r, cols), (cols, r, units), (cols, units, r)]
             .into_iter()
@@ -1022,7 +1071,8 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 println!("cached FP8 product={kind} m={m} n={n} k={k} exact");
             }
             if r == 1025
-                && ((matches!(units, 7936 | 1920) && kind == 0) || (cols == 3968 && kind == 1))
+                && (((compact_shape(cols, units / 2) || gqa_shape(cols, units)) && kind == 0)
+                    || (compact_shape(units, cols) && kind == 1))
             {
                 let mut narrow = stream
                     .alloc_zeros::<half::bf16>(m * n)
@@ -1065,11 +1115,15 @@ pub fn verify_products() -> Result<(), NetworkError> {
         }
         // Include unequal Q/K/V bands, successive parameter accumulation
         // and a second pass that adds to an already populated input gradient.
-        let bands: &[usize] = match units {
-            1920 => &[1280, 320, 320],
-            2560 => &[640, 640, 1280],
-            7936 => &[3968, 3968],
-            _ => &[1280],
+        let gdn = model_width(cols) && units == 2 * cols;
+        let bands: &[usize] = if gdn {
+            &[cols / 2, cols / 2, cols]
+        } else if gqa_shape(cols, units) {
+            &[cols, cols / 4, cols / 4]
+        } else if compact_shape(cols, units / 2) {
+            &[units / 2, units / 2]
+        } else {
+            &[units]
         };
         let mut parts = bands
             .iter()
@@ -1103,11 +1157,7 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 &mut dx,
                 &mut parts.iter_mut().collect::<Vec<_>>(),
                 r,
-                if units == 2560 && repetition == 2 {
-                    1.0
-                } else {
-                    0.0
-                }
+                if gdn && repetition == 2 { 1.0 } else { 0.0 }
             )?);
             let got = stream.clone_dtoh(&dx).map_err(cuda_err("fused dx"))?;
             for sample in 0..257usize {
@@ -1120,7 +1170,7 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 let expect = (0..units)
                     .map(|p| val(p * cols + i, 0) * val(j * units + p, 1))
                     .sum::<f32>();
-                let copies = if units == 2560 { repetition as f32 } else { 1. };
+                let copies = if gdn { repetition as f32 } else { 1. };
                 assert!((got[j * cols + i] - expect * copies).abs() < 0.001);
             }
             for (index, part) in parts.iter_mut().enumerate() {

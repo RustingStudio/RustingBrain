@@ -54,6 +54,27 @@ class Limits(unittest.TestCase):
         self.assertEqual(attention(64, 64, False), 2 * 2 * 64**3)
         self.assertEqual(attention(65, 64, True), 3 * 7 * 2 * 64**3)
 
+    def test_explicit_attention_and_hybrid_layouts(self):
+        for layout, heads in (("Gqa16", 24), ("Gqa12", 32), ("Gqa10", 40)):
+            lines = [
+                f"tile_work step=2 phase={phase} width=65 heads={heads} dim=64 sequences=2"
+                for phase in ("flash_fwd", "flash_bwd")
+            ] + ["gemm_work step=2 type=fp8 calls=1 flops=2048 logical_bytes=448"]
+            totals, _ = work([f"architecture={layout}"] + lines)
+            self.assertEqual(totals["flash_bwd"], 2 * heads * attention(65, 64, True))
+            for name in ("Spark", "Hybrid12"):
+                with self.assertRaises(ValueError):
+                    work([f"architecture={name}"] + lines)
+            if layout == "Gqa12":
+                hybrid = lines + [
+                    f"tile_work step=2 phase={phase} width=65 heads=16 dim=64 sequences=2"
+                    for phase in ("gdn_prepare", "gdn_chunk_bwd_saved_dd")
+                ]
+                totals, _ = work(["architecture=Hybrid12"] + hybrid)
+                self.assertEqual(totals["gdn_chunk_bwd"], 32 * recurrence(65, True, True, True))
+                with self.assertRaises(ValueError):
+                    work(["architecture=Gqa12"] + hybrid)
+
     def test_accounting(self):
         lines = [
             f"tile_work step=2 phase={phase} width=64 heads=10 dim=64 sequences=2"

@@ -2206,7 +2206,9 @@ impl Gpu<'_> {
         grad_hidden: Option<&CudaSlice<T>>,
         rows: usize,
     ) -> Result<(Act, CudaSlice<u32>), NetworkError> {
-        let n = rows * 3968;
+        let n = gate_up.len() / 2;
+        let width = n / rows;
+        assert!(width.is_multiple_of(128) && width * rows == n);
         assert!(T::NARROW && gate_up.len() == 2 * n && grad_hidden.is_none_or(|g| g.len() == n));
         let mut out = self.act(if grad_hidden.is_some() { 2 * n } else { n }, true)?;
         let mut peak = self
@@ -2227,6 +2229,7 @@ impl Gpu<'_> {
             }
             launch
                 .arg(&(rows as i32))
+                .arg(&((width / 4) as i32))
                 .launch(cfg(n / 4))
                 .map_err(cuda_err("compact SwiGLU"))?;
         }
@@ -9485,7 +9488,7 @@ fn backward_attention(
     };
     let mut grad_input = gpu.uninit(rows * d_model)?;
     if narrow
-        && qkv_width == 1920
+        && crate::gpu_transformer::spark_fp8::gqa_shape(d_model, qkv_width)
         && attention.query.lora.is_none()
         && attention.key.lora.is_none()
         && attention.value.lora.is_none()
@@ -10321,36 +10324,37 @@ mod tests {
         // The last block is partial and the two derivative bands have
         // different magnitudes. Include negative maxima and an all-zero row.
         let rows = 7;
-        let width = 3968;
-        let n = rows * width;
-        let mut gu = vec![bf16::from_f32(0.); 2 * n];
-        let mut up = vec![bf16::from_f32(0.); n];
-        for (i, value) in up.iter_mut().enumerate().skip(width) {
-            let j = i + i / width * width;
-            gu[j] = bf16::from_f32((i % 59) as f32 / 12. - 2.);
-            gu[j + width] = bf16::from_f32((i % 107) as f32 / 13. - 5.);
-            *value = bf16::from_f32((i % 11) as f32 / 7. - 1.);
-        }
-        gu[2 * n - width - 1] = bf16::from_f32(2.);
-        gu[2 * n - 1] = bf16::from_f32(-16.);
-        up[n - 1] = bf16::from_f32(5.);
-        let g = context.stream.clone_htod(&gu).unwrap();
-        let grad = context.stream.clone_htod(&up).unwrap();
-        for p in [None, Some(&grad)] {
-            let expected = if let Some(d) = p {
-                gpu.swiglu_backward(&g, d, rows, width, true).unwrap()
-            } else {
-                gpu.swiglu(&g, rows, width, true).unwrap()
-            };
-            let (out, peak) = gpu.swiglu_peak(&g, p, rows).unwrap();
-            let rounded = gpu.download_act(&expected).unwrap();
-            assert_eq!(rounded, gpu.download_act(&out).unwrap());
-            let maximum = rounded
-                .iter()
-                .map(|x| x.abs().to_bits() >> 16)
-                .max()
-                .unwrap();
-            assert_eq!(context.stream.clone_dtoh(&peak).unwrap(), [maximum]);
+        for width in [3968, 3840, 4608, 5120] {
+            let n = rows * width;
+            let mut gu = vec![bf16::from_f32(0.); 2 * n];
+            let mut up = vec![bf16::from_f32(0.); n];
+            for (i, value) in up.iter_mut().enumerate().skip(width) {
+                let j = i + i / width * width;
+                gu[j] = bf16::from_f32((i % 59) as f32 / 12. - 2.);
+                gu[j + width] = bf16::from_f32((i % 107) as f32 / 13. - 5.);
+                *value = bf16::from_f32((i % 11) as f32 / 7. - 1.);
+            }
+            gu[2 * n - width - 1] = bf16::from_f32(2.);
+            gu[2 * n - 1] = bf16::from_f32(-16.);
+            up[n - 1] = bf16::from_f32(5.);
+            let g = context.stream.clone_htod(&gu).unwrap();
+            let grad = context.stream.clone_htod(&up).unwrap();
+            for p in [None, Some(&grad)] {
+                let expected = if let Some(d) = p {
+                    gpu.swiglu_backward(&g, d, rows, width, true).unwrap()
+                } else {
+                    gpu.swiglu(&g, rows, width, true).unwrap()
+                };
+                let (out, peak) = gpu.swiglu_peak(&g, p, rows).unwrap();
+                let rounded = gpu.download_act(&expected).unwrap();
+                assert_eq!(rounded, gpu.download_act(&out).unwrap());
+                let maximum = rounded
+                    .iter()
+                    .map(|x| x.abs().to_bits() >> 16)
+                    .max()
+                    .unwrap();
+                assert_eq!(context.stream.clone_dtoh(&peak).unwrap(), [maximum]);
+            }
         }
     }
 

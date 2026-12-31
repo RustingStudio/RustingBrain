@@ -252,6 +252,27 @@ extern "C" __global__ void gdn_l2norm_backward(float*grad_in,const float*out,con
 // beta = sigmoid(write_logit); decay_logit = decay_raw + bias;
 // log_alpha = -exp(scale) softplus(decay_logit). Padding rows get beta = 0,
 // log_alpha = 0, so the state passes through them. All [rows, heads].
+// Gate-down, write and decay share a row of the normalized input.
+// Two warps cover its 64 outputs, with the unused columns zeroed.
+extern "C" __global__ void gdn_split_controls(float*hidden,float*write,float*decay,
+    const float*joined,int rows,int heads){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*64)return;
+  int row=i>>6,c=i&63;
+  if(c<32)hidden[row*32+c]=joined[i];
+  else if(c<32+heads)write[row*heads+c-32]=joined[i];
+  else if(c<32+2*heads)decay[row*heads+c-32-heads]=joined[i];
+}
+extern "C" __global__ void gdn_join_controls(unsigned short*joined,
+    const float*hidden,const float*write,const float*decay,int rows,int heads){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*64)return;
+  int row=i>>6,c=i&63;
+  float x=c<32?hidden[row*32+c]:c<32+heads?write[row*heads+c-32]:
+          c<32+2*heads?decay[row*heads+c-32-heads]:0.f;
+  unsigned u=__float_as_uint(x);
+  joined[i]=isnan(x)?0x7fc0u:(u+0x7fffu+((u>>16)&1u))>>16;
+}
 extern "C" __global__ void gdn_gates(float*beta,float*log_alpha,float*decay_logit,const float*write_logit,
     const float*decay_raw,const float*bias,const float*scale,const int*valid,int rows,int heads){
   int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=rows*heads)return;
@@ -479,7 +500,7 @@ template<bool Full,int DK=64,int DV=128>
 __device__ __forceinline__ void gdn_chunk_scan_impl(float*o,float*states,const float*u,const float*w,
     const float*m,const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,
     int seq_len,int C,int chunks,int T){
-  if(Full){if(__CUDA_ARCH__==1200)heads=10;dk=DK;dv=DV;C=64;T=__CUDA_ARCH__==1200?32:16;}
+  if(Full){dk=DK;dv=DV;C=64;T=__CUDA_ARCH__==1200?32:16;}
   extern __shared__ float sh[];
   int tiles=(dv+T-1)/T,s=blockIdx.x/tiles,a0=(blockIdx.x%tiles)*T,ta=Full?T:min(T,dv-a0);
   int h=s%heads,seq=s/heads,tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,ld=dk+1;
@@ -530,7 +551,7 @@ extern "C" __global__ void gdn_chunk_scan(float*o,float*states,const float*u,con
     const float*m,const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,
     int seq_len,int C,int chunks,int T){
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64&&T==32){
+  if((heads==10||heads==16)&&dk==64&&dv==128&&C==64&&T==32){
     gdn_chunk_scan_impl<true>(o,states,u,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
     return;
   }
@@ -551,7 +572,7 @@ __device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*g
     const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,int seq_len,
     int C,int chunks,int T,float* scratch=nullptr){
   constexpr bool Stage=Full&&__CUDA_ARCH__==1200;
-  if(Full){if(__CUDA_ARCH__==1200)heads=10;dk=DK;dv=DV;C=64;T=__CUDA_ARCH__==1200?32:16;}
+  if(Full){dk=DK;dv=DV;C=64;T=__CUDA_ARCH__==1200?32:16;}
   extern __shared__ float sh[];
   // Both matrix products consume the same masked output gradient. The
   // second reloads it once per K tile, so stage it next to dD.
@@ -630,7 +651,7 @@ extern "C" __global__ void gdn_chunk_dstate(float*dstate,const float*go,const fl
     const float*cum_in,const float*q,const float*k,const int*valid,int heads,int dk,int dv,int seq_len,
     int C,int chunks,int T){
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64&&T==32){
+  if((heads==10||heads==16)&&dk==64&&dv==128&&C==64&&T==32){
     gdn_chunk_dstate_impl<true>(dstate,go,w,m,cum_in,q,k,valid,heads,dk,dv,seq_len,C,chunks,T);
     return;
   }
@@ -693,7 +714,7 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
     const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
     const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
   constexpr bool tails=Spark&&!Full;
-  if(Full||Spark){if(Spark)heads=10;dk=DK;dv=DV;C=64;}
+  if(Full||Spark){dk=DK;dv=DV;C=64;}
   extern __shared__ float sh[];
   float*cum=sh,*bt=cum+C,*gam=bt+C,*e=gam+C,*gg=e+C,*gb=gg+C,*gc=gb+C;
   int tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,od=heads*dv;
@@ -880,7 +901,7 @@ gdn_chunk_backward(float*gq,float*gk,float*gv,int ldgv,int gvoff,
     const float*cum_in,const float*states,const float*q,const float*k,const float*v,int ldv,int voff,
     const float*beta,const int*valid,int heads,int dk,int dv,int seq_len,int C,int chunks,int items){
 #if __CUDA_ARCH__ == 1200
-  if(heads==10&&dk==64&&dv==128&&C==64){
+  if((heads==10||heads==16)&&dk==64&&dv==128&&C==64){
     int pairs=items/chunks;
     if(seq_len>=64)gdn_chunk_backward_impl<true>(gq,gk,gv,ldgv,gvoff,gbeta,glog,scratch,dstate,go,u,w,m,cum_in,states,q,k,v,ldv,voff,beta,valid,heads,dk,dv,seq_len,C,chunks,pairs*(seq_len/64));
     if(seq_len%64==0)return;
@@ -903,6 +924,8 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_reduce4: CudaFunction,
     pub(crate) l2norm: CudaFunction,
     pub(crate) l2norm_backward: CudaFunction,
+    pub(crate) split_controls: CudaFunction,
+    pub(crate) join_controls: CudaFunction,
     pub(crate) gates: CudaFunction,
     pub(crate) gates_backward: CudaFunction,
     pub(crate) out_norm_gate: CudaFunction,
@@ -955,6 +978,8 @@ pub(crate) fn kernels(
         conv_reduce4: get("gdn_conv_reduce4")?,
         l2norm: get("gdn_l2norm")?,
         l2norm_backward: get("gdn_l2norm_backward")?,
+        split_controls: get("gdn_split_controls")?,
+        join_controls: get("gdn_join_controls")?,
         gates: get("gdn_gates")?,
         gates_backward: get("gdn_gates_backward")?,
         out_norm_gate: get("gdn_out_norm_gate")?,

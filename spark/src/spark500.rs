@@ -12,6 +12,93 @@ pub const LOOKUP_VALUES: usize = 300_004_992;
 pub const MTP_PARAMS: usize = 22_615_040;
 pub const MTP_WEIGHT: f32 = 0.1;
 
+/// Select a dense 500M training architecture. Keep the original the default.
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
+pub enum Layout {
+    /// Original SparkV1.2 with GDN, attention, MLA and MoR.
+    Spark,
+    /// Experimental 16-block full attention, width 1536.
+    Gqa16,
+    /// Experimental 12-block full attention, width 2048.
+    Gqa12,
+    /// Experimental 10-block full attention, width 2560.
+    Gqa10,
+    /// Experimental 12-block network with two GDN layers, width 2048.
+    Hybrid12,
+}
+
+impl Layout {
+    /// Expected active and total parameter count, excluding the separate
+    /// sparse lookup table. Each layout has its own checkpoint contract.
+    pub fn core_params(self) -> usize {
+        match self {
+            Self::Spark => CORE_PARAMS,
+            Self::Gqa16 => 497_874_432,
+            Self::Gqa12 => 500_238_336,
+            Self::Gqa10 => 502_080_000,
+            Self::Hybrid12 => 504_858_944,
+        }
+    }
+
+    pub fn config(self) -> rusting_brain::TransformerConfig {
+        use rusting_brain::MixerKind::{Attention, GatedDelta};
+        let mut c = crate::spark500::config();
+        let (layers, inner, ff) = match self {
+            Self::Spark => return c,
+            Self::Gqa16 => (16, 1536, 5120),
+            Self::Gqa12 | Self::Hybrid12 => (12, 2048, 4608),
+            Self::Gqa10 => (10, 2560, 3840),
+        };
+        c.d_model = inner;
+        c.n_layers = layers;
+        c.d_ff = ff;
+        c.n_heads = inner / c.head_dim;
+        c.n_kv_heads = c.n_heads / 4;
+        c.looping = None;
+        c.mor = None;
+        c.mla = None;
+        c.mixers = vec![Attention; layers];
+        // Retain full causal visibility on the 2K workload, and global
+        // access beyond 2K without relying on a separate MLA layer.
+        c.attention_window = None;
+        c.ngram_memory.as_mut().unwrap().fuse_before = vec![2, layers / 2];
+        if self == Self::Hybrid12 {
+            c.gated_delta.as_mut().unwrap().n_heads = inner / 128;
+            c.mixers[2] = GatedDelta;
+            c.mixers[8] = GatedDelta;
+        } else {
+            c.gated_delta = None;
+        }
+        c
+    }
+}
+#[test]
+fn active_parameter_budget() {
+    assert_eq!(Layout::Spark.config(), config());
+    for x in [
+        Layout::Gqa16,
+        Layout::Gqa12,
+        Layout::Gqa10,
+        Layout::Hybrid12,
+    ] {
+        let c = x.config();
+        c.validate().unwrap();
+        let n = c.parameter_counts();
+        assert_eq!(n.total, x.core_params());
+        assert!(n.active == n.total && (495_000_000..=510_000_000).contains(&n.total));
+        assert_eq!(c.schedule().len(), c.n_layers);
+        assert_eq!(c.vocab_size, config().vocab_size);
+        assert_eq!(c.max_seq_len, config().max_seq_len);
+        let mem = c.ngram_memory.unwrap();
+        assert_eq!(mem.fuse_before.len(), 2);
+        // The table sizes are rounded to distinct primes. Only fusion
+        // positions change, so the lookup counts and seeds must match.
+        let mut reference = config().ngram_memory.unwrap();
+        reference.fuse_before.clone_from(&mem.fuse_before);
+        assert_eq!(mem, reference);
+    }
+}
+
 /// Depth one predicts t+2, conditioned on the next token and the trunk.
 /// The optional second depth shares the full head. A zero depth removes it.
 pub fn with_mtp(depth: usize) -> TransformerConfig {
