@@ -17,7 +17,7 @@ def mma(m, n, k):
     return 3 * 2 * math.ceil(m / 16) * 16 * math.ceil(n / 8) * 8 * math.ceil(k / 8) * 8
 
 
-def recurrence(width, backward):
+def recurrence(width, backward, cached_tail=False):
     """One sequence and one head. K=64, V=128 and chunk size 64."""
     c, d, v = 64, 64, 128
     total = 0
@@ -39,8 +39,8 @@ def recurrence(width, backward):
             mma(r, v, d), mma(r, d, v), mma(r, d, r), mma(r, v, r),
             mma(r, c, d+v), mma(r, d, v+r), mma(r, d, 2*r),
         ])
-        if r < c:
-            total += mma(r, r, d)  # Partial chunk reconstructs Q K^T.
+        if r < c and not cached_tail:
+            total += mma(r, r, d)  # Older SM120 tails reconstructed Q K^T.
     return total
 
 
@@ -51,7 +51,7 @@ def attention(width, dim, backward):
     return causal_pairs * 64 * 64 * dim * 2 * (7 if backward else 2)
 
 
-def work(lines):
+def work(lines, sections=None):
     totals = Counter()
     seen = set()
     logical = 0
@@ -67,21 +67,33 @@ def work(lines):
             if kind not in {"bf16", "bf16_cast", "fp8", "fp8_bf16_out"}:
                 raise ValueError(f"unmodeled product type {kind}")
             totals[kind] += int(record["flops"])
+            if sections is not None:
+                section = record.get("section")
+                if section not in ("ffn", "gdn", "other"):
+                    raise ValueError("section analysis needs a profile with GEMM sections")
+                sections.setdefault(section, Counter())[kind] += int(record["flops"])
             logical += int(record["logical_bytes"])
         else:
             width, heads, dim, count = [int(record[k]) for k in
                                         ("width", "heads", "dim", "sequences")]
             phase = record["phase"]
+            cached = phase == "gdn_chunk_bwd_cached"
+            if cached:
+                phase = "gdn_chunk_bwd"
             layouts[(phase, width, heads, dim)] += count
             if phase in ("gdn_prepare", "gdn_chunk_bwd"):
                 if heads != 10 or dim != 64:
                     raise ValueError("expected Spark 500M GDN layout")
-                f = recurrence(width, phase == "gdn_chunk_bwd")
+                f = recurrence(width, phase == "gdn_chunk_bwd", cached_tail=cached)
+                section = "gdn"
             elif phase in ("flash_fwd", "flash_bwd"):
                 f = attention(width, dim, phase == "flash_bwd")
+                section = "other"
             else:
                 raise ValueError(f"unknown phase {phase}")
             totals[phase] += count * heads * f
+            if sections is not None:
+                sections.setdefault(section, Counter())[phase] += count * heads * f
     if len(seen) != 1 or not {"gdn_prepare", "gdn_chunk_bwd", "flash_fwd", "flash_bwd"} <= totals.keys():
         raise ValueError("expected exactly one full Spark 500M profile")
     for (phase, width, heads, dim), count in layouts.items():
@@ -109,14 +121,17 @@ def main():
     parser.add_argument("logs", nargs="+", type=Path, help="one 16,384-input update per file")
     parser.add_argument("--mhz", default=2570, type=float, help="SM clock for 36 SMs")
     parser.add_argument("--plain", action="store_true", help="model FP8 with 1024 FLOPs/SM clock instead of 2048")
+    parser.add_argument("--sections", action="store_true",
+                        help="attribute the arithmetic floor to FFN, GDN and the rest of the model")
     parser.add_argument("--rates", nargs=3, type=float, metavar=("FP8", "BF16", "TF32"),
                         help="replace nominal TFLOPS by measured GEMM rates for a scenario")
     args = parser.parse_args()
     totals = Counter()
+    sections = {} if args.sections else None
     logical = 0
     steps = len(args.logs)
     for path in args.logs:
-        step, size = work(path.read_text(encoding="utf-8").splitlines())
+        step, size = work(path.read_text(encoding="utf-8").splitlines(), sections)
         totals.update(step)
         logical += size
     if args.rates and args.plain:
@@ -129,6 +144,10 @@ def main():
     for k in sorted(totals):
         print(f"{k} FLOPs={totals[k]} ideal_ms_per_step={estimate({k: totals[k]}, rates)*1000/steps:.3f}")
     seconds = estimate(totals, rates) / steps
+    if sections is not None:
+        for section, counts in sorted(sections.items()):
+            cost_ms = 1000 * estimate(counts, rates) / steps
+            print(f"section={section} TFLOP_per_step={sum(counts.values())/steps/1e12:.5f} ideal_ms_per_step={cost_ms:.3f}")
     print(f"total_TFLOP={sum(totals.values())/1e12:.5f} logical_GEMM_GB={logical/1e9:.4f}")
     print(f"compute_ms_per_step={1000*seconds:.3f} inputs_s={16384/seconds:.1f} target_share={seconds/1.6384:.2%}")
 

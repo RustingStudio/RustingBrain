@@ -17,7 +17,27 @@ class Limits(unittest.TestCase):
         # A 63-token tail rounds to 64 and repeats one QK product.
         self.assertEqual(recurrence(63, False), recurrence(64, False))
         self.assertEqual(recurrence(63, True), recurrence(64, True) + 3*2*64**3)
+        self.assertEqual(recurrence(63, True, cached_tail=True), recurrence(64, True))
         self.assertGreater(recurrence(65, True), recurrence(64, True) + recurrence(1, True))
+
+    def test_section_attribution_and_cached_tail(self):
+        lines = [
+            f"tile_work step=2 phase={phase} width=65 heads=10 dim=64 sequences=2"
+            for phase in ("gdn_prepare", "gdn_chunk_bwd_cached", "flash_fwd", "flash_bwd")
+        ] + [
+            f"gemm_work step=2 type=fp8 calls=1 flops={flops} logical_bytes=64 section={section}"
+            for section, flops in (("ffn", 512), ("gdn", 128), ("other", 64))
+        ]
+        sections = {}
+        totals, size = work(lines, sections)
+        self.assertEqual(size, 192)
+        self.assertEqual(sections["ffn"], {"fp8": 512})
+        self.assertEqual(sections["gdn"]["fp8"], 128)
+        self.assertEqual(sections["gdn"]["gdn_chunk_bwd"], 20 * recurrence(65, True, True))
+        self.assertEqual(sections["other"]["flash_bwd"], 20 * attention(65, 64, True))
+        self.assertEqual(totals, sections["ffn"] + sections["gdn"] + sections["other"])
+        with self.assertRaises(ValueError):
+            work(lines[:-1] + [lines[-1].split(" section=")[0]], {})
 
     def test_causal_flash(self):
         self.assertEqual(attention(64, 64, False), 2 * 2 * 64**3)

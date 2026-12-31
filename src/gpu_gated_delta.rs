@@ -1033,7 +1033,11 @@ impl<'a> Gdn<'a> {
             crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_chunk_bwd");
         if (shape.chunk, shape.key_dim, shape.value_dim) == (64, 64, 128) {
             crate::gpu_transformer::fp8_profile::tiles(
-                "gdn_chunk_bwd",
+                if self.kernels.sm120 && shape.heads == 10 {
+                    "gdn_chunk_bwd_cached"
+                } else {
+                    "gdn_chunk_bwd"
+                },
                 shape.sequences,
                 shape.seq_len,
                 shape.heads,

@@ -5,11 +5,13 @@ use cudarc::driver::{CudaEvent, sys::CUevent_flags::CU_EVENT_DEFAULT};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 type Sample = (&'static str, CudaEvent, CudaEvent);
+type Tiles = BTreeMap<(&'static str, usize, usize, usize), usize>;
 thread_local! {
     static STEP:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static SAMPLES:RefCell<Option<Vec<Sample>>>=const{RefCell::new(None)};
-    static TILES:RefCell<BTreeMap<(&'static str,usize,usize,usize),usize>>=const{RefCell::new(BTreeMap::new())};
-    static WORK:RefCell<BTreeMap<&'static str,Products>>=const{RefCell::new(BTreeMap::new())};
+    static TILES:RefCell<Tiles>=const{RefCell::new(BTreeMap::new())};
+    static WORK:RefCell<BTreeMap<(&'static str,&'static str),Products>>=const{RefCell::new(BTreeMap::new())};
+    static SECTION: std::cell::Cell<&'static str> = const { std::cell::Cell::new("other") };
 }
 
 /// Record the layouts actually submitted (including a repeated layer).
@@ -57,7 +59,7 @@ pub(super) fn product(
     if STEP.get() {
         WORK.with(|w| {
             w.borrow_mut()
-                .entry(kind)
+                .entry((SECTION.get(), kind))
                 .or_default()
                 .add(shape, batch, input, output, add)
         });
@@ -106,9 +108,9 @@ impl Drop for Trace {
                 self.0
             );
         }
-        for (kind, w) in WORK.with(|work| std::mem::take(&mut *work.borrow_mut())) {
+        for ((section, kind), w) in WORK.with(|work| std::mem::take(&mut *work.borrow_mut())) {
             eprintln!(
-                "gemm_work step={} type={kind} calls={} flops={} logical_bytes={}",
+                "gemm_work step={} type={kind} calls={} flops={} logical_bytes={} section={section}",
                 self.0, w.calls, w.flops, w.bytes
             );
         }
@@ -134,9 +136,17 @@ impl Drop for Trace {
     }
 }
 
-pub(crate) struct Timer<'a>(&'a Arc<CudaStream>, &'static str, Option<CudaEvent>);
+pub(crate) struct Timer<'a>(
+    &'a Arc<CudaStream>,
+    &'static str,
+    Option<CudaEvent>,
+    Option<&'static str>,
+);
 impl Drop for Timer<'_> {
     fn drop(&mut self) {
+        if let Some(previous) = self.3 {
+            SECTION.set(previous);
+        }
         if let Ok(end) = self.0.record_event(Some(CU_EVENT_DEFAULT)) {
             SAMPLES.with(|s| {
                 if let Some(samples) = s.borrow_mut().as_mut() {
@@ -168,6 +178,13 @@ fn record<'a>(stream: &'a Arc<CudaStream>, name: &'static str) -> Option<Timer<'
         stream,
         name,
         Some(stream.record_event(Some(CU_EVENT_DEFAULT)).ok()?),
+        // Attribute each GEMM once. Nested phase timers (e.g. projections)
+        // keep the enclosing model section until its timer is dropped.
+        match name {
+            "ffn_fwd" | "ffn_bwd" => Some(SECTION.replace("ffn")),
+            "gdn_fwd" | "gdn_bwd" => Some(SECTION.replace("gdn")),
+            _ => None,
+        },
     ))
 }
 
