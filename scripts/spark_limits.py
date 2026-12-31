@@ -17,7 +17,7 @@ def mma(m, n, k):
     return 3 * 2 * math.ceil(m / 16) * 16 * math.ceil(n / 8) * 8 * math.ceil(k / 8) * 8
 
 
-def recurrence(width, backward, cached_tail=False):
+def recurrence(width, backward, cached_tail=False, saved_dd=False):
     """One sequence and one head. K=64, V=128 and chunk size 64."""
     c, d, v = 64, 64, 128
     total = 0
@@ -28,10 +28,12 @@ def recurrence(width, backward, cached_tail=False):
             total += mma(2*c, c, d) + mma(c, v, r) + mma(c, d, r)
             total += mma(r, v, d) + mma(r, v, d+r) + mma(v, d, r)
             continue
-        # The reverse scan computes dD and the entering state except
-        # at chunk zero. The parallel chunk pass also needs dD.
+        # dD is needed in every chunk. Older profiles computed it twice
+        # outside chunk zero, once in each backward kernel.
         if start:
-            total += mma(r, v, d+r) + mma(v, d, 2*r)
+            total += mma(v, d, 2*r)
+            if not saved_dd:
+                total += mma(r, v, d+r)
         total += mma(r, v, d+r)
         # N, D, dP, dM, dGamma, the RHS for dW, two solves, dN, dQ, dK.
         total += sum([
@@ -77,14 +79,15 @@ def work(lines, sections=None):
             width, heads, dim, count = [int(record[k]) for k in
                                         ("width", "heads", "dim", "sequences")]
             phase = record["phase"]
-            cached = phase == "gdn_chunk_bwd_cached"
+            saved_dd = phase == "gdn_chunk_bwd_saved_dd"
+            cached = saved_dd or phase == "gdn_chunk_bwd_cached"
             if cached:
                 phase = "gdn_chunk_bwd"
             layouts[(phase, width, heads, dim)] += count
             if phase in ("gdn_prepare", "gdn_chunk_bwd"):
                 if heads != 10 or dim != 64:
                     raise ValueError("expected Spark 500M GDN layout")
-                f = recurrence(width, phase == "gdn_chunk_bwd", cached_tail=cached)
+                f = recurrence(width, phase == "gdn_chunk_bwd", cached_tail=cached, saved_dd=saved_dd)
                 section = "gdn"
             elif phase in ("flash_fwd", "flash_bwd"):
                 f = attention(width, dim, phase == "flash_bwd")

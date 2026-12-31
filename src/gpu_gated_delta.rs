@@ -1060,7 +1060,7 @@ impl<'a> Gdn<'a> {
         if (shape.chunk, shape.key_dim, shape.value_dim) == (64, 64, 128) {
             crate::gpu_transformer::fp8_profile::tiles(
                 if self.kernels.sm120 && shape.heads == 10 {
-                    "gdn_chunk_bwd_cached"
+                    "gdn_chunk_bwd_saved_dd"
                 } else {
                     "gdn_chunk_bwd"
                 },
@@ -1077,12 +1077,17 @@ impl<'a> Gdn<'a> {
         let items = pairs * chunks;
         let grid = items.min(BACKWARD_BLOCKS);
         // D holds dW^'s right side too, so it is the wider of d_v and d_k.
-        let per = 3 * c * c + 2 * c * dv + c * dv.max(dk) + 2 * c * dk;
+        // The SM120 Spark scan writes dD beside dstate per physical chunk.
+        // Remove its per-block copy. Matching the compiled target matters
+        // when an older NVRTC is installed on a newer GPU.
+        let tile = self.value_tile(shape);
+        let saved_dd = tile == 32;
+        let per = 3 * c * c + (if saved_dd { 1 } else { 2 }) * c * dv + c * dv.max(dk) + 2 * c * dk;
         let mut scratch = self.gpu.uninit(grid * per)?;
         // The specialized reverse scan also fills dD in each item's scratch slot.
         let reuse = shape.full_scan() && items == grid && self.kernels.chunk_dstate_full.is_some();
-        let mut dstate = self.gpu.uninit(items * dv * dk)?;
-        let tile = self.value_tile(shape);
+        let state_width = if saved_dd { dk + c } else { dk };
+        let mut dstate = self.gpu.uninit(items * dv * state_width)?;
         let dims = [heads, dk, dv, shape.seq_len, c, chunks].map(|v| v as i32);
         unsafe {
             let _dstate = crate::gpu_transformer::fp8_profile::section(
@@ -2875,6 +2880,11 @@ mod tests {
             (4, 10, 64, 128, 129),
             (4, 10, 64, 128, 127),
             (4, 10, 64, 128, 35),
+            // 240 full chunks exceed the 224 scratch slots. Each block
+            // must read dD by physical chunk even on its second iteration.
+            (4, 10, 64, 128, 769),
+            // The smaller full-chunk SM86 specialization.
+            (4, 4, 32, 96, 128),
         ] {
             let config = GatedDeltaConfig {
                 n_heads,
@@ -2916,7 +2926,8 @@ mod tests {
                 .unwrap();
             let down = |b: &CudaSlice<f32>| gdn.gpu.download(b).unwrap();
             let tol = 2e-4;
-            let label = |name: &str| format!("conv {conv_size}: {name}");
+            let label =
+                |name: &str| format!("conv {conv_size}, seq {seq_len}, dk {key_dim}: {name}");
             assert_close(&label("output"), &down(&output), &host_output.data, tol);
             assert_close(&label("input"), &down(&grad_input), &host_input.data, tol);
             let qkv = [&layer.query, &layer.key, &layer.value]

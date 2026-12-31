@@ -564,10 +564,11 @@ __device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*g
   auto step=[&](int chunk,int count){
     int row0=seq*seq_len+chunk*C;int last=count-1;size_t b=(size_t)s*chunks+chunk;
     const float*W=w+b*C*dk,*M=m+b*C*C,*cm=cum_in+b*C;
-    float*out=dstate+b*dv*dk+(size_t)a0*dk;
+    float*out=dstate+b*dv*(Stage?dk+C:dk)+(size_t)a0*dk;
     for(int idx=tid;idx<ta*dk;idx+=nt)out[idx]=GS[(idx/dk)*ld+idx%dk];
-    // Only the outgoing state gradient of chunk zero has a consumer.
-    if(chunk==0&&!scratch)return;
+    // No earlier chunk needs the state gradient. Chunk zero still
+    // produces dD when a specialized backward consumes the saved value.
+    if(!Stage&&chunk==0&&!scratch)return;
     if(Stage){
       for(int idx=tid;idx<count*T;idx+=nt){
         int t=idx/T,j=idx%T;
@@ -592,6 +593,9 @@ __device__ __forceinline__ void gdn_chunk_dstate_impl(float*dstate,const float*g
     gdn_mm<Full&&__CUDA_ARCH__==1200?2:1>(count,ta,dk+count,
       [&](int t,int j){return j<dk?(Stage?scaled_k[t*65+j]:e[t]*K[(size_t)t*qk+j]):(j-dk>=t?M[(j-dk)*C+t]:0.f);},
       [&](int j,int a){return j<dk?GS[a*ld+j]:GOJ(j-dk,a);},[&](int t,int j,float x){GD[t*T+j]=x;
+        // Interleave dD with its state gradient on SM120. Each
+        // physical chunk has a slot even when backward strides the grid.
+        if(Stage)dstate[b*dv*(dk+C)+dv*dk+t*dv+a0+j]=x;
         // Full SM86 launches have one backward scratch slot per chunk.
         if(scratch){
           size_t per=3*C*C+2*C*dv+C*max(dv,dk)+2*C*dk;
@@ -677,7 +681,8 @@ __device__ __forceinline__ void gdn_bwd_mm(int rows,int cols,int K,FA A,FB B,FO 
 // leaving it read from gdn_chunk_dstate. Mirrors `gated_delta::chunk_backward`
 // step by step. gv is written at column gvoff + h*dv of rows ldgv wide (the
 // q | k | v gradient), v read the same way at voff / ldv. go is read as zero
-// on padding rows. Scratch per block: N, dM, dN (C*C each), D, dD, dU-rhs
+// on padding rows. SM120 Spark stores dD in the reverse scan buffer,
+// beside its dstate tile. All other paths use scratch per block: N, dM, dN (C*C each), D, dD, dU-rhs
 // (C*dv each), dW-rhs, dP (C*dk each).
 // Shared memory: cum, beta, gamma, e, dgamma, dbeta, dc (7 C).
 // The tail has the same head and value widths as the complete chunks.
@@ -692,8 +697,8 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
   extern __shared__ float sh[];
   float*cum=sh,*bt=cum+C,*gam=bt+C,*e=gam+C,*gg=e+C,*gb=gg+C,*gc=gb+C;
   int tid=threadIdx.x,nt=blockDim.x,qk=heads*dk,od=heads*dv;
-  size_t per=3*(size_t)C*C+2*(size_t)C*dv+(size_t)C*max(dv,dk)+2*(size_t)C*dk;
-  float*N=scratch+(size_t)blockIdx.x*per,*GM=N+C*C,*GN=GM+C*C,*D=GN+C*C,*GD=D+C*max(dv,dk),*RU=GD+C*dv,
+  size_t per=3*(size_t)C*C+(Spark?1:2)*(size_t)C*dv+(size_t)C*max(dv,dk)+2*(size_t)C*dk;
+  float*N=scratch+(size_t)blockIdx.x*per,*GM=N+C*C,*GN=GM+C*C,*D=GN+C*C,*work=D+C*max(dv,dk),*RU=work+(Spark?0:C*dv),
     *GW=RU+C*dv,*GP=GW+C*dk;
   // Backward reads saved states and processes independent chunks. A
   // compact index over each prefix leaves the physical state stride intact.
@@ -703,7 +708,8 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
     int row0=seq*seq_len+chunk*C,count=Full?64:min(C,seq_len-chunk*C),last=count-1;
     size_t b=(size_t)s*chunks+chunk;
     const float*S0=states+((size_t)s*(chunks+1)+chunk)*dv*dk,*U=u+b*C*dv,*W=w+b*C*dk,*M=m+b*C*C,
-      *cm=cum_in+b*C,*GS=dstate+b*dv*dk;
+      *cm=cum_in+b*C,*GS=dstate+b*dv*(Spark?dk+C:dk);
+    const float*GD=Spark?GS+dv*dk:work;
 #define QR(t) (q+(size_t)(row0+(t))*qk+h*dk)
 #define KR(t) (k+(size_t)(row0+(t))*qk+h*dk)
 #define GO(t,a) (valid[row0+(t)]?go[(size_t)(row0+(t))*od+h*dv+(a)]:0.f)
@@ -720,9 +726,9 @@ __device__ __forceinline__ void gdn_chunk_backward_impl(float*gq,float*gk,float*
     __syncthreads();
     // S_C = gamma_C S_0 + D^T diag(e) K and O = diag(gamma) Q S_0^T + M D.
     // dD = diag(e) K dS^T + M^T dO, k running over dk and then the chunk.
-    if(!Full || __CUDA_ARCH__!=860) gdn_bwd_mm<Full,Spark>(count,dv,dk+count,
+    if(!Spark&&(!Full || __CUDA_ARCH__!=860)) gdn_bwd_mm<Full,Spark>(count,dv,dk+count,
       [&](int t,int j){return j<dk?e[t]*KR(t)[j]:(j-dk>=t?M[(j-dk)*C+t]:0.f);},
-      [&](int j,int a){return j<dk?GS[a*dk+j]:GO(j-dk,a);},[&](int t,int a,float x){GD[t*dv+a]=x;});
+      [&](int j,int a){return j<dk?GS[a*dk+j]:GO(j-dk,a);},[&](int t,int a,float x){work[t*dv+a]=x;});
     gdn_bwd_mm<Full,Spark>(count,dk,dv,[&](int t,int a){return D[t*dv+a];},[&](int a,int c){return GS[a*dk+c];},
       [&](int t,int c,float x){GP[t*dk+c]=x;});
     gdn_bwd_mm<Full,Spark>(count,C,dv,[&](int t,int a){return GO(t,a);},[&](int a,int i){return i<count?D[i*dv+a]:0.f;},
@@ -940,7 +946,7 @@ pub(crate) fn kernels(
     };
     let sm86 = matches!(crate::cuda_flash::device_arch(context), Some((86, _)));
     let kernels = Arc::new(GdnKernels {
-        sm120: context.compute_capability().ok() == Some((12, 0)),
+        sm120: matches!(crate::cuda_flash::device_arch(context), Some((120, _))),
         conv_silu: get("gdn_conv_silu")?,
         conv_silu_backward: get("gdn_conv_silu_backward")?,
         conv_taps_backward: get("gdn_conv_taps_backward")?,

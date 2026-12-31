@@ -13,6 +13,14 @@ class Limits(unittest.TestCase):
         # Second full chunk additionally propagates state backwards.
         self.assertEqual(recurrence(128, True), (2*26 + 8) * unit)
 
+    def test_saved_dd(self):
+        unit = 3 * 2 * 64**3
+        self.assertEqual(recurrence(64, True, True, True), 26 * unit)
+        self.assertEqual(recurrence(128, True, True, True), (2*26 + 4) * unit)
+        # One partial 16-row chunk has K rounded to 72.
+        self.assertEqual(recurrence(65, True, True) - recurrence(65, True, True, True),
+                         3 * 2 * 16 * 128 * 72)
+
     def test_partial_chunk(self):
         # A 63-token tail rounds to 64 and repeats one QK product.
         self.assertEqual(recurrence(63, False), recurrence(64, False))
@@ -36,6 +44,9 @@ class Limits(unittest.TestCase):
         self.assertEqual(sections["gdn"]["gdn_chunk_bwd"], 20 * recurrence(65, True, True))
         self.assertEqual(sections["other"]["flash_bwd"], 20 * attention(65, 64, True))
         self.assertEqual(totals, sections["ffn"] + sections["gdn"] + sections["other"])
+        saved, _ = work([line.replace("bwd_cached", "bwd_saved_dd") for line in lines])
+        self.assertEqual(totals["gdn_chunk_bwd"] - saved["gdn_chunk_bwd"],
+                         20 * 3 * 2 * 16 * 128 * 72)
         with self.assertRaises(ValueError):
             work(lines[:-1] + [lines[-1].split(" section=")[0]], {})
 
