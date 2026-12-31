@@ -67,9 +67,6 @@ pub(crate) struct GatedDeltaActivations {
     /// `q | k | v` before the convolution. The backward recomputes the
     /// convolution output from it.
     pub(crate) pre: CudaSlice<f32>,
-    /// After SiLU (equal to `pre` without a convolution); `v` is its last
-    /// `H d_v` columns.
-    pub(crate) act: CudaSlice<f32>,
     pub(crate) q: CudaSlice<f32>,
     pub(crate) q_norms: CudaSlice<f32>,
     pub(crate) k: CudaSlice<f32>,
@@ -890,6 +887,7 @@ impl<'a> Gdn<'a> {
         &self,
         shape: ChunkShape,
         acts: &GatedDeltaActivations,
+        act: &CudaSlice<f32>,
         grad_o: &CudaSlice<f32>,
         grad_act: &mut CudaSlice<f32>,
         v_offset: usize,
@@ -964,7 +962,7 @@ impl<'a> Gdn<'a> {
                 .arg(&acts.states)
                 .arg(&acts.q)
                 .arg(&acts.k)
-                .arg(&acts.act)
+                .arg(act)
                 .arg(&ld)
                 .arg(&off)
                 .arg(&acts.beta)
@@ -1069,10 +1067,52 @@ impl<'a> Gdn<'a> {
             0.0,
         )?;
 
-        // The recurrence, then the gates.
+        // Convolution backward already needs its pre-SiLU result again.
+        // Recompute it here so the recurrence can consume the accompanying
+        // values, instead of saving the entire post-SiLU QKV for every layer.
+        let keep = if acts.tail.is_some() {
+            c.conv_size - 1
+        } else {
+            0
+        };
+        let sequences = shape.sequences;
+        let joined_rows = sequences * (keep + seq_len);
+        let joined = acts
+            .tail
+            .as_ref()
+            .map(|tail| self.join_tail(tail, &acts.pre, sequences, keep, seq_len, width))
+            .transpose()?;
+        let pre = joined.as_ref().unwrap_or(&acts.pre);
+        let (conv, act) = if c.conv_size != 0 {
+            let (conv, act) = self.conv_silu_at(
+                pre,
+                &layer.conv,
+                joined_rows,
+                width,
+                c.conv_size,
+                keep + seq_len,
+                acts.sources.as_ref(),
+            )?;
+            let act = if keep == 0 {
+                act
+            } else {
+                self.chunk_of(&act, sequences, keep, seq_len, width)?
+            };
+            (Some(conv), Some(act))
+        } else {
+            (None, None)
+        };
         let mut grad_act = self.gpu.uninit(rows * width)?;
-        let [grad_q, grad_k, grad_beta, grad_log_alpha] =
-            self.chunk_backward(shape, acts, &grad_o, &mut grad_act, 2 * keys, width)?;
+        let [grad_q, grad_k, grad_beta, grad_log_alpha] = self.chunk_backward(
+            shape,
+            acts,
+            act.as_ref().unwrap_or(pre),
+            &grad_o,
+            &mut grad_act,
+            2 * keys,
+            width,
+        )?;
+        drop(act);
         let (grad_write, grad_decay) = self.gates_backward(
             &grad_beta,
             &grad_log_alpha,
@@ -1121,30 +1161,18 @@ impl<'a> Gdn<'a> {
                 offset,
             )?;
         }
-        let grad_pre = if c.conv_size == 0 {
-            grad_act
-        } else if let Some(tail) = &acts.tail {
-            // The history rows feed the chunk's convolution but take no
-            // gradient of their own: their `grad_act` is zero.
-            let keep = c.conv_size - 1;
-            let sequences = rows / seq_len;
-            let joined_rows = sequences * (keep + seq_len);
-            let pre = self.join_tail(tail, &acts.pre, sequences, keep, seq_len, width)?;
-            let zero = self.gpu.zeros(sequences * keep * width)?;
-            let grad_joined = self.join_tail(&zero, &grad_act, sequences, keep, seq_len, width)?;
-            let (conv, _) = self.conv_silu_at(
-                &pre,
-                &layer.conv,
-                joined_rows,
-                width,
-                c.conv_size,
-                keep + seq_len,
-                acts.sources.as_ref(),
-            )?;
+        let grad_pre = if let Some(conv) = conv {
+            // The history rows feed the convolution but take no gradient.
+            let upstream = if keep == 0 {
+                grad_act
+            } else {
+                let zero = self.gpu.zeros(sequences * keep * width)?;
+                self.join_tail(&zero, &grad_act, sequences, keep, seq_len, width)?
+            };
             let grad = self.conv_silu_backward_at(
-                &grad_joined,
+                &upstream,
                 &conv,
-                &pre,
+                pre,
                 &layer.conv,
                 &mut grads.conv,
                 joined_rows,
@@ -1153,29 +1181,13 @@ impl<'a> Gdn<'a> {
                 keep + seq_len,
                 acts.sources.as_ref(),
             )?;
-            self.chunk_of(&grad, sequences, keep, seq_len, width)?
+            if keep == 0 {
+                grad
+            } else {
+                self.chunk_of(&grad, sequences, keep, seq_len, width)?
+            }
         } else {
-            let (conv, _) = self.conv_silu_at(
-                &acts.pre,
-                &layer.conv,
-                rows,
-                width,
-                c.conv_size,
-                seq_len,
-                acts.sources.as_ref(),
-            )?;
-            self.conv_silu_backward_at(
-                &grad_act,
-                &conv,
-                &acts.pre,
-                &layer.conv,
-                &mut grads.conv,
-                rows,
-                width,
-                c.conv_size,
-                seq_len,
-                acts.sources.as_ref(),
-            )?
+            grad_act
         };
         self.project_backward(
             layer.projected.as_ref().map(|w| &w[0]),
@@ -1378,6 +1390,7 @@ impl<'a> Gdn<'a> {
 
         let (u, w, m, cum) =
             self.chunk_prepare(shape, &q, &k, &act, 2 * keys, width, &beta, &log_alpha)?;
+        drop(act);
         let (o, states) = self.chunk_scan(
             shape,
             &u,
@@ -1405,7 +1418,6 @@ impl<'a> Gdn<'a> {
             output,
             GatedDeltaActivations {
                 pre,
-                act,
                 q,
                 q_norms,
                 k,
