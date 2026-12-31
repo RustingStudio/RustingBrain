@@ -18,10 +18,10 @@ use crate::batch::Layout;
 use crate::cuda_gated_delta::{GdnKernels, kernels};
 use crate::cuda_training::{cfg, cuda_err};
 use crate::gated_delta::{GatedDeltaConfig, GatedDeltaNet};
-use crate::gpu_model::{Act, Gpu};
+use crate::gpu_model::{Act, Gpu, device_of_mut};
 use crate::gpu_transformer::{
-    act_lhs_transposed, act_plain, act_rhs_transposed, gemm_lhs_transposed, gemm_plain,
-    gemm_rhs_transposed,
+    DeviceParam, act_lhs_transposed, act_plain, act_rhs_transposed, gemm_lhs_transposed,
+    gemm_plain, gemm_rhs_transposed,
 };
 use crate::network::NetworkError;
 use crate::param::{Linear, Param};
@@ -791,7 +791,9 @@ impl<'a> Gdn<'a> {
     }
 
     /// `grad_weight += grad_out^T x` and `grad_in = grad_out . weight + keep * grad_in`
-    /// for a `[out_features, in_features]` weight.
+    /// for a `[out_features, in_features]` weight. A nonempty parts list
+    /// provides the final training buffers. Return true only if written
+    /// directly. Otherwise materialize the gradient in the scratch tensor.
     #[allow(clippy::too_many_arguments)]
     fn project_backward(
         &self,
@@ -805,17 +807,35 @@ impl<'a> Gdn<'a> {
         rows: usize,
         grad_in: &mut CudaSlice<f32>,
         keep: f32,
-    ) -> Result<(), NetworkError> {
+        parts: &mut [&mut DeviceParam],
+    ) -> Result<bool, NetworkError> {
         let _timer = crate::gpu_transformer::fp8_profile::section(
             &self.gpu.context.stream,
             "gdn_project_bwd",
         );
         let ctx = self.gpu.context;
+        // The training caller allocates one fresh scratch buffer per
+        // projection. Standalone callers can accumulate into an existing one.
+        let beta = if parts.is_empty() { 1.0 } else { 0.0 };
         if let Some(w) = packed {
             let dy = self
                 .gpu
                 .narrowed(&grad_out.slice(..), rows * out_features, true)?;
             let x = self.gpu.narrowed(&x.slice(..), rows * in_features, true)?;
+            if !parts.is_empty()
+                && crate::gpu_transformer::spark_fp8::backward_pair(
+                    ctx,
+                    &w.all(),
+                    &x.all(),
+                    &dy.all(),
+                    grad_in,
+                    parts,
+                    rows,
+                    keep,
+                )?
+            {
+                return Ok(true);
+            }
             act_lhs_transposed(
                 ctx,
                 &dy.all(),
@@ -830,7 +850,7 @@ impl<'a> Gdn<'a> {
                 out_features,
                 in_features,
                 1.,
-                1.,
+                beta,
             )?;
             return act_plain(
                 ctx,
@@ -847,7 +867,8 @@ impl<'a> Gdn<'a> {
                 out_features,
                 1.,
                 keep,
-            );
+            )
+            .map(|()| false);
         }
         gemm_lhs_transposed(
             ctx,
@@ -861,7 +882,7 @@ impl<'a> Gdn<'a> {
             out_features,
             in_features,
             1.0f32,
-            1.0f32,
+            beta,
         )?;
         gemm_plain(
             ctx,
@@ -877,6 +898,7 @@ impl<'a> Gdn<'a> {
             1.0f32,
             keep,
         )
+        .map(|()| false)
     }
 
     /// The backward of the chunked recurrence: `(dq, dk, dbeta, dlog_alpha)`,
@@ -985,6 +1007,7 @@ impl<'a> Gdn<'a> {
         &self,
         layer: &DeviceGatedDelta,
         grads: &mut DeviceGatedDelta,
+        mut targets: Option<&mut GatedDeltaNet>,
         acts: &GatedDeltaActivations,
         input: &CudaSlice<f32>,
         grad_output: &CudaSlice<f32>,
@@ -1007,6 +1030,7 @@ impl<'a> Gdn<'a> {
 
         // out = W_o (norm(o) * sigmoid(W_g2 W_g1 x)), the norm and gate
         // recomputed here and dropped before the recurrence's backward.
+        let output_written;
         let (grad_o, grad_gate_logit) = {
             let gate_logit =
                 self.project(&layer.gate_up, values, c.gate_rank, &acts.gate_hidden, rows)?;
@@ -1014,7 +1038,11 @@ impl<'a> Gdn<'a> {
                 self.out_norm_gate(&acts.o, &layer.norm, &gate_logit, rows, heads, dv)?;
             drop(gate_logit);
             let mut grad_gated = self.gpu.uninit(rows * values)?;
-            self.project_backward(
+            let mut output = targets
+                .as_deref_mut()
+                .map(|p| device_of_mut(&mut p.output))
+                .transpose()?;
+            output_written = self.project_backward(
                 layer.projected.as_ref().map(|w| &w[1]),
                 &layer.output,
                 &mut grads.output,
@@ -1025,6 +1053,7 @@ impl<'a> Gdn<'a> {
                 rows,
                 &mut grad_gated,
                 0.0,
+                output.as_mut_slice(),
             )?;
             drop(gated);
             self.out_norm_gate_backward(
@@ -1052,6 +1081,7 @@ impl<'a> Gdn<'a> {
             rows,
             &mut grad_hidden,
             0.0,
+            &mut [],
         )?;
         let mut grad_input = self.gpu.uninit(rows * d)?;
         self.project_backward(
@@ -1065,6 +1095,7 @@ impl<'a> Gdn<'a> {
             rows,
             &mut grad_input,
             0.0,
+            &mut [],
         )?;
 
         // Convolution backward already needs its pre-SiLU result again.
@@ -1141,6 +1172,7 @@ impl<'a> Gdn<'a> {
                 rows,
                 &mut grad_input,
                 1.0,
+                &mut [],
             )?;
         }
 
@@ -1189,7 +1221,16 @@ impl<'a> Gdn<'a> {
         } else {
             grad_act
         };
-        self.project_backward(
+        let mut qkv = if let Some(p) = targets.as_deref_mut() {
+            Some([
+                device_of_mut(&mut p.query)?,
+                device_of_mut(&mut p.key)?,
+                device_of_mut(&mut p.value)?,
+            ])
+        } else {
+            None
+        };
+        let qkv_written = self.project_backward(
             layer.projected.as_ref().map(|w| &w[0]),
             &layer.qkv,
             &mut grads.qkv,
@@ -1200,7 +1241,11 @@ impl<'a> Gdn<'a> {
             rows,
             &mut grad_input,
             1.0,
+            qkv.as_mut().map_or(&mut [], |x| &mut x[..]),
         )?;
+        if let Some(p) = targets {
+            grads.accumulate_into(&self.gpu, p, qkv_written, output_written)?;
+        }
         Ok(grad_input)
     }
 
@@ -1605,14 +1650,26 @@ impl DeviceGatedDelta {
         Ok(())
     }
 
-    /// A zero buffer per weight: where the backward accumulates gradients.
-    pub(crate) fn zeros_like(&self, gpu: &Gpu<'_>) -> Result<Self, NetworkError> {
+    /// Training projections either write all elements with beta=0 or
+    /// bypass these two scratch tensors and write to the model directly.
+    pub(crate) fn gradient_buffers(
+        &self,
+        gpu: &Gpu<'_>,
+        fresh_projections: bool,
+    ) -> Result<Self, NetworkError> {
+        let projection = |b: &CudaSlice<f32>| {
+            if fresh_projections {
+                gpu.uninit(b.len())
+            } else {
+                gpu.zeros(b.len())
+            }
+        };
         let zero = |b: &CudaSlice<f32>| gpu.zeros(b.len());
         Ok(Self {
             config: self.config.clone(),
             d_model: self.d_model,
             projected: None,
-            qkv: zero(&self.qkv)?,
+            qkv: projection(&self.qkv)?,
             decay: zero(&self.decay)?,
             write: zero(&self.write)?,
             decay_bias: zero(&self.decay_bias)?,
@@ -1621,7 +1678,7 @@ impl DeviceGatedDelta {
             gate_down: zero(&self.gate_down)?,
             gate_up: zero(&self.gate_up)?,
             norm: zero(&self.norm)?,
-            output: zero(&self.output)?,
+            output: projection(&self.output)?,
         })
     }
 
@@ -1739,16 +1796,23 @@ impl DeviceGatedDelta {
         &self,
         gpu: &Gpu<'_>,
         layer: &mut GatedDeltaNet,
+        qkv_written: bool,
+        output_written: bool,
     ) -> Result<(), NetworkError> {
         let _timer =
             crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "gdn_grad_add");
         // A view pins the packed gradient until its add is enqueued.
         // All reads and writes are ordered on the model stream.
-        let q = layer.query.weight.value.data.len();
-        let k = layer.key.weight.value.data.len();
-        add_negated(gpu, &mut layer.query.weight, self.qkv.slice(..q))?;
-        add_negated(gpu, &mut layer.key.weight, self.qkv.slice(q..q + k))?;
-        add_negated(gpu, &mut layer.value.weight, self.qkv.slice(q + k..))?;
+        if !qkv_written {
+            let q = layer.query.weight.value.data.len();
+            let k = layer.key.weight.value.data.len();
+            add_negated(gpu, &mut layer.query.weight, self.qkv.slice(..q))?;
+            add_negated(gpu, &mut layer.key.weight, self.qkv.slice(q..q + k))?;
+            add_negated(gpu, &mut layer.value.weight, self.qkv.slice(q + k..))?;
+        }
+        if !output_written {
+            add_negated(gpu, &mut layer.output.weight, self.output.slice(..))?;
+        }
         for (param, grad) in [
             (&mut layer.decay.weight, &self.decay),
             (&mut layer.write.weight, &self.write),
@@ -1758,7 +1822,6 @@ impl DeviceGatedDelta {
             (&mut layer.gate_down.weight, &self.gate_down),
             (&mut layer.gate_up.weight, &self.gate_up),
             (&mut layer.output_norm.weight, &self.norm),
-            (&mut layer.output.weight, &self.output),
         ] {
             add_negated(gpu, param, grad.slice(..))?;
         }
@@ -2348,6 +2411,7 @@ mod tests {
                 rows,
                 &mut dx,
                 keep,
+                &mut [],
             )
             .unwrap();
             for (i, v) in gpu.download(&dw).unwrap().into_iter().enumerate() {
@@ -2404,11 +2468,12 @@ mod tests {
 
             let dinput = gdn.gpu.upload(&input.data).unwrap();
             let (output, acts) = gdn.forward(&device, &dinput, rows, layout).unwrap();
-            let mut grads = device.zeros_like(&gdn.gpu).unwrap();
+            let mut grads = device.gradient_buffers(&gdn.gpu, false).unwrap();
             let grad_input = gdn
                 .backward(
                     &device,
                     &mut grads,
+                    None,
                     &acts,
                     &dinput,
                     &gdn.gpu.upload(&grad_output.data).unwrap(),

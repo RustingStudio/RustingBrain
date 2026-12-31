@@ -12,7 +12,9 @@ const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
 const PACK: &str = r#"
 extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b,
-    unsigned *peaks,int na,int nb,int skip_a){
+    unsigned *peaks,int na,int nb,int skip_a,float* scales,const float* saved){
+ // Restore the immutable weight scale on the stream alongside B's scan.
+ if(skip_a && !blockIdx.x && !threadIdx.x)scales[0]=saved[0];
  int y=blockIdx.y+skip_a; const uint4* src=(const uint4*)(y?b:a);
  int n=(y?nb:na)/8;
  unsigned val=0;
@@ -22,7 +24,7 @@ extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b
    #pragma unroll
    for(int j=0;j<4;j++)val=max(val,max(w[j]&32767u,(w[j]>>16)&32767u));
  }
- for(int j=16;j;j>>=1)val=max(val,__shfl_xor_sync(0xffffffff,val,j));
+ val=__reduce_max_sync(0xffffffff,val);
  if(!(threadIdx.x&31))atomicMax(peaks+y,val);
 }
 __device__ __forceinline__ unsigned short round8(unsigned short a,unsigned short b,float inv){
@@ -263,6 +265,7 @@ struct Engine {
     qb: CudaSlice<u8>,
     scales: CudaSlice<f32>,
     peaks: CudaSlice<u32>,
+    next_peak: usize,
     history: CudaSlice<u32>,
     work: CudaSlice<u8>,
     counts: [usize; 3],
@@ -318,7 +321,7 @@ impl Engine {
             .alloc_zeros(WORK)
             .map_err(cuda_err("FP8 workspace"))?;
         let scales = stream.alloc_zeros(2).map_err(cuda_err("FP8 scales"))?;
-        let peaks = stream.alloc_zeros(2).map_err(cuda_err("FP8 peaks"))?;
+        let peaks = stream.alloc_zeros(128).map_err(cuda_err("FP8 peaks"))?;
         let history = stream.alloc_zeros(2).map_err(cuda_err("FP8 history"))?;
         let mut handle = null_mut();
         unsafe {
@@ -342,6 +345,7 @@ impl Engine {
             work,
             scales,
             peaks,
+            next_peak: 0,
             history,
             counts: [0; 3],
         })
@@ -359,15 +363,23 @@ impl Engine {
         let stream = &self.stream;
         let (addr, _guard) = a.device_ptr(stream);
         let cached = if kind < 2 {
-            fp8_weights::find(addr, kind, stream, &mut self.scales)?
+            fp8_weights::find(addr, kind)
         } else {
             None
         };
         let skip_a = cached.is_some();
         let peak_time = fp8_profile::time(stream, "amax");
-        stream
-            .memset_zeros(&mut self.peaks)
-            .map_err(cuda_err("clear amax"))?;
+        // Each product needs fresh amax counters. Clear a page at a time,
+        // ordered on the same stream after the last pack that read it.
+        if self.next_peak == self.peaks.len() {
+            stream
+                .memset_zeros(&mut self.peaks)
+                .map_err(cuda_err("clear amax"))?;
+            self.next_peak = 0;
+        }
+        let start = self.next_peak;
+        self.next_peak += 2;
+        let mut peaks = self.peaks.slice_mut(start..start + 2);
         let na = m * k;
         let nb = n * k;
         // The dW reduction dimension is the (possibly ragged) token
@@ -393,14 +405,22 @@ impl Engine {
         // All lengths and strides were validated by run(). No host scalar readback
         // occurs between the amax reductions, conversion and matrix product.
         unsafe {
+            // Only a cached launch uses the last argument. Otherwise
+            // pass the disjoint B slot, which the scan never reads.
+            let (mut weight_scale, other_scale) = self.scales.split_at_mut(1);
+            let saved = cached
+                .as_ref()
+                .map_or_else(|| other_scale.slice(..), |p| p.scale.slice(..));
             stream
                 .launch_builder(&self.peak)
                 .arg(a)
                 .arg(b)
-                .arg(&mut self.peaks)
+                .arg(&mut peaks)
                 .arg(&(na as i32))
                 .arg(&(nb as i32))
                 .arg(&i32::from(skip_a))
+                .arg(&mut weight_scale)
+                .arg(&saved)
                 .launch(LaunchConfig {
                     grid_dim: (256, if reuse || skip_a { 1 } else { 2 }, 1),
                     block_dim: (256, 1, 1),
@@ -408,6 +428,7 @@ impl Engine {
                 })
                 .map_err(cuda_err("amax"))?;
             drop(peak_time);
+            let peaks = peaks.slice(..);
             for (src, out, r, c, tr, side) in [
                 (
                     a,
@@ -462,7 +483,7 @@ impl Engine {
                         .arg(src)
                         .arg(plain)
                         .arg(transposed)
-                        .arg(&self.peaks)
+                        .arg(&peaks)
                         .arg(&mut self.scales)
                         .arg(&mut self.history)
                         .arg(&(r as i32))
@@ -482,7 +503,7 @@ impl Engine {
                     .launch_builder(&self.pack)
                     .arg(src)
                     .arg(out)
-                    .arg(&self.peaks)
+                    .arg(&peaks)
                     .arg(&mut self.scales)
                     .arg(&mut self.history)
                     .arg(&side)
@@ -499,7 +520,7 @@ impl Engine {
         if kind < 2 && !skip_a {
             fp8_weights::save(addr, kind, stream, &self.qa, na, &self.scales)?;
         }
-        Ok(cached)
+        Ok(cached.map(|p| p.data))
     }
     #[allow(clippy::too_many_arguments)]
     fn matmul(
@@ -600,9 +621,10 @@ fn mode() -> Option<&'static str> {
     (!DISABLED.get()).then_some(mode.as_str())
 }
 
-/// An input-gradient and its weight-gradient products are adjacent in
-/// SwiGLU backward. Keep the transpose local to this call so an allocator
-/// reusing a pointer can never turn into a stale activation cache hit.
+/// Keep the shared dY transpose local to one projection. Each parameter
+/// claims its own gradient beta. The stacked GDN QKV projection also
+/// adds into a live input gradient from the gate and decay projections.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn backward_pair(
     ctx: &GpuContext,
     weights: &CudaView<'_, u8>,
@@ -611,9 +633,20 @@ pub(crate) fn backward_pair(
     dx: &mut CudaSlice<f32>,
     parts: &mut [&mut DeviceParam],
     rows: usize,
+    dx_beta: f32,
 ) -> Result<bool, NetworkError> {
     let Some(mode) = mode() else { return Ok(false) };
+    let wider = matches!(mode, "wide" | "wgrad");
     let (cols, units) = match parts {
+        [output] if wider && (output.cols(), output.rows()) == (1280, 1280) => (1280, 1280),
+        [q, k, v]
+            if wider
+                && (q.cols(), q.rows()) == (1280, 640)
+                && (k.cols(), k.rows()) == (1280, 640)
+                && (v.cols(), v.rows()) == (1280, 1280) =>
+        {
+            (1280, 2560)
+        }
         [down] if (down.cols(), down.rows()) == (3968, 1280) && mode != "gate" => (3968, 1280),
         [gate, up]
             if (gate.cols(), gate.rows()) == (1280, 3968)
@@ -652,7 +685,15 @@ pub(crate) fn backward_pair(
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
         let packed = engine.prepare((cols, rows, units), weights, dy, 1, true)?;
-        engine.matmul((cols, rows, units), dst, 1., 0., 1, None, packed.as_deref())?;
+        engine.matmul(
+            (cols, rows, units),
+            dst,
+            1.,
+            dx_beta,
+            1,
+            None,
+            packed.as_deref(),
+        )?;
         engine.prepare((cols, units, rows), x, dy, 2, true)?;
         let mut offset = 0;
         for part in parts {
@@ -847,14 +888,16 @@ pub fn verify_products() -> Result<(), NetworkError> {
             println!("FP8 product={kind} m={m} n={n} k={k} max_error={max_err}");
             assert!(max_err < 0.001, "FP8 product numerical disagreement");
         }
-        if matches!(units, 2560 | 1280) && cols == 1280 {
-            continue;
-        }
-        // The fused backward writes directly into one down matrix or two
-        // gate/up matrices. Exercise both beta=0 and beta=1 on the same dY.
-        let band = 3968.min(units);
-        let mut parts = (0..units / band)
-            .map(|_| DeviceParam::new(ctx.clone(), &crate::Matrix::new(band, cols), false))
+        // Include unequal Q/K/V bands, successive parameter accumulation
+        // and a second pass that adds to an already populated input gradient.
+        let bands: &[usize] = match units {
+            2560 => &[640, 640, 1280],
+            7936 => &[3968, 3968],
+            _ => &[1280],
+        };
+        let mut parts = bands
+            .iter()
+            .map(|&band| DeviceParam::new(ctx.clone(), &crate::Matrix::new(band, cols), false))
             .collect::<Result<Vec<_>, _>>()?;
         let w = buf(units * cols, 0)?;
         let dy = buf(r * units, 1)?;
@@ -870,7 +913,12 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 &dy.slice(..),
                 &mut dx,
                 &mut parts.iter_mut().collect::<Vec<_>>(),
-                r
+                r,
+                if units == 2560 && repetition == 2 {
+                    1.0
+                } else {
+                    0.0
+                }
             )?);
             let got = stream.clone_dtoh(&dx).map_err(cuda_err("fused dx"))?;
             for sample in 0..257usize {
@@ -883,16 +931,19 @@ pub fn verify_products() -> Result<(), NetworkError> {
                 let expect = (0..units)
                     .map(|p| val(p * cols + i, 0) * val(j * units + p, 1))
                     .sum::<f32>();
-                assert!((got[j * cols + i] - expect).abs() < 0.001);
+                let copies = if units == 2560 { repetition as f32 } else { 1. };
+                assert!((got[j * cols + i] - expect * copies).abs() < 0.001);
             }
             for (index, part) in parts.iter_mut().enumerate() {
+                let band = bands[index];
+                let base = bands[..index].iter().sum::<usize>();
                 let got = stream
                     .clone_dtoh(part.negated_grad_mut())
                     .map_err(cuda_err("fused dw"))?;
                 for sample in 0..257usize {
                     let (i, j) = (sample * 541 % cols, sample * 827 % band);
                     let dot = (0..r)
-                        .map(|p| val(p * cols + i, 0) * val(p * units + index * band + j, 1))
+                        .map(|p| val(p * cols + i, 0) * val(p * units + base + j, 1))
                         .sum::<f32>();
                     assert!(
                         (got[j * cols + i] + dot * repetition as f32).abs() < 0.001,

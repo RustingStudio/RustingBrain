@@ -8870,7 +8870,7 @@ fn backward_mixer(
         (Mixer::GatedDelta(layer), MixerCache::GatedDelta(acts)) => {
             let gdn = gated_delta_gpu(gpu)?;
             let weights = crate::gpu_transformer::fp8_weights::gated_delta(gpu, layer)?;
-            let mut grads = weights.zeros_like(gpu)?;
+            let mut grads = weights.gradient_buffers(gpu, true)?;
             let grad_output = gpu
                 .context
                 .stream
@@ -8886,13 +8886,13 @@ fn backward_mixer(
             let grad_input = gdn.backward(
                 &weights,
                 &mut grads,
+                Some(layer),
                 acts,
                 &input,
                 &grad_output,
                 batch.rows,
                 layout,
             )?;
-            grads.accumulate_into(gpu, layer)?;
             Ok(grad_input)
         }
         (Mixer::Mla(mla), MixerCache::Mla(mixer)) => {
@@ -9323,6 +9323,7 @@ pub(crate) fn backward_swiglu(
             &mut grad_hidden,
             &mut [device_of_mut(&mut ffn.down)?],
             rows,
+            0.0,
         )?)
     {
         gpu.linear_packed_backward_input(
@@ -9360,6 +9361,7 @@ pub(crate) fn backward_swiglu(
             grad_input,
             &mut [device_of_mut(&mut ffn.gate)?, device_of_mut(&mut ffn.up)?],
             rows,
+            0.0,
         )?)
     {
         gpu.linear_packed_backward_input(

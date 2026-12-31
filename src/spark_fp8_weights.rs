@@ -9,9 +9,10 @@ use crate::{
 };
 use std::{cell::RefCell, collections::HashMap};
 
-struct Packed {
-    data: Arc<CudaSlice<u8>>,
-    scale: CudaSlice<f32>,
+#[derive(Clone)]
+pub(super) struct Packed {
+    pub(super) data: Arc<CudaSlice<u8>>,
+    pub(super) scale: Arc<CudaSlice<f32>>,
 }
 
 #[derive(Default)]
@@ -176,26 +177,10 @@ pub(crate) fn pack(
     })
 }
 
-pub(super) fn find(
-    addr: u64,
-    kind: usize,
-    stream: &Arc<CudaStream>,
-    scales: &mut CudaSlice<f32>,
-) -> Result<Option<Arc<CudaSlice<u8>>>, NetworkError> {
+pub(super) fn find(addr: u64, kind: usize) -> Option<Packed> {
     ACTIVE.with(|c| {
         let cache = c.borrow();
-        let Some(hit) = cache
-            .as_ref()
-            .and_then(|c| c.layouts.get(&addr))
-            .and_then(|x| x[kind].as_ref())
-        else {
-            return Ok(None);
-        };
-        let _timer = fp8_profile::time(stream, "reuse_weight");
-        stream
-            .memcpy_dtod(&hit.scale, &mut scales.slice_mut(..1))
-            .map_err(cuda_err("restore FP8 weight scale"))?;
-        Ok(Some(hit.data.clone()))
+        cache.as_ref()?.layouts.get(&addr)?[kind].clone()
     })
 }
 
@@ -219,7 +204,7 @@ pub(super) fn save(
                 .map_err(cuda_err("cache E4M3 scale"))?;
             layouts[kind] = Some(Packed {
                 data: Arc::new(bytes),
-                scale,
+                scale: Arc::new(scale),
             });
         }
         Ok(())
