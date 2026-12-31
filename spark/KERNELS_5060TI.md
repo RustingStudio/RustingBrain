@@ -1,5 +1,7 @@
 # Spark 500M on the RTX 5060 Ti: the 16,000 input/s target
 
+The [follow-up layout study](LAYOUTS_5060TI.md) crossed 16,000 inputs/s with a different 500M architecture. Separate TF32 correction sums resolved the long GDN weight-gradient discrepancy on both GPUs. The FP32 Adam comparison remains open. The results below describe the earlier builds of the original SparkV1.2 model.
+
 The integrated branch averaged **10,065.2 input tokens/s** (10,041.6 valid targets/s) over three 50-update runs on one RTX 5060 Ti. The best earlier paired build reached 10,254.7 inputs/s under different desktop conditions. The 16,000/s target remains open. The model architecture and checkpoint format are unchanged. Keep compact FP8 opt-in pending longer loss checks and resolution of the [two CPU comparisons](#checks-on-the-integrated-code).
 
 These are synthetic grouped 2K updates with Adam8, MTP off, the existing 496,790,600-parameter SparkV1.2 core, the same routing policy and current-tensor FP8 scales. Both builds use the `compact` experiment and reuse immutable packed weights within an update. BF16 remains the default. The results apply to this fixture and machine.
