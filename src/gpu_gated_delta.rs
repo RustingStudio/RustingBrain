@@ -193,10 +193,21 @@ impl<'a> Gdn<'a> {
         let Some(w) = packed else {
             return self.project(weight, units, inner, x, rows);
         };
+        let x = self.gpu.narrowed(&x.slice(..), rows * inner, true)?;
+        self.project_narrow(w, units, inner, &x, rows)
+    }
+
+    fn project_narrow(
+        &self,
+        w: &Act,
+        units: usize,
+        inner: usize,
+        x: &Act,
+        rows: usize,
+    ) -> Result<CudaSlice<f32>, NetworkError> {
         let ctx = self.gpu.context;
         let _timer = crate::gpu_transformer::fp8_profile::section(&ctx.stream, "gdn_project_fwd");
         let mut out = self.gpu.uninit(rows * units)?;
-        let x = self.gpu.narrowed(&x.slice(..), rows * inner, true)?;
         act_rhs_transposed(
             ctx,
             &x.all(),
@@ -264,14 +275,16 @@ impl<'a> Gdn<'a> {
         if ntaps == 4 && channels.is_multiple_of(32) && rows >= 256 {
             // Eight warps cover R rows each, including the final short stripe.
             const R: usize = 4;
-            let grid = (channels / 32) * rows.div_ceil(8 * R);
+            let stripes = rows.div_ceil(8 * R);
+            let grid = (channels / 32) * stripes;
+            let mut partial = self.gpu.uninit(channels * 4 * stripes)?;
             unsafe {
                 self.gpu
                     .context
                     .stream
                     .launch_builder(&self.kernels.conv_backward4)
                     .arg(&mut grad_pre)
-                    .arg(grad_taps)
+                    .arg(&mut partial)
                     .arg(grad_act)
                     .arg(conv)
                     .arg(pre)
@@ -282,6 +295,18 @@ impl<'a> Gdn<'a> {
                     .launch(blocks(grid, 0))
             }
             .map_err(cuda_err("gdn_conv_backward4"))?;
+            unsafe {
+                self.gpu
+                    .context
+                    .stream
+                    .launch_builder(&self.kernels.conv_reduce4)
+                    .arg(grad_taps)
+                    .arg(&partial)
+                    .arg(&(channels as i32))
+                    .arg(&(stripes as i32))
+                    .launch(cfg(channels * 4))
+            }
+            .map_err(cuda_err("gdn_conv_reduce4"))?;
             return Ok(grad_pre);
         }
         let dims = [rows, channels, ntaps, seq_len].map(|v| v as i32);
@@ -624,11 +649,48 @@ impl<'a> Gdn<'a> {
                 .arg(&dims[0])
                 .arg(&dims[1])
                 .arg(&dims[2])
-                .arg(&NORM_EPS);
+                .arg(&NORM_EPS)
+                .arg(&0i32);
             b.launch(cfg(rows * heads * 32))
                 .map_err(cuda_err("gdn_out_norm_gate"))?;
         }
         Ok((gated, normed, gate, inv_rms))
+    }
+
+    /// Forward has no use for the FP32 intermediates. The next consumer
+    /// already requires the BF16 copy of the gated input.
+    fn gated_operand(
+        &self,
+        o: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        logit: &CudaSlice<f32>,
+        rows: usize,
+        heads: usize,
+        dim: usize,
+    ) -> Result<Act, NetworkError> {
+        let mut gated = self.gpu.act(rows * heads * dim, true)?;
+        let unused = 0u64;
+        unsafe {
+            self.gpu
+                .context
+                .stream
+                .launch_builder(&self.kernels.out_norm_gate)
+                .arg(gated.destination())
+                .arg(&unused)
+                .arg(&unused)
+                .arg(&unused)
+                .arg(o)
+                .arg(weight)
+                .arg(logit)
+                .arg(&(rows as i32))
+                .arg(&(heads as i32))
+                .arg(&(dim as i32))
+                .arg(&NORM_EPS)
+                .arg(&1i32)
+                .launch(cfg(rows * heads * 32))
+        }
+        .map_err(cuda_err("gdn_out_norm_gate operand"))?;
+        Ok(gated)
     }
 
     /// `(grad_o, grad_gate_logit)`; adds into `grad_weight`.
@@ -1503,15 +1565,13 @@ impl<'a> Gdn<'a> {
 
         let gate_hidden = self.project(&layer.gate_down, c.gate_rank, d, input, rows)?;
         let gate_logit = self.project(&layer.gate_up, values, c.gate_rank, &gate_hidden, rows)?;
-        let (gated, ..) = self.out_norm_gate(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
-        let output = self.project_large(
-            &layer.output,
-            layer.projected.as_ref().map(|w| &w[1]),
-            d,
-            values,
-            &gated,
-            rows,
-        )?;
+        let output = if let Some(weights) = &layer.projected {
+            let gated = self.gated_operand(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
+            self.project_narrow(&weights[1], d, values, &gated, rows)?
+        } else {
+            let (gated, ..) = self.out_norm_gate(&o, &layer.norm, &gate_logit, rows, heads, dv)?;
+            self.project(&layer.output, d, values, &gated, rows)?
+        };
         Ok((
             output,
             GatedDeltaActivations {
@@ -2016,12 +2076,26 @@ mod tests {
             &host_pre.data,
             1e-5,
         );
-        assert_close(
-            "grad_taps",
-            &gdn.gpu.download(&grad_taps).unwrap(),
-            &shifted,
-            1e-5,
-        );
+        let actual = gdn.gpu.download(&grad_taps).unwrap();
+        if ntaps == 4 && rows >= 256 {
+            // The serial FP32 host sum itself rounds by more than 1e-5
+            // on long sequences. Check every tap against an independent
+            // double-precision dot product with the same absolute tolerance.
+            let mut taps64 = vec![0.5f64; ch * ntaps];
+            for t in 0..rows {
+                for j in 0..ntaps.min(seq_len - t % seq_len) {
+                    for c in 0..ch {
+                        taps64[c * ntaps + j] += f64::from(pre.data[t * ch + c])
+                            * f64::from(grad_conv.data[(t + j) * ch + c]);
+                    }
+                }
+            }
+            let reference: Vec<_> = taps64.into_iter().map(|x| x as f32).collect();
+            assert_close("grad_taps", &actual, &reference, 1e-5);
+            assert_relative("grad_taps vs serial", &actual, &shifted, 1e-5);
+        } else {
+            assert_close("grad_taps", &actual, &shifted, 1e-5);
+        }
     }
 
     #[test]
@@ -2190,6 +2264,30 @@ mod tests {
             &want_scale,
             1e-4,
         );
+    }
+
+    #[test]
+    fn gdn_packed_gate_matches_separate_bf16_cast() {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gdn = Gdn::new(&context).unwrap();
+        let gpu = &gdn.gpu;
+        for (rows, heads, dim) in [(5, 2, 7), (137, 10, 128)] {
+            let n = rows * heads * dim;
+            let o = gpu.upload(&values(n, 12)).unwrap();
+            let logit = gpu.upload(&values(n, 13)).unwrap();
+            let norm = gpu.upload(&values(dim, 14)).unwrap();
+            let (gated, ..) = gdn
+                .out_norm_gate(&o, &norm, &logit, rows, heads, dim)
+                .unwrap();
+            let reference = gpu.narrowed(&gated.slice(..), n, true).unwrap();
+            let actual = gdn
+                .gated_operand(&o, &norm, &logit, rows, heads, dim)
+                .unwrap();
+            let bytes = |a: &Act| context.stream.clone_dtoh(&a.all()).unwrap();
+            assert!(bytes(&reference) == bytes(&actual));
+        }
     }
 
     #[test]

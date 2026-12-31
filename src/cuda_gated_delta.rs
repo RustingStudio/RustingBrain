@@ -93,8 +93,9 @@ extern "C" __global__ void gdn_conv_backward4(float*gp,float*gt,const float*ga,
       float p=pre[off],gx=0.f;
 #pragma unroll
       for(int j=0;j<4;j++)if(j<left){
-        gx+=weights[j]*g[i+j]*ds[i+j];
-        sum[j]+=p*g[i+j]*ds[i+j];
+        float upstream=g[i+j]*ds[i+j];
+        gx+=weights[j]*upstream;
+        sum[j]+=p*upstream;
       }
       gp[off]=gx;
     }
@@ -104,11 +105,24 @@ extern "C" __global__ void gdn_conv_backward4(float*gp,float*gt,const float*ga,
   for(int j=0;j<4;j++)part[warp][j][lane]=sum[j];
   __syncthreads();
   if(warp<4){
-    float x=0.f;
+    float x[4];
 #pragma unroll
-    for(int i=0;i<8;i++)x+=part[i][warp][lane];
-    atomicAdd(&gt[4*c+warp],x);
+    for(int i=0;i<4;i++)x[i]=part[2*i][warp][lane]+part[2*i+1][warp][lane];
+    // One stripe per 32 rows, laid out [stripe, tap, channel].
+    gt[((size_t)(row/(8*R))*4+warp)*ch+c]=(x[0]+x[1])+(x[2]+x[3]);
   }
+}
+
+// A fixed summation order avoids inter-block races on the same taps.
+// Widen just this final sum over the partials, then round to the FP32
+// parameter gradient once, including any previous accumulation.
+extern "C" __global__ void gdn_conv_reduce4(float*gt,const float*part,int ch,int stripes){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=4*ch)return;
+  int off=4*(i%ch)+i/ch;
+  double sum=gt[off];
+  for(int s=0;s<stripes;s++)sum+=part[(size_t)s*4*ch+i];
+  gt[off]=(float)sum;
 }
 
 // Generic tap count and short sequences.
@@ -250,13 +264,23 @@ extern "C" __global__ void gdn_gates_backward(float*grad_write_logit,float*grad_
 
 // Per (row, head) of d values: normed = RMSNorm(o; weight), gate = sigmoid(gate_logit),
 // gated = normed gate. inv_rms is [rows, heads].
-extern "C" __global__ void gdn_out_norm_gate(float*gated,float*normed,float*gate,float*inv_rms,const float*o,
-    const float*weight,const float*gate_logit,int rows,int heads,int d,float eps){
+// When only the BF16 projection operand is live, skip the three
+// backward intermediates. Recomputed gradients still use the FP32 path.
+extern "C" __global__ void gdn_out_norm_gate(void*gated,float*normed,float*gate,float*inv_rms,const float*o,
+    const float*weight,const float*gate_logit,int rows,int heads,int d,float eps,int narrow){
   GDN_WARP;if(i>=rows*heads)return;
   size_t base=(size_t)i*d;float s=0.f;for(int c=lane;c<d;c+=32)s+=o[base+c]*o[base+c];s=gdn_warp_sum(s);
-  float r=1.f/sqrtf(s/(float)d+eps);if(lane==0)inv_rms[i]=r;
+  float r=1.f/sqrtf(s/(float)d+eps);if(!narrow&&lane==0)inv_rms[i]=r;
   for(int c=lane;c<d;c+=32){float n=o[base+c]*r*weight[c],g=gdn_sigmoid(gate_logit[base+c]);
-    normed[base+c]=n;gate[base+c]=g;gated[base+c]=n*g;}
+    if(narrow){
+      // Same RNE conversion and canonical NaN as the activation cast.
+      unsigned u=__float_as_uint(n*g);
+      ((unsigned short*)gated)[base+c]=(u&0x7fffffffu)>0x7f800000u
+        ?0x7fc0u:(u+0x7fffu+((u>>16)&1u))>>16;
+    }else{
+      normed[base+c]=n;gate[base+c]=g;((float*)gated)[base+c]=n*g;
+    }
+  }
 }
 
 // The warps stride over the (row, head)s; grad_weight is summed per block in
@@ -774,6 +798,7 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_taps_backward: CudaFunction,
     pub(crate) conv_taps4: CudaFunction,
     pub(crate) conv_backward4: CudaFunction,
+    pub(crate) conv_reduce4: CudaFunction,
     pub(crate) l2norm: CudaFunction,
     pub(crate) l2norm_backward: CudaFunction,
     pub(crate) gates: CudaFunction,
@@ -821,6 +846,7 @@ pub(crate) fn kernels(
         conv_taps_backward: get("gdn_conv_taps_backward")?,
         conv_taps4: get("gdn_conv_taps4")?,
         conv_backward4: get("gdn_conv_backward4")?,
+        conv_reduce4: get("gdn_conv_reduce4")?,
         l2norm: get("gdn_l2norm")?,
         l2norm_backward: get("gdn_l2norm_backward")?,
         gates: get("gdn_gates")?,
