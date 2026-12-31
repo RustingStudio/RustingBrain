@@ -10325,11 +10325,11 @@ mod tests {
         let n = rows * width;
         let mut gu = vec![bf16::from_f32(0.); 2 * n];
         let mut up = vec![bf16::from_f32(0.); n];
-        for i in width..n {
+        for (i, value) in up.iter_mut().enumerate().skip(width) {
             let j = i + i / width * width;
             gu[j] = bf16::from_f32((i % 59) as f32 / 12. - 2.);
             gu[j + width] = bf16::from_f32((i % 107) as f32 / 13. - 5.);
-            up[i] = bf16::from_f32((i % 11) as f32 / 7. - 1.);
+            *value = bf16::from_f32((i % 11) as f32 / 7. - 1.);
         }
         gu[2 * n - width - 1] = bf16::from_f32(2.);
         gu[2 * n - 1] = bf16::from_f32(-16.);

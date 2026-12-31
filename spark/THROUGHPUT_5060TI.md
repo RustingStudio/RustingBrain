@@ -1,6 +1,6 @@
 # Spark 500M training throughput on the RTX 5060 Ti
 
-The [follow-up GDN and FFN kernel comparison](KERNELS_5060TI.md) reached **10,254.7 inputs/s** on the same recipe. This report preserves the original 10k experiments and arithmetic model.
+The [follow-up GDN and FFN kernel comparison](KERNELS_5060TI.md) reached **10,254.7 inputs/s** before integration with main. The integrated branch averaged **10,065.2 inputs/s** across three later runs. See the same-session controls and unresolved CPU comparisons in that report.
 
 **10,065.8 input tokens/s** across two independent 50-update trials (10,067.3 and 10,064.3). Counting only valid next-token predictions gives **10,042.2 targets/s**. This clears 10,000/s for synthetic grouped 2K training with the unchanged SparkV1.2 500M architecture, Adam8 and MTP off. It says nothing about the speed of 4K, 8K, MTP or production data.
 

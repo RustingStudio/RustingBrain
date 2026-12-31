@@ -1,10 +1,66 @@
 # Spark 500M on the RTX 5060 Ti: the 16,000 input/s target
 
-**10,254.7 input tokens/s** (10,230.7 valid next-token predictions/s) on one RTX 5060 Ti 16 GB. The matched baseline reached **10,062.8 input tokens/s**. The kernel changes saved 30.46 ms per update (1.91% more throughput) and 192 MiB of allocator peak. The target remains out of reach in these trials.
+The integrated branch averaged **10,065.2 input tokens/s** (10,041.6 valid targets/s) over three 50-update runs on one RTX 5060 Ti. The best earlier paired build reached 10,254.7 inputs/s under different desktop conditions. The 16,000/s target remains open. The model architecture and checkpoint format are unchanged. Keep compact FP8 opt-in pending longer loss checks and resolution of the [two CPU comparisons](#checks-on-the-integrated-code).
 
 These are synthetic grouped 2K updates with Adam8, MTP off, the existing 496,790,600-parameter SparkV1.2 core, the same routing policy and current-tensor FP8 scales. Both builds use the `compact` experiment and reuse immutable packed weights within an update. BF16 remains the default. The results apply to this fixture and machine.
 
+## Integration with main
+
+The current branch includes upstream CUDA training through `051c260`. Check the [repeated comparison](#repeated-comparison) below for the original paired kernel experiment. The integration also changes the fused memory gate, packed norms and gradient writes. The later measurements below include these changes. They cannot isolate the effect of one kernel.
+
+### Reuse of the GDN update gradient
+
+Two kernels need the same derivative dD. The reverse scan used to calculate it to propagate the state gradient, then chunk backward repeated the product. On SM120 the scan now saves dD beside the outgoing state gradient of each physical chunk, including chunk zero. Both derivatives stay in FP32. Lookups use the physical chunk even on a partial tail or a second trip through the grid. The generic kernel retains its previous layout. Full chunks on SM86 use the upstream scratch optimization where every item fits its own slot. The autotuned SGD path retains its intermediate activations separately from Spark Adam8.
+
+For one 2,048-token sequence with ten heads, the 320 physical chunks need 10 MiB for dD. Dropping the corresponding scratch tile for each of the 224 blocks saves 7 MiB, a **net 3 MiB increase** inside this call. Allocator peak depends on the lifetime of other buffers. The tests compare host and device gradients on masked tails, a 769-token case with 240 full chunks and a 32 × 96 head shape on SM86.
+
+In an isolated development comparison, the reverse scan plus chunk backward for 2,048 tokens fell from 1.610 to 1.445 ms. The scan itself cost 0.607 ms vs 0.587 ms before, while chunk backward dropped from 1.023 to 0.839 ms. These are sums of CUDA-event medians over nine alternating rounds of 16 launches after a warmup round. The full-update comparison below includes all other work and the optimizer.
+
+### Integrated trials
+
+Each process ran five warmups and 50 measured updates. All five runs used 819,200 timed inputs, 817,280 valid targets, 450 grouped batches and 888,320 padded rows. See [all 275 records including warmups](throughput_5060ti/integrated_steps.csv). The table is in execution order. Some low-priority builds and CPU tests overlapped A. The three C runs were consecutive without a concurrent build. No game was detected during these completed trials.
+
+| Build | Trial | Inputs/s | Timed s | Pool / sampled card peak MiB | Mean train LM | Held-out BF16 LM at 55 | Largest timed grad norm |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `162211a` | A | 10,038.6 | 81.605 | 13,088 / 14,099 | 9.512951 | 9.172933 | 17.944 |
+| `162211a` | B | 9,934.0 | 82.464 | 13,088 / 14,099 | 9.511760 | 9.173034 | 8.070 |
+| `728335d` | C | 9,565.0 | 85.646 | 13,312 / 14,324 | 9.512350 | 9.170481 | 8.970 |
+| `40cf860` | C | 9,826.9 | 83.363 | 13,120 / 14,131 | 9.511803 | 9.174962 | 9.131 |
+| `162211a` | C | 10,227.2 | 80.100 | 13,120 / 14,152 | 9.512046 | 9.175935 | 6.442 |
+
+In C, the integrated rate was +6.92% relative to the original `728335d` baseline and +4.07% relative to the pre-integration kernel build `40cf860`. This is a single same-session comparison. In the integrated C run, even consecutive five-update windows ranged from 9,415 to 10,544 inputs/s. Desktop conditions, GPU clock and routing can vary. The C differences cannot be attributed entirely to the kernel changes. The pooled rate above uses all three integrated runs, including A. The average final BF16 evaluation was 9.173967. All reported losses and gradient norms were finite. 11 of 150 timed gradient norms exceeded 5, with a maximum of 17.944. Clipping remained at 1.
+
+### Whole-update profile
+
+Step 3 used two warmups and ten groups with the same widths and row counts. CUDA event spans are inclusive. The reverse scan is inside chunk backward, which is itself inside GDN backward. The two profiles were recorded at different times on a desktop GPU. Even unchanged work varied, so small differences are descriptive.
+
+| Time in ms | [Before integration](throughput_5060ti/sections.txt) | [Integrated](throughput_5060ti/integrated_sections.txt) |
+| --- | ---: | ---: |
+| GDN reverse scan | 50.10 | 57.10 |
+| GDN chunk backward including scan | 162.98 | 153.99 |
+| GDN backward | 374.86 | 369.95 |
+| GDN forward | 160.02 | 165.91 |
+| FFN backward | 346.97 | 361.02 |
+| FFN forward | 146.68 | 150.57 |
+| Attention forward and backward | 173.54 | 179.31 |
+| MLA forward and backward | 158.65 | 161.77 |
+| Update wall | 1,660.00 | 1,693.37 |
+
+The saved product reduced modeled GDN chunk-backward work from 1.7203 to 1.5392 TFLOP per profiled update. At the same assumed 2,760 MHz, the new arithmetic estimate is 477.17 ms per update (34,336 inputs/s). That optimistic calculation gives all counted matrix products peak issue rates and all remaining work zero cost. GDN and FFN accounted for 61.86% of measured wall time. Attention and MLA took 341.08 ms, the language head 60.28 ms, lookup 35.78 ms and optimizer 49.87 ms. These are individual spans, not a complete decomposition.
+
+The integrated average of 1,627.79 ms needs to fall by 603.79 ms (37.09%) to hit 1,024 ms. Scaling the event fractions to this average leaves 620.9 ms outside GDN and FFN. Even halving both complete sections would yield about 14,572 inputs/s. Holding everything else fixed requires their combined time to fall from 1,006.9 ms to 403.1 ms (2.50 times faster). Even at peak issue rates the counted GDN and FFN matrix work would take about 325 ms. That leaves only 77.9 ms for their other work under this assumption, including pack operations, memory accesses, nonlinearities and dependencies between chunks. These are estimates based on a single profile. Attention, MLA, residual traffic, layout conversions and optimizer work all warrant profiling alongside the GDN and FFN kernels.
+
+### Checks on the integrated code
+
+* 32 focused CUDA and accounting tests passed on the 5060 Ti. The 3060 passed 12 GDN tests. These totals include the per-row recurrence test described below. The separate aggregate stress test failed on both cards. All 54 sampled FP8 products had maximum error zero against the quantized reference. Overwrite and accumulation passed. A BF16 evaluation before and after checkpoint reload at step 2 gave 9.78849125 in both cases. Three more updates completed.
+* 37 Spark release tests and ten Python tests passed. Three hardware parity and recovery tests passed on each of the host, pipeline and BF16 transports. The private data replay was unavailable. Both formatting checks, default root library Clippy with warnings denied and the CUDA all-target checks passed. The optional CUDA Clippy invocation still reports existing warnings outside this change.
+* **New stress test, unresolved.** In `long_gated_delta_weight_gradients_match_cpu_or_skip_without_device`, two 769-token sequences sum unscaled weight gradients over 1,538 rows including padding. For QKV element 8220 the scaled difference exceeded 0.0002. It was about 0.000232 on the 5060 Ti and 0.000311 on the 3060. Running the same new case on `b0d867c` before SM120 dD reuse gave the same discrepancy on the 5060 Ti. The separate `strided_chunk_backward_matches_host_or_skips_without_device` compares dQ, dK, dV, dβ and the log-decay derivative for every row and head on that shape with the same absolute threshold. It passed on both GPUs, including the masked tail. That test uses the same inputs to the recurrence on both sides. It does not show which rounding or reduction causes the full-layer discrepancy.
+* **Existing FP32-only failure.** The two-step Adam fixture `a_gated_delta_train_step_on_the_device_matches_the_host_or_skips_without_device` continues to report parameter `17[136]` at −0.20186129 GPU vs −0.2000069 CPU (tolerance 0.001). Both failing tests remain enabled. The passing FP8 checks and short loss trajectories cannot certify convergence.
+
 ## Repeated comparison
+
+**10,254.7 input tokens/s** (10,230.7 valid next-token predictions/s) on one RTX 5060 Ti 16 GB. The matched baseline reached **10,062.8 input tokens/s**. The kernel changes saved 30.46 ms per update (1.91% more throughput) and 192 MiB of allocator peak. The target remains out of reach in these trials.
+
 
 Each fresh process uses five warmups, then 50 timed optimizer updates. The execution order was optimized A, baseline A, baseline B, optimized B. Each measured run processed the same 819,200 input positions, 817,280 valid targets, 1,920 fragments, 450 grouped batches and 888,320 padded rows. The [per-update CSV](throughput_5060ti/kernels_steps.csv) includes warmups and the routing threshold. Benchmarks used GPU 0 on Windows, driver 621.47, CUDA 13.1 and six Rayon threads. Desktop load varies. No game was detected during the completed runs. Low-priority compilation overlapped parts of the first pair.
 
@@ -45,7 +101,7 @@ CUDA event profiles of update 3 after two warmups are [available before](through
 * **Convolution.** The forward pass only needs activated columns. During ordinary replay, the Q/K activations were already saved, so write pre-SiLU values for convolution backward and a compact V matrix for the recurrence. Indexed and carried layouts retain their full replay. The new tests compare both outputs against the original full layout.
 * **FFN.** Take the magnitude maximum while writing rounded BF16 SwiGLU activations and both derivative bands. Each saved hidden activation retains its own device peak until dW. The next pack still uses its current scale and the same rounding, with FP32 accumulation. The separate [fine-grained baseline](throughput_5060ti/before_fp8.txt) and [new trace](throughput_5060ti/after_fp8.txt) measure 67.81 and 40.26 ms for amax. For each eligible row and FFN visit, removing two scans of 3,968 BF16 hidden values and one of 7,936 BF16 derivatives avoids 31,744 logical bytes of reads. The ordinary GDN convolution saves 15,360 logical bytes of writes per row and visit (2,560 forward and 1,280 replay FP32 elements). Neither quantity counts physical DRAM transactions. A faster reduction alone overstates the net benefit because the producer now performs extra work. RMSNorm also retains its original addition tree while completing the small reductions inside one warp.
 
-## What would have to change to reach 16,000
+## Earlier estimate for the 16,000 target
 
 A 16,384-input update at 16,000/s has 1,024 ms available. The optimized average was 1,597.71 ms, so the remaining gap is 573.71 ms, or 35.91% of update time. Using the optimized event profile as a rough allocation, GDN and FFN together take 1,082.48 / 1,754.56 ms. Even halving both spans with everything else unchanged would give approximately 14,829 inputs/s. That estimate scales the profile fractions to the sustained average. It assumes no change in routing, overlap or launch overhead.
 
@@ -55,7 +111,7 @@ The [earlier 34k arithmetic scenario](THROUGHPUT_5060TI.md#upper-bound-for-the-m
 
 The next experiments worth measuring are a tiled recurrence that keeps state in registers across chunks, producing the down-projection gradient layout directly from the forward pack, and reducing attention/MLA and residual-path memory traffic. Any change to FP8 scaling, to the three TF32 terms in the recurrence, or to the number of active blocks needs an independent quality comparison. Skipping layers or counting padding would invalidate this comparison.
 
-## Checks
+## Checks before integration
 
 - All 26 focused CUDA and accounting tests passed. `verify_fp8` passed the sampled projection and gradient checks, including known peaks on the second accumulation. The checkpoint reload at step 2 gave a held-out BF16 loss delta of 0.00000000. Three further updates completed.
 - The Spark release suite passed 37 tests. All three [hardware parity and recovery tests](PROJECTION_5060TI.md#reproduce-on-an-idle-16-gb-rtx-5060-ti) passed separately on host, pipeline and BF16 transports. These use the regular two-device path. The private data replay was skipped because the dataset was unavailable.
@@ -101,4 +157,18 @@ Remove-Item Env:SPARK_FP8_PROFILE
 & ./spark/target/release/verify_fp8.exe
 python -B scripts/spark_limits.py spark/throughput_5060ti/sections.txt --sections --mhz 2760
 python -B -m unittest discover -s scripts -p 'test_spark_*.py'
+```
+
+To repeat the integration series with the same environment and options, also build `162211a` in the revision loop. Run these trials separately with the GPU idle. The current branch also contains the added gradient diagnostics.
+
+```powershell
+foreach ($trial in '162211a-A','162211a-B','728335d-C','40cf860-C','162211a-C') {
+    $rev = $trial.Split('-')[0]
+    & "$out/$rev.exe" @opts --warmup 5 --steps 50 --output "$out/$trial.csv"
+    if ($LASTEXITCODE) { throw "trial $trial" }
+}
+python -B scripts/spark_limits.py spark/throughput_5060ti/integrated_sections.txt --sections --mhz 2760
+Remove-Item Env:SPARK_FP8 -ErrorAction SilentlyContinue
+cargo test --locked --lib --features cuda,spark12 -- gpu_gated_delta:: --test-threads=1
+cargo test --locked --lib --features cuda,spark12 -- a_gated_delta_train_step_on --test-threads=1
 ```
