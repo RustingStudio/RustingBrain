@@ -961,12 +961,17 @@ __device__ inline void silu_mul_grad(float x,float u,float p,float&dg,float&du){
 // These two are memory bound, so an even width is read and written four floats
 // at a time. The host picks the thread count to match; the scalar tail below
 // serves an odd width, which no preset uses but a caller may configure.
-extern "C" __global__ void swiglu_fwd(void*h,const float*gu,int rows,int width,int narrow,int gelu){int i=blockIdx.x*blockDim.x+threadIdx.x;
- if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);const float4*s=(const float4*)gu;float4 g=s[b],u=s[b+q];float4 o;o.x=gate_mul(g.x,u.x,gelu);o.y=gate_mul(g.y,u.y,gelu);o.z=gate_mul(g.z,u.z,gelu);o.w=gate_mul(g.w,u.w,gelu);store_act4(h,i,o,narrow);return;}
- if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);store_act(h,i,gate_mul(gu[b],gu[b+width],gelu),narrow);}
-extern "C" __global__ void swiglu_bwd(void*ggu,const float*gu,const float*gh,int rows,int width,int narrow){int i=blockIdx.x*blockDim.x+threadIdx.x;
- if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);const float4*s=(const float4*)gu;float4 g=s[b],u=s[b+q],p=((const float4*)gh)[i];float4 dg,du;silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);store_act4(ggu,b,dg,narrow);store_act4(ggu,b+q,du,narrow);return;}
- if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);float dg,du;silu_mul_grad(gu[b],gu[b+width],gh[i],dg,du);store_act(ggu,b,dg,narrow);store_act(ggu,b+width,du,narrow);}
+__device__ __forceinline__ float4 load_gate4(const void*src,size_t i,int compact){
+ if(!compact)return ((const float4*)src)[i];
+ ushort4 x=((const ushort4*)src)[i];
+ return make_float4(bf16_to_f32(x.x),bf16_to_f32(x.y),bf16_to_f32(x.z),bf16_to_f32(x.w));
+}
+extern "C" __global__ void swiglu_fwd(void*h,const void*gu,int rows,int width,int narrow,int gelu,int compact){int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);float4 g=load_gate4(gu,b,compact),u=load_gate4(gu,b+q,compact);float4 o;o.x=gate_mul(g.x,u.x,gelu);o.y=gate_mul(g.y,u.y,gelu);o.z=gate_mul(g.z,u.z,gelu);o.w=gate_mul(g.w,u.w,gelu);store_act4(h,i,o,narrow);return;}
+ if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);store_act(h,i,gate_mul(load_act(gu,b,compact),load_act(gu,b+width,compact),gelu),narrow);}
+extern "C" __global__ void swiglu_bwd(void*ggu,const void*gu,const void*gh,int rows,int width,int narrow,int compact){int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);float4 g=load_gate4(gu,b,compact),u=load_gate4(gu,b+q,compact),p=load_gate4(gh,i,compact);float4 dg,du;silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);store_act4(ggu,b,dg,narrow);store_act4(ggu,b+q,du,narrow);return;}
+ if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);float dg,du;silu_mul_grad(load_act(gu,b,compact),load_act(gu,b+width,compact),load_act(gh,i,compact),dg,du);store_act(ggu,b,dg,narrow);store_act(ggu,b+width,du,narrow);}
 // AdaLN, in the shape `src/adaln.rs` describes: the conditioning is one row
 // per sequence and every token of that sequence reads it. A row of `triple` is
 // `[shift, scale, gate]`, each `cols` wide, so the gate the residual below

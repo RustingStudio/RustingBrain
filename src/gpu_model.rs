@@ -978,11 +978,34 @@ struct AttentionCache {
     joined: Option<Joined>,
 }
 
+/// Only the opt-in compact FFN rounds gate/up and the down input
+/// gradient to BF16. Bind the CUDA reader and cuBLAS output to one type.
+pub(crate) trait GateValue: cudarc::driver::DeviceRepr + Sized {
+    const NARROW: bool;
+    fn allocate(gpu: &Gpu<'_>, len: usize) -> Result<CudaSlice<Self>, NetworkError>;
+}
+impl GateValue for f32 {
+    const NARROW: bool = false;
+    fn allocate(gpu: &Gpu<'_>, len: usize) -> Result<CudaSlice<Self>, NetworkError> {
+        gpu.uninit(len)
+    }
+}
+impl GateValue for bf16 {
+    const NARROW: bool = true;
+    fn allocate(gpu: &Gpu<'_>, len: usize) -> Result<CudaSlice<Self>, NetworkError> {
+        gpu.uninit_bf16(len)
+    }
+}
+enum GateUp {
+    Full(CudaSlice<f32>),
+    Compact(CudaSlice<bf16>),
+}
+
 /// The three buffers a SwiGLU backward pass cannot recover from its output.
 pub(crate) struct SwiGluCache {
     /// Gate and up in one buffer, two halves of every row, because they are
     /// produced by one GEMM at twice the width.
-    pub(crate) gate_up: CudaSlice<f32>,
+    gate_up: GateUp,
     pub(crate) hidden: Act,
     /// The gate and up weights concatenated, which the input gradient reads
     /// again in the backward pass.
@@ -2171,9 +2194,9 @@ impl Gpu<'_> {
         Ok(())
     }
 
-    pub(crate) fn swiglu(
+    pub(crate) fn swiglu<T: GateValue>(
         &self,
-        gate_up: &CudaSlice<f32>,
+        gate_up: &CudaSlice<T>,
         rows: usize,
         width: usize,
         narrow: bool,
@@ -2182,9 +2205,9 @@ impl Gpu<'_> {
     }
 
     /// [`Gpu::swiglu`] with the tanh GELU on the first half, or SiLU.
-    pub(crate) fn gated(
+    pub(crate) fn gated<T: GateValue>(
         &self,
-        gate_up: &CudaSlice<f32>,
+        gate_up: &CudaSlice<T>,
         rows: usize,
         width: usize,
         narrow: bool,
@@ -2201,6 +2224,7 @@ impl Gpu<'_> {
                 .arg(&(width as i32))
                 .arg(&i32::from(narrow))
                 .arg(&i32::from(gelu))
+                .arg(&i32::from(T::NARROW))
                 .launch(cfg(if width.is_multiple_of(4) {
                     rows * width / 4
                 } else {
@@ -2213,10 +2237,10 @@ impl Gpu<'_> {
 
     /// The gate and up gradients, in the same two-halves-per-row layout the
     /// forward activations use, so the weight gradient is one wide GEMM too.
-    pub(crate) fn swiglu_backward(
+    pub(crate) fn swiglu_backward<T: GateValue>(
         &self,
-        gate_up: &CudaSlice<f32>,
-        grad_hidden: &CudaSlice<f32>,
+        gate_up: &CudaSlice<T>,
+        grad_hidden: &CudaSlice<T>,
         rows: usize,
         width: usize,
         narrow: bool,
@@ -2232,6 +2256,7 @@ impl Gpu<'_> {
                 .arg(&(rows as i32))
                 .arg(&(width as i32))
                 .arg(&i32::from(narrow))
+                .arg(&i32::from(T::NARROW))
                 .launch(cfg(if width.is_multiple_of(4) {
                     rows * width / 4
                 } else {
@@ -5119,18 +5144,44 @@ pub(crate) fn forward_swiglu(
         (std::ptr::from_ref(&ffn.gate) as usize, 2, narrow),
         || gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow),
     )?;
-    let mut gate_up = gpu.uninit(rows * 2 * width)?;
-    gpu.project(
-        &weights,
-        2 * width,
-        inner,
-        &input.all(),
-        narrow,
-        &mut gate_up.slice_mut(..),
-        rows,
-        0.0,
-    )?;
-    let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
+    let (gate_up, hidden) = if narrow
+        && weights.scales.is_none()
+        && crate::gpu_transformer::spark_fp8::compact_ffn(gpu.context, rows, inner, width)
+    {
+        let mut gate_up = gpu.uninit_bf16(rows * 2 * width)?;
+        act_rhs_transposed(
+            gpu.context,
+            &input.all(),
+            inner,
+            &weights.all(),
+            inner,
+            true,
+            true,
+            &mut gate_up,
+            2 * width,
+            rows,
+            2 * width,
+            inner,
+            1.0,
+            0.0,
+        )?;
+        let hidden = gpu.swiglu(&gate_up, rows, width, true)?;
+        (GateUp::Compact(gate_up), hidden)
+    } else {
+        let mut gate_up = gpu.uninit(rows * 2 * width)?;
+        gpu.project(
+            &weights,
+            2 * width,
+            inner,
+            &input.all(),
+            narrow,
+            &mut gate_up.slice_mut(..),
+            rows,
+            0.0,
+        )?;
+        let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
+        (GateUp::Full(gate_up), hidden)
+    };
     let down = crate::gpu_transformer::fp8_weights::pack(
         gpu.context,
         (std::ptr::from_ref(&ffn.down) as usize, 1, narrow),
@@ -5633,7 +5684,7 @@ fn forward_moe(
             mass: sums[..experts].to_vec(),
             input: gathered,
             expert: SwiGluCache {
-                gate_up,
+                gate_up: GateUp::Full(gate_up),
                 hidden,
                 weights: expert_weights,
                 down: Some(down_weights),
@@ -9291,28 +9342,24 @@ fn backward_attention(
     Ok(grad_input)
 }
 
-/// Accumulates the three projection gradients and adds `dL/dinput` into
-/// `grad_input`, which the caller has already zeroed.
-pub(crate) fn backward_swiglu(
+/// Compute the gate derivatives in FP32, reading both inputs in the
+/// format chosen by the forward pass. Accumulate down weights in FP32.
+fn backward_down<T: GateValue>(
     gpu: &Gpu<'_>,
     ffn: &mut SwiGlu,
     cache: &SwiGluCache,
-    input: &Act,
+    gate_up: &CudaSlice<T>,
     grad_output: &Act,
-    grad_input: &mut CudaSlice<f32>,
     rows: usize,
-) -> Result<(), NetworkError> {
-    let _timer = crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "ffn_bwd");
-    let width = ffn.d_ff();
+) -> Result<Act, NetworkError> {
+    let narrow = grad_output.is_narrow();
     let inner = ffn.d_model();
-    let narrow = input.is_narrow();
-    debug_assert_eq!(grad_output.is_narrow(), narrow);
-    let grad_output_act = grad_output;
+    let width = ffn.d_ff();
     let down = cache
         .down
         .as_ref()
         .ok_or_else(|| NetworkError::Cuda("the SwiGLU cache has no down projection".into()))?;
-    let mut grad_hidden = gpu.uninit(rows * width)?;
+    let mut grad_hidden = T::allocate(gpu, rows * width)?;
     if !(narrow
         && ffn.down.lora.is_none()
         && crate::gpu_transformer::spark_fp8::backward_pair(
@@ -9330,22 +9377,42 @@ pub(crate) fn backward_swiglu(
             &down.all(),
             inner,
             width,
-            &grad_output_act.all(),
+            &grad_output.all(),
             narrow,
-            false,
+            T::NARROW,
             &mut grad_hidden,
             rows,
             0.0,
         )?;
         gpu.accumulate_projection_grad(
             &mut ffn.down,
-            &grad_output_act.all(),
+            &grad_output.all(),
             &cache.hidden.all(),
             narrow,
             rows,
         )?;
     }
-    let grad_gate_up = gpu.swiglu_backward(&cache.gate_up, &grad_hidden, rows, width, narrow)?;
+    gpu.swiglu_backward(gate_up, &grad_hidden, rows, width, narrow)
+}
+
+pub(crate) fn backward_swiglu(
+    gpu: &Gpu<'_>,
+    ffn: &mut SwiGlu,
+    cache: &SwiGluCache,
+    input: &Act,
+    grad_output: &Act,
+    grad_input: &mut CudaSlice<f32>,
+    rows: usize,
+) -> Result<(), NetworkError> {
+    let _timer = crate::gpu_transformer::fp8_profile::section(&gpu.context.stream, "ffn_bwd");
+    let width = ffn.d_ff();
+    let inner = ffn.d_model();
+    let narrow = input.is_narrow();
+    debug_assert_eq!(grad_output.is_narrow(), narrow);
+    let grad_gate_up = match &cache.gate_up {
+        GateUp::Full(gu) => backward_down(gpu, ffn, cache, gu, grad_output, rows)?,
+        GateUp::Compact(gu) => backward_down(gpu, ffn, cache, gu, grad_output, rows)?,
+    };
 
     // The fused projection *writes* `grad_input`, and in the MoE layer the
     // shared expert runs before anything scatters into the same buffer. That is
@@ -9518,8 +9585,12 @@ fn backward_moe(
             )?;
         }
 
-        let grad_gate_up =
-            gpu.swiglu_backward(&cache.expert.gate_up, &grad_hidden, routed, width, narrow)?;
+        let GateUp::Full(gate_up) = &cache.expert.gate_up else {
+            return Err(NetworkError::Cuda(
+                "routed SwiGLU expects FP32 gates".into(),
+            ));
+        };
+        let grad_gate_up = gpu.swiglu_backward(gate_up, &grad_hidden, routed, width, narrow)?;
 
         let packed_stride = 2 * width * d_model;
         let mut grad_expert_input = if grouped {
@@ -9962,6 +10033,44 @@ mod tests {
             &vec![0.0; rows * seq_len],
             1e-6,
         );
+    }
+
+    #[test]
+    fn compact_swiglu_matches_widened_operands_in_both_directions() {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gpu = Gpu { context: &context };
+        // Both the vector path and an odd-width row with a scalar tail.
+        for (rows, width) in [(7, 3968), (5, 13)] {
+            let operands = |count, seed| {
+                let rounded: Vec<_> = ramp_from(count, seed)
+                    .into_iter()
+                    .map(bf16::from_f32)
+                    .collect();
+                let wide = rounded.iter().map(|x| x.to_f32()).collect::<Vec<_>>();
+                (
+                    context.stream.clone_htod(&rounded).unwrap(),
+                    gpu.upload(&wide).unwrap(),
+                )
+            };
+            let (g, wg) = operands(rows * width * 2, 9);
+            let (up, wup) = operands(rows * width, 4);
+            let check = |x: Act, y: Act| {
+                let x = gpu.download_act(&x).unwrap();
+                let y = gpu.download_act(&y).unwrap();
+                assert!(x.iter().all(|v| v.is_finite()));
+                assert_eq!(x, y);
+            };
+            check(
+                gpu.swiglu(&g, rows, width, true).unwrap(),
+                gpu.swiglu(&wg, rows, width, true).unwrap(),
+            );
+            check(
+                gpu.swiglu_backward(&g, &up, rows, width, true).unwrap(),
+                gpu.swiglu_backward(&wg, &wup, rows, width, true).unwrap(),
+            );
+        }
     }
 
     #[test]

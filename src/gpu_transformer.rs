@@ -2152,10 +2152,7 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     out_narrow: bool,
     c: &mut C,
 ) -> Result<(), NetworkError> {
-    if narrow
-        && !out_narrow
-        && !context.half_accumulate
-        && spark_fp8::run(context, &config, a, b, c)?
+    if narrow && !context.half_accumulate && spark_fp8::run(context, &config, a, b, c, out_narrow)?
     {
         return Ok(());
     }

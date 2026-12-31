@@ -48,8 +48,9 @@ struct Args {
     execution: Execution,
     /// Experimental E4M3 training on CUDA device 0 (SM 12.0). Validation stays mixed BF16.
     /// Use all for FFN, wide to include large 1280-input projections, or wgrad
-    /// to add only their backward products to FFN.
-    #[arg(long, value_parser = ["all", "gate", "down", "backward", "wide", "wgrad"])]
+    /// to add only their backward products to FFN. Compact uses wide
+    /// with BF16 gate/up activations and down input gradients.
+    #[arg(long, value_parser = ["all", "gate", "down", "backward", "wide", "wgrad", "compact"])]
     fp8: Option<String>,
     #[command(flatten)]
     tuning: spark_training::fit500::Tuning,
@@ -406,7 +407,7 @@ fn probes_require_a_checkpoint_and_positive_step_count() {
     assert_eq!(plain.tuning.group_rows, None);
     assert_eq!(plain.tuning.group_checkpoints, None);
     assert!(parse(&["--fp8", "int8"]).is_err());
-    for mode in ["wide", "wgrad"] {
+    for mode in ["wide", "wgrad", "compact"] {
         assert_eq!(parse(&["--fp8", mode]).unwrap().fp8.as_deref(), Some(mode));
     }
     assert!(parse(&["--group-checkpoints", "25"]).is_err());

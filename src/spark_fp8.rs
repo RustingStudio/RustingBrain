@@ -128,6 +128,7 @@ impl Plan {
         n: usize,
         k: usize,
         base: u64,
+        narrow: bool,
     ) -> Result<Self, NetworkError> {
         use lt::{cublasLtMatmulDescAttributes_t::*, cudaDataType_t::*};
         let mut p = Self {
@@ -179,7 +180,7 @@ impl Plan {
             for (i, (r, c, ty)) in [
                 (k, m, CUDA_R_8F_E4M3),
                 (k, n, CUDA_R_8F_E4M3),
-                (m, n, CUDA_R_32F),
+                (m, n, if narrow { CUDA_R_16BF } else { CUDA_R_32F }),
             ]
             .into_iter()
             .enumerate()
@@ -254,7 +255,7 @@ impl Plan {
 }
 struct Engine {
     handle: lt::cublasLtHandle_t,
-    plans: HashMap<(usize, usize, usize), Plan>,
+    plans: HashMap<(usize, usize, usize, bool), Plan>,
     peak: CudaFunction,
     pack: CudaFunction,
     pack_transpose: CudaFunction,
@@ -532,6 +533,7 @@ impl Engine {
         kind: usize,
         transpose_offset: Option<usize>,
         cached: Option<&CudaSlice<u8>>,
+        narrow: bool,
     ) -> Result<(), NetworkError> {
         let (m, n, k) = shape;
         let k = if kind == 2 { k.next_multiple_of(32) } else { k };
@@ -548,10 +550,12 @@ impl Engine {
         }
         unsafe {
             let (base, _gs) = self.scales.device_ptr(stream);
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.plans.entry((m, n, k)) {
-                slot.insert(Plan::new(self.handle, m, n, k, base)?);
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                self.plans.entry((m, n, k, narrow))
+            {
+                slot.insert(Plan::new(self.handle, m, n, k, base, narrow)?);
             }
-            let plan = &self.plans[&(m, n, k)];
+            let plan = &self.plans[&(m, n, k, narrow)];
             let [la, lb, lc] = plan.layout;
             let _timer = fp8_profile::time(stream, ["fwd", "dx", "dw"][kind]);
             let (pa, _ga) = a.device_ptr(stream);
@@ -590,7 +594,7 @@ static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 pub fn enable(mode: &str) -> Result<(), NetworkError> {
     if !matches!(
         mode,
-        "all" | "gate" | "down" | "backward" | "wide" | "wgrad"
+        "all" | "gate" | "down" | "backward" | "wide" | "wgrad" | "compact"
     ) {
         return Err(NetworkError::InvalidConfig(
             "unknown FP8 projection mode".into(),
@@ -621,22 +625,32 @@ fn mode() -> Option<&'static str> {
     (!DISABLED.get()).then_some(mode.as_str())
 }
 
+/// Only the two large intermediate tensors inside SwiGLU opt into
+/// BF16 storage. The residual, input gradient and weight gradients stay FP32.
+pub(crate) fn compact_ffn(ctx: &GpuContext, rows: usize, inner: usize, width: usize) -> bool {
+    mode() == Some("compact")
+        && ctx.mixed_precision
+        && !ctx.half_accumulate
+        && (inner, width) == (1280, 3968)
+        && (MIN_ROWS..=8192).contains(&rows)
+}
+
 /// Keep the shared dY transpose local to one projection. Each parameter
 /// claims its own gradient beta. The stacked GDN QKV projection also
 /// adds into a live input gradient from the gate and decay projections.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn backward_pair(
+pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     ctx: &GpuContext,
     weights: &CudaView<'_, u8>,
     x: &CudaView<'_, u8>,
     dy: &CudaView<'_, u8>,
-    dx: &mut CudaSlice<f32>,
+    dx: &mut CudaSlice<T>,
     parts: &mut [&mut DeviceParam],
     rows: usize,
     dx_beta: f32,
 ) -> Result<bool, NetworkError> {
     let Some(mode) = mode() else { return Ok(false) };
-    let wider = matches!(mode, "wide" | "wgrad");
+    let wider = matches!(mode, "wide" | "wgrad" | "compact");
     let (cols, units) = match parts {
         [output] if wider && (output.cols(), output.rows()) == (1280, 1280) => (1280, 1280),
         [q, k, v]
@@ -659,6 +673,7 @@ pub(crate) fn backward_pair(
     };
     if !ctx.mixed_precision
         || ctx.half_accumulate
+        || (T::NARROW && (mode != "compact" || (cols, units) != (3968, 1280) || dx_beta != 0.0))
         || !(MIN_ROWS..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
@@ -693,6 +708,7 @@ pub(crate) fn backward_pair(
             1,
             None,
             packed.as_deref(),
+            T::NARROW,
         )?;
         engine.prepare((cols, units, rows), x, dy, 2, true)?;
         let mut offset = 0;
@@ -706,7 +722,16 @@ pub(crate) fn backward_pair(
             let (addr, _g) = grad.device_ptr_mut(&ctx.stream);
             // Gate and up are consecutive bands of dY transposed. Writing
             // directly avoids a 40 MiB FP32 scratch matrix and two add passes.
-            engine.matmul((cols, count, rows), addr, -1., beta, 2, Some(offset), None)?;
+            engine.matmul(
+                (cols, count, rows),
+                addr,
+                -1.,
+                beta,
+                2,
+                Some(offset),
+                None,
+                false,
+            )?;
             offset += count * rows.next_multiple_of(32);
         }
         engine.pairs += 1;
@@ -719,6 +744,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     a: &CudaView<'_, u8>,
     b: &CudaView<'_, u8>,
     out: &mut C,
+    narrow: bool,
 ) -> Result<bool, NetworkError> {
     let Some(mode) = mode() else {
         return Ok(false);
@@ -734,10 +760,15 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
     // Opt-in extensions to the FFN products. Restrict them to dense
-    // projections with a 1280-wide input. A narrow result still uses
-    // the original cuBLAS path. No recurrence or softmax is converted.
+    // projections with a 1280-wide input. The compact FFN is the
+    // only consumer of narrow FP8 products. No recurrence is converted.
     let wide = matches!((units, cols), (2560 | 1280, 1280))
-        && (mode == "wide" || (mode == "wgrad" && kind != 0));
+        && (matches!(mode, "wide" | "compact") || (mode == "wgrad" && kind != 0));
+    if narrow
+        && !(mode == "compact" && conf.beta == 0.0 && ((gate && kind == 0) || (down && kind == 1)))
+    {
+        return Ok(false);
+    }
     if !(gate || down || wide)
         || !(MIN_ROWS..=8192).contains(&rows)
         || mode == "gate" && !gate
@@ -746,7 +777,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
         || (conf.lda, conf.ldb, conf.ldc) != (lda as i32, ldb as i32, m as i32)
         || a.len() < m * k * 2
         || b.len() < n * k * 2
-        || out.num_bytes() < m * n * 4
+        || out.num_bytes() < m * n * if narrow { 2 } else { 4 }
         || m * k > CAP
         || n * k > CAP
     {
@@ -776,6 +807,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
             kind,
             None,
             packed.as_deref(),
+            narrow,
         )?;
         Ok(true)
     })
@@ -789,7 +821,7 @@ pub fn finish() {
 /// each. Inputs have separate representable scales and asymmetric patterns.
 pub fn verify_products() -> Result<(), NetworkError> {
     use cublasOperation_t::*;
-    enable("wide")?;
+    enable("compact")?;
     let ctx = GpuContext::with_precision(0, true)?;
     let stream = &ctx.stream;
     let val = |i: usize, side: usize| -> f32 {
@@ -846,13 +878,27 @@ pub fn verify_products() -> Result<(), NetworkError> {
             let mut out = stream
                 .clone_htod(&vec![1f32; m * n])
                 .map_err(cuda_err("probe output"))?;
-            assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+            assert!(run(
+                &ctx,
+                &conf,
+                &a.slice(..),
+                &b.slice(..),
+                &mut out,
+                false
+            )?);
             let got = stream.clone_dtoh(&out).map_err(cuda_err("probe result"))?;
             if kind < 2 && r == 1025 {
                 // Force the next call to restore both E4M3 bytes and scale.
                 let (addr, _g) = a.device_ptr(stream);
                 fp8_weights::probe(addr, kind, || {
-                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    assert!(run(
+                        &ctx,
+                        &conf,
+                        &a.slice(..),
+                        &b.slice(..),
+                        &mut out,
+                        false
+                    )?);
                     ENGINE
                         .with(|state| {
                             let mut state = state.borrow_mut();
@@ -864,12 +910,42 @@ pub fn verify_products() -> Result<(), NetworkError> {
                     stream
                         .memset_zeros(&mut out)
                         .map_err(cuda_err("clear cached product"))?;
-                    assert!(run(&ctx, &conf, &a.slice(..), &b.slice(..), &mut out)?);
+                    assert!(run(
+                        &ctx,
+                        &conf,
+                        &a.slice(..),
+                        &b.slice(..),
+                        &mut out,
+                        false
+                    )?);
                     let reused = stream.clone_dtoh(&out).map_err(cuda_err("cached probe"))?;
                     assert!(got == reused, "cached FP8 product changed");
                     Ok(())
                 })?;
                 println!("cached FP8 product={kind} m={m} n={n} k={k} exact");
+            }
+            if r == 1025 && ((units == 7936 && kind == 0) || (cols == 3968 && kind == 1)) {
+                let mut narrow = stream
+                    .alloc_zeros::<half::bf16>(m * n)
+                    .map_err(cuda_err("compact output"))?;
+                assert!(run(
+                    &ctx,
+                    &conf,
+                    &a.slice(..),
+                    &b.slice(..),
+                    &mut narrow,
+                    true
+                )?);
+                let rounded = stream
+                    .clone_dtoh(&narrow)
+                    .map_err(cuda_err("compact product"))?;
+                assert!(
+                    got.iter()
+                        .zip(&rounded)
+                        .all(|(&x, &y)| half::bf16::from_f32(x) == y),
+                    "compact product differs from rounded FP32"
+                );
+                println!("compact FP8 product={kind} m={m} n={n} k={k} exact");
             }
             let mut max_err = 0f32;
             for sample in 0..257usize {
