@@ -227,8 +227,10 @@ impl<'a> Gdn<'a> {
         Ok(out)
     }
 
-    /// `(conv, act)`: the causal depthwise convolution and its SiLU.
-    pub(crate) fn conv_silu(
+    /// Forward only writes SiLU. During backward we keep the convolution
+    /// and recompute SiLU from the first requested channel to the end.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_silu(
         &self,
         pre: &CudaSlice<f32>,
         taps: &CudaSlice<f32>,
@@ -236,11 +238,14 @@ impl<'a> Gdn<'a> {
         channels: usize,
         ntaps: usize,
         seq_len: usize,
+        backward_from: Option<usize>,
     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>), NetworkError> {
         let n = rows * channels;
-        let mut conv = self.gpu.uninit(n)?;
-        let mut act = self.gpu.uninit(n)?;
-        let dims = [rows, channels, ntaps, seq_len].map(|v| v as i32);
+        let first = backward_from.unwrap_or(0);
+        let save = backward_from.is_some();
+        let mut conv = self.gpu.uninit(if save { n } else { 1 })?;
+        let mut act = self.gpu.uninit(rows * (channels - first))?;
+        let dims = [rows, channels, ntaps, seq_len, usize::from(save), first].map(|v| v as i32);
         unsafe {
             let mut b = self
                 .gpu
@@ -389,9 +394,10 @@ impl<'a> Gdn<'a> {
         ntaps: usize,
         seq_len: usize,
         sources: Option<&CudaSlice<i32>>,
+        backward_from: Option<usize>,
     ) -> Result<(CudaSlice<f32>, CudaSlice<f32>), NetworkError> {
         let Some(sources) = sources else {
-            return self.conv_silu(pre, taps, rows, channels, ntaps, seq_len);
+            return self.conv_silu(pre, taps, rows, channels, ntaps, seq_len, backward_from);
         };
         let n = rows * channels;
         let mut conv = self.gpu.uninit(n)?;
@@ -934,6 +940,7 @@ impl<'a> Gdn<'a> {
                     &w.all(),
                     &x.all(),
                     &dy.all(),
+                    [None, None],
                     grad_in,
                     parts,
                     rows,
@@ -1020,6 +1027,7 @@ impl<'a> Gdn<'a> {
         grad_act: &mut CudaSlice<f32>,
         v_offset: usize,
         v_stride: usize,
+        values_only: bool,
     ) -> Result<[CudaSlice<f32>; 4], NetworkError> {
         let _timer =
             crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_chunk_bwd");
@@ -1067,7 +1075,7 @@ impl<'a> Gdn<'a> {
             });
             let tile_arg = tile as i32;
             b.arg(&tile_arg);
-            let shared = (2 * tile * (dk + 1) + c * tile + 2 * c) * 4;
+            let shared = (tile * (dk + 1) + c * tile + 2 * c) * 4;
             b.launch(blocks(pairs * dv.div_ceil(tile), shared))
                 .map_err(cuda_err("gdn_chunk_dstate"))?;
         }
@@ -1076,6 +1084,12 @@ impl<'a> Gdn<'a> {
         let mut gbeta = self.gpu.uninit(rows * heads)?;
         let mut glog = self.gpu.uninit(rows * heads)?;
         let (ld, off) = (v_stride as i32, v_offset as i32);
+        let (vld, voff) = if values_only {
+            ((heads * dv) as i32, 0)
+        } else {
+            (ld, off)
+        };
+        debug_assert_eq!(act.len(), rows * vld as usize);
         unsafe {
             let mut b = self
                 .gpu
@@ -1100,8 +1114,8 @@ impl<'a> Gdn<'a> {
                 .arg(&acts.q)
                 .arg(&acts.k)
                 .arg(act)
-                .arg(&ld)
-                .arg(&off)
+                .arg(&vld)
+                .arg(&voff)
                 .arg(&acts.beta)
                 .arg(&acts.valid);
             dims.iter().for_each(|d| {
@@ -1229,6 +1243,9 @@ impl<'a> Gdn<'a> {
             .map(|tail| self.join_tail(tail, &acts.pre, sequences, keep, seq_len, width))
             .transpose()?;
         let pre = joined.as_ref().unwrap_or(&acts.pre);
+        // Q and K are already saved. In a straight sequence, retain only
+        // the V columns of the replay and use their compact input stride.
+        let values_only = c.conv_size != 0 && keep == 0 && acts.sources.is_none();
         let (conv, act) = if c.conv_size != 0 {
             let (conv, act) = self.conv_silu_at(
                 pre,
@@ -1238,6 +1255,7 @@ impl<'a> Gdn<'a> {
                 c.conv_size,
                 keep + seq_len,
                 acts.sources.as_ref(),
+                Some(if values_only { 2 * keys } else { 0 }),
             )?;
             let act = if keep == 0 {
                 act
@@ -1257,6 +1275,7 @@ impl<'a> Gdn<'a> {
             &mut grad_act,
             2 * keys,
             width,
+            values_only,
         )?;
         drop(act);
         let (grad_write, grad_decay) = self.gates_backward(
@@ -1520,6 +1539,7 @@ impl<'a> Gdn<'a> {
                 c.conv_size,
                 keep + seq_len,
                 sources.as_ref(),
+                None,
             )?;
             self.chunk_of(&act, sequences, keep, seq_len, width)?
         } else {
@@ -1531,6 +1551,7 @@ impl<'a> Gdn<'a> {
                 c.conv_size,
                 seq_len,
                 sources.as_ref(),
+                None,
             )?
             .1
         };
@@ -2035,7 +2056,7 @@ mod tests {
             gdn.gpu.upload(&taps.data).unwrap(),
         );
         let (conv, act) = gdn
-            .conv_silu(&dpre, &dtaps, rows, ch, ntaps, seq_len)
+            .conv_silu(&dpre, &dtaps, rows, ch, ntaps, seq_len, Some(0))
             .unwrap();
         let host_conv = depthwise_causal_conv(&pre, &taps, seq_len);
         let host_act: Vec<f32> = host_conv.data.iter().map(|&x| silu(x)).collect();
@@ -2046,6 +2067,29 @@ mod tests {
             1e-5,
         );
         assert_close("act", &gdn.gpu.download(&act).unwrap(), &host_act, 1e-5);
+
+        let (_, only_act) = gdn
+            .conv_silu(&dpre, &dtaps, rows, ch, ntaps, seq_len, None)
+            .unwrap();
+        assert_eq!(
+            gdn.gpu.download(&only_act).unwrap(),
+            gdn.gpu.download(&act).unwrap()
+        );
+        let (replay, values) = gdn
+            .conv_silu(&dpre, &dtaps, rows, ch, ntaps, seq_len, Some(ch / 2))
+            .unwrap();
+        assert_eq!(
+            gdn.gpu.download(&replay).unwrap(),
+            gdn.gpu.download(&conv).unwrap()
+        );
+        let expected = gdn
+            .gpu
+            .download(&act)
+            .unwrap()
+            .chunks_exact(ch)
+            .flat_map(|x| x[ch / 2..].iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(gdn.gpu.download(&values).unwrap(), expected);
 
         let grad_act = matrix(rows, ch, 3);
         let mut grad_conv = grad_act.clone();

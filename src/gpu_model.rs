@@ -74,6 +74,7 @@ pub(crate) struct ModelKernels {
     gemv_q8: CudaFunction,
     swiglu_forward: CudaFunction,
     swiglu_backward: CudaFunction,
+    swiglu_peak: CudaFunction,
     adaln_modulate: CudaFunction,
     adaln_modulate_backward: CudaFunction,
     gate_residual: CudaFunction,
@@ -136,6 +137,7 @@ impl ModelKernels {
             gemv_q8: get("gemv_q8")?,
             swiglu_forward: get("swiglu_fwd")?,
             swiglu_backward: get("swiglu_bwd")?,
+            swiglu_peak: get("swiglu_peak")?,
             adaln_modulate: get("adaln_modulate")?,
             adaln_modulate_backward: get("adaln_modulate_bwd")?,
             gate_residual: get("gate_residual_fwd")?,
@@ -998,7 +1000,7 @@ impl GateValue for bf16 {
 }
 enum GateUp {
     Full(CudaSlice<f32>),
-    Compact(CudaSlice<bf16>),
+    Compact(CudaSlice<bf16>, CudaSlice<u32>),
 }
 
 /// The three buffers a SwiGLU backward pass cannot recover from its output.
@@ -2216,6 +2218,41 @@ impl Gpu<'_> {
                 .map_err(cuda_err("embedding scatter kernel"))?;
         }
         Ok(())
+    }
+
+    /// Compute the BF16 operand and the exact peak used by FP8 packing.
+    /// The forward peak belongs to the saved activation until dW consumes it.
+    fn swiglu_peak<T: GateValue>(
+        &self,
+        gate_up: &CudaSlice<T>,
+        grad_hidden: Option<&CudaSlice<T>>,
+        rows: usize,
+    ) -> Result<(Act, CudaSlice<u32>), NetworkError> {
+        let n = rows * 3968;
+        assert!(T::NARROW && gate_up.len() == 2 * n && grad_hidden.is_none_or(|g| g.len() == n));
+        let mut out = self.act(if grad_hidden.is_some() { 2 * n } else { n }, true)?;
+        let mut peak = self
+            .context
+            .stream
+            .alloc_zeros(1)
+            .map_err(cuda_err("SwiGLU peak"))?;
+        unsafe {
+            let mut launch = self
+                .context
+                .stream
+                .launch_builder(&self.context.model.swiglu_peak);
+            launch.arg(out.destination()).arg(&mut peak).arg(gate_up);
+            if let Some(grad) = grad_hidden {
+                launch.arg(grad);
+            } else {
+                launch.arg(&NULL);
+            }
+            launch
+                .arg(&(rows as i32))
+                .launch(cfg(n / 4))
+                .map_err(cuda_err("compact SwiGLU"))?;
+        }
+        Ok((out, peak))
     }
 
     pub(crate) fn swiglu<T: GateValue>(
@@ -5189,8 +5226,8 @@ pub(crate) fn forward_swiglu(
             1.0,
             0.0,
         )?;
-        let hidden = gpu.swiglu(&gate_up, rows, width, true)?;
-        (GateUp::Compact(gate_up), hidden)
+        let (hidden, peak) = gpu.swiglu_peak(&gate_up, None, rows)?;
+        (GateUp::Compact(gate_up, peak), hidden)
     } else {
         let mut gate_up = gpu.uninit(rows * 2 * width)?;
         gpu.project(
@@ -5211,16 +5248,31 @@ pub(crate) fn forward_swiglu(
         (std::ptr::from_ref(&ffn.down) as usize, 1, narrow),
         || gpu.decode_pack(&[&ffn.down], narrow),
     )?;
-    gpu.project(
-        &down,
-        inner,
-        width,
-        &hidden.all(),
-        narrow,
-        &mut out.slice_mut(..),
-        rows,
-        1.0,
-    )?;
+    let projected = if let GateUp::Compact(_, peak) = &gate_up {
+        down.scales.is_none()
+            && crate::gpu_transformer::spark_fp8::project_hidden(
+                gpu.context,
+                &down.all(),
+                &hidden.all(),
+                peak,
+                out,
+                rows,
+            )?
+    } else {
+        false
+    };
+    if !projected {
+        gpu.project(
+            &down,
+            inner,
+            width,
+            &hidden.all(),
+            narrow,
+            &mut out.slice_mut(..),
+            rows,
+            1.0,
+        )?;
+    }
     Ok(SwiGluCache {
         gate_up,
         hidden,
@@ -9350,6 +9402,7 @@ fn backward_attention(
             &cache.qkv_weights.all(),
             &attention_normed.all(),
             &grad_qkv.all(),
+            [None, None],
             &mut grad_input,
             &mut [
                 device_of_mut(&mut attention.query)?,
@@ -9397,7 +9450,7 @@ fn backward_down<T: GateValue>(
     gate_up: &CudaSlice<T>,
     grad_output: &Act,
     rows: usize,
-) -> Result<Act, NetworkError> {
+) -> Result<(Act, Option<CudaSlice<u32>>), NetworkError> {
     let narrow = grad_output.is_narrow();
     let inner = ffn.d_model();
     let width = ffn.d_ff();
@@ -9405,6 +9458,10 @@ fn backward_down<T: GateValue>(
         .down
         .as_ref()
         .ok_or_else(|| NetworkError::Cuda("the SwiGLU cache has no down projection".into()))?;
+    let hidden_peak = match &cache.gate_up {
+        GateUp::Compact(_, peak) => Some(peak),
+        GateUp::Full(_) => None,
+    };
     let mut grad_hidden = T::allocate(gpu, rows * width)?;
     if !(narrow
         && ffn.down.lora.is_none()
@@ -9413,6 +9470,7 @@ fn backward_down<T: GateValue>(
             &down.all(),
             &cache.hidden.all(),
             &grad_output.all(),
+            [hidden_peak, None],
             &mut grad_hidden,
             &mut [device_of_mut(&mut ffn.down)?],
             rows,
@@ -9438,7 +9496,14 @@ fn backward_down<T: GateValue>(
             rows,
         )?;
     }
-    gpu.swiglu_backward(gate_up, &grad_hidden, rows, width, narrow)
+    if hidden_peak.is_some() {
+        let (grad, peak) = gpu.swiglu_peak(gate_up, Some(&grad_hidden), rows)?;
+        return Ok((grad, Some(peak)));
+    }
+    Ok((
+        gpu.swiglu_backward(gate_up, &grad_hidden, rows, width, narrow)?,
+        None,
+    ))
 }
 
 pub(crate) fn backward_swiglu(
@@ -9455,9 +9520,9 @@ pub(crate) fn backward_swiglu(
     let inner = ffn.d_model();
     let narrow = input.is_narrow();
     debug_assert_eq!(grad_output.is_narrow(), narrow);
-    let grad_gate_up = match &cache.gate_up {
+    let (grad_gate_up, peak) = match &cache.gate_up {
         GateUp::Full(gu) => backward_down(gpu, ffn, cache, gu, grad_output, rows)?,
-        GateUp::Compact(gu) => backward_down(gpu, ffn, cache, gu, grad_output, rows)?,
+        GateUp::Compact(gu, _) => backward_down(gpu, ffn, cache, gu, grad_output, rows)?,
     };
 
     // The fused projection *writes* `grad_input`, and in the MoE layer the
@@ -9471,6 +9536,7 @@ pub(crate) fn backward_swiglu(
             &cache.weights.all(),
             &input.all(),
             &grad_gate_up.all(),
+            [None, peak.as_ref()],
             grad_input,
             &mut [device_of_mut(&mut ffn.gate)?, device_of_mut(&mut ffn.up)?],
             rows,
@@ -10079,6 +10145,48 @@ mod tests {
             &vec![0.0; rows * seq_len],
             1e-6,
         );
+    }
+
+    #[test]
+    fn compact_swiglu_peaks_follow_the_rounded_operands() {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gpu = Gpu { context: &context };
+        // The last block is partial and the two derivative bands have
+        // different magnitudes. Include negative maxima and an all-zero row.
+        let rows = 7;
+        let width = 3968;
+        let n = rows * width;
+        let mut gu = vec![bf16::from_f32(0.); 2 * n];
+        let mut up = vec![bf16::from_f32(0.); n];
+        for i in width..n {
+            let j = i + i / width * width;
+            gu[j] = bf16::from_f32((i % 59) as f32 / 12. - 2.);
+            gu[j + width] = bf16::from_f32((i % 107) as f32 / 13. - 5.);
+            up[i] = bf16::from_f32((i % 11) as f32 / 7. - 1.);
+        }
+        gu[2 * n - width - 1] = bf16::from_f32(2.);
+        gu[2 * n - 1] = bf16::from_f32(-16.);
+        up[n - 1] = bf16::from_f32(5.);
+        let g = context.stream.clone_htod(&gu).unwrap();
+        let grad = context.stream.clone_htod(&up).unwrap();
+        for p in [None, Some(&grad)] {
+            let expected = if let Some(d) = p {
+                gpu.swiglu_backward(&g, d, rows, width, true).unwrap()
+            } else {
+                gpu.swiglu(&g, rows, width, true).unwrap()
+            };
+            let (out, peak) = gpu.swiglu_peak(&g, p, rows).unwrap();
+            let rounded = gpu.download_act(&expected).unwrap();
+            assert_eq!(rounded, gpu.download_act(&out).unwrap());
+            let maximum = rounded
+                .iter()
+                .map(|x| x.abs().to_bits() >> 16)
+                .max()
+                .unwrap();
+            assert_eq!(context.stream.clone_dtoh(&peak).unwrap(), [maximum]);
+        }
     }
 
     #[test]

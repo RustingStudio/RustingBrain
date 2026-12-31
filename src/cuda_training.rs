@@ -446,9 +446,19 @@ extern "C" __global__ void scatter_rows_neg(float*grad,const float*upstream,cons
 // blocks, so each block walks a grid-stride slice of them.
 #define ROW_THREADS 256
 __device__ __forceinline__ float row_sum(float v,float*red){
+  // Preserve the 256-lane tree order (128, 64, 32, ..., 1).
+  // Only the first warp needs the upper three levels from shared memory.
   int tid=threadIdx.x;red[tid]=v;__syncthreads();
-  for(int s=ROW_THREADS/2;s>0;s>>=1){if(tid<s)red[tid]+=red[tid+s];__syncthreads();}
-  float r=red[0];__syncthreads();return r;
+  if(tid<32){
+    float lo=(v+red[tid+128])+(red[tid+64]+red[tid+192]);
+    float hi=(red[tid+32]+red[tid+160])+(red[tid+96]+red[tid+224]);
+    float sum=lo+hi;
+#pragma unroll
+    for(int s=16;s;s>>=1)sum+=__shfl_down_sync(0xffffffff,sum,s);
+    if(!tid)red[0]=sum;
+  }
+  __syncthreads();
+  float result=red[0];__syncthreads();return result;
 }
 // `do_copy` asks for a plain duplicate of `x` in `copy`. A residual branch
 // needs one: the projection below it accumulates with `beta = 1` over the
@@ -965,6 +975,41 @@ __device__ __forceinline__ float4 load_gate4(const void*src,size_t i,int compact
  if(!compact)return ((const float4*)src)[i];
  ushort4 x=((const ushort4*)src)[i];
  return make_float4(bf16_to_f32(x.x),bf16_to_f32(x.y),bf16_to_f32(x.z),bf16_to_f32(x.w));
+}
+// The compact Spark FFN consumes the maximum of the *rounded* tensor.
+// Reduce it while the values are live, before the next projection. A full
+// warp fits into each row (3968 / 4 = 992 threads). Keep the SiLU math FP32.
+__device__ __forceinline__ unsigned store_peak4(ushort4* dst,int i,float4 x){
+  ushort4 y=make_ushort4(f32_to_bf16(x.x),f32_to_bf16(x.y),f32_to_bf16(x.z),f32_to_bf16(x.w));
+  dst[i]=y;
+  return max(max(y.x&32767u,y.y&32767u),max(y.z&32767u,y.w&32767u));
+}
+extern "C" __global__ void swiglu_peak(ushort4*dst,unsigned*peak,const ushort4*gu,
+    const ushort4*gh,int rows){
+  constexpr int q=3968/4;
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*q)return;
+  int b=i+i/q*q;
+  float4 g=load_gate4(gu,b,1),u=load_gate4(gu,b+q,1);
+  unsigned val;
+  if(gh){
+    float4 p=load_gate4(gh,i,1),dg,du;
+    silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);
+    silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);
+    silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);
+    silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);
+    val=max(store_peak4(dst,b,dg),store_peak4(dst,b+q,du));
+  }else{
+    float4 x=make_float4(silu_mul(g.x,u.x),silu_mul(g.y,u.y),
+                         silu_mul(g.z,u.z),silu_mul(g.w,u.w));
+    val=store_peak4(dst,i,x);
+  }
+#if __CUDA_ARCH__ >= 800
+  val=__reduce_max_sync(0xffffffff,val);
+#else
+  for(int s=16;s;s>>=1)val=max(val,__shfl_down_sync(0xffffffff,val,s));
+#endif
+  if(!(threadIdx.x&31))atomicMax(peak,val);
 }
 extern "C" __global__ void swiglu_fwd(void*h,const void*gu,int rows,int width,int narrow,int gelu,int compact){int i=blockIdx.x*blockDim.x+threadIdx.x;
  if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);float4 g=load_gate4(gu,b,compact),u=load_gate4(gu,b+q,compact);float4 o;o.x=gate_mul(g.x,u.x,gelu);o.y=gate_mul(g.y,u.y,gelu);o.z=gate_mul(g.z,u.z,gelu);o.w=gate_mul(g.w,u.w,gelu);store_act4(h,i,o,narrow);return;}

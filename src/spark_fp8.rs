@@ -17,10 +17,16 @@ const CAP: usize = 8192 * 7936;
 const WORK: usize = 16 << 20;
 const PACK: &str = r#"
 extern "C" __global__ void peak8(const unsigned short *a,const unsigned short *b,
-    unsigned *peaks,int na,int nb,int skip_a,float* scales,const float* saved){
+    unsigned *peaks,int na,int nb,int skip_a,float* scales,const float* saved,const unsigned* known,int slot){
  // Restore the immutable weight scale on the stream alongside B's scan.
  if(skip_a && !blockIdx.x && !threadIdx.x)scales[0]=saved[0];
- int y=blockIdx.y+skip_a; const uint4* src=(const uint4*)(y?b:a);
+ int y=blockIdx.y+skip_a;
+ // For dW the activation is A. For forward and dX it is B.
+ if(y==slot){
+   if(!blockIdx.x&&!threadIdx.x)peaks[y]=*known;
+   return;
+ }
+ const uint4* src=(const uint4*)(y?b:a);
  int n=(y?nb:na)/8;
  unsigned val=0;
  for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256){
@@ -363,6 +369,7 @@ impl Engine {
         b: &CudaView<'_, u8>,
         kind: usize,
         pair: bool,
+        known: Option<&CudaSlice<u32>>,
     ) -> Result<Option<Arc<CudaSlice<u8>>>, NetworkError> {
         let (m, n, k) = shape;
         let reuse = pair && kind == 2;
@@ -417,19 +424,41 @@ impl Engine {
             let saved = cached
                 .as_ref()
                 .map_or_else(|| other_scale.slice(..), |p| p.scale.slice(..));
-            stream
-                .launch_builder(&self.peak)
+            let slot = if known.is_none() {
+                -1i32
+            } else {
+                i32::from(kind != 2)
+            };
+            // A cached weight needs only a scale restore. For paired dW
+            // the transposed gradient and its scale are already resident.
+            let tiny = known.is_some() && (reuse || skip_a);
+            let mut launch = stream.launch_builder(&self.peak);
+            let na = na as i32;
+            let nb = nb as i32;
+            let skip = i32::from(skip_a);
+            launch
                 .arg(a)
                 .arg(b)
                 .arg(&mut peaks)
-                .arg(&(na as i32))
-                .arg(&(nb as i32))
-                .arg(&i32::from(skip_a))
+                .arg(&na)
+                .arg(&nb)
+                .arg(&skip)
                 .arg(&mut weight_scale)
-                .arg(&saved)
+                .arg(&saved);
+            if let Some(peak) = known {
+                launch.arg(peak);
+            } else {
+                launch.arg(&0u64);
+            }
+            launch
+                .arg(&slot)
                 .launch(LaunchConfig {
-                    grid_dim: (256, if reuse || skip_a { 1 } else { 2 }, 1),
-                    block_dim: (256, 1, 1),
+                    grid_dim: (
+                        if tiny { 1 } else { 256 },
+                        if reuse || skip_a { 1 } else { 2 },
+                        1,
+                    ),
+                    block_dim: (if tiny { 32 } else { 256 }, 1, 1),
                     shared_mem_bytes: 0,
                 })
                 .map_err(cuda_err("amax"))?;
@@ -657,6 +686,7 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     weights: &CudaView<'_, u8>,
     x: &CudaView<'_, u8>,
     dy: &CudaView<'_, u8>,
+    [x_peak, dy_peak]: [Option<&CudaSlice<u32>>; 2],
     dx: &mut CudaSlice<T>,
     parts: &mut [&mut DeviceParam],
     rows: usize,
@@ -720,7 +750,7 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
         if !Arc::ptr_eq(&ctx.stream, &engine.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        let packed = engine.prepare((cols, rows, units), weights, dy, 1, true)?;
+        let packed = engine.prepare((cols, rows, units), weights, dy, 1, true, dy_peak)?;
         engine.matmul(
             (cols, rows, units),
             dst,
@@ -731,7 +761,7 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
             packed.as_deref(),
             T::NARROW,
         )?;
-        engine.prepare((cols, units, rows), x, dy, 2, true)?;
+        engine.prepare((cols, units, rows), x, dy, 2, true, x_peak)?;
         let mut offset = 0;
         for part in parts {
             let count = part.rows();
@@ -759,6 +789,31 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
         Ok(true)
     })
 }
+/// Residual += down(hidden), with the BF16 peak saved by the activation.
+pub(crate) fn project_hidden(
+    ctx: &GpuContext,
+    weights: &CudaView<'_, u8>,
+    hidden: &CudaView<'_, u8>,
+    peak: &CudaSlice<u32>,
+    out: &mut CudaSlice<f32>,
+    rows: usize,
+) -> Result<bool, NetworkError> {
+    use cublasOperation_t::*;
+    let conf = GemmConfig {
+        transa: CUBLAS_OP_T,
+        transb: CUBLAS_OP_N,
+        m: 1280,
+        n: rows as i32,
+        k: 3968,
+        lda: 3968,
+        ldb: 3968,
+        ldc: 1280,
+        alpha: 1.,
+        beta: 1.,
+    };
+    run_with_peak(ctx, &conf, weights, hidden, out, false, Some(peak))
+}
+
 pub(super) fn run<T, C: DevicePtrMut<T>>(
     ctx: &GpuContext,
     conf: &GemmConfig<f32>,
@@ -766,6 +821,18 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     b: &CudaView<'_, u8>,
     out: &mut C,
     narrow: bool,
+) -> Result<bool, NetworkError> {
+    run_with_peak(ctx, conf, a, b, out, narrow, None)
+}
+
+fn run_with_peak<T, C: DevicePtrMut<T>>(
+    ctx: &GpuContext,
+    conf: &GemmConfig<f32>,
+    a: &CudaView<'_, u8>,
+    b: &CudaView<'_, u8>,
+    out: &mut C,
+    narrow: bool,
+    peak: Option<&CudaSlice<u32>>,
 ) -> Result<bool, NetworkError> {
     let Some(mode) = mode() else {
         return Ok(false);
@@ -822,7 +889,7 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
         if !Arc::ptr_eq(&ctx.stream, &e.stream) {
             return Err(NetworkError::Cuda("FP8 context changed".into()));
         }
-        let packed = e.prepare((m, n, k), a, b, kind, false)?;
+        let packed = e.prepare((m, n, k), a, b, kind, false, peak)?;
         e.matmul(
             (m, n, k),
             dst,
@@ -1014,12 +1081,25 @@ pub fn verify_products() -> Result<(), NetworkError> {
         let mut dx = stream
             .alloc_zeros::<f32>(r * cols)
             .map_err(cuda_err("probe dx"))?;
+        // Repeat with the known BF16 amax on both operands to validate
+        // the cached-scale path independently of the standalone scans.
+        let peak = |side| {
+            stream
+                .clone_htod(&[val(0, side).to_bits() >> 16])
+                .map_err(cuda_err("probe peak"))
+        };
+        let (px, py) = (peak(0)?, peak(1)?);
         for repetition in 1..=2 {
             assert!(backward_pair(
                 &ctx,
                 &w.slice(..),
                 &x.slice(..),
                 &dy.slice(..),
+                if repetition == 2 {
+                    [Some(&px), Some(&py)]
+                } else {
+                    [None, None]
+                },
                 &mut dx,
                 &mut parts.iter_mut().collect::<Vec<_>>(),
                 r,
