@@ -197,13 +197,24 @@ impl Plan {
                 lt::cublasLtMatmulPreferenceCreate(&mut p.pref),
                 "preference",
             )?;
-            let bytes = WORK as u64;
-            ok(lt::cublasLtMatmulPreferenceSetAttribute(p.pref,lt::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,(&bytes as *const u64).cast(),8),"workspace")?;
-            let mut h = std::mem::MaybeUninit::uninit();
-            let mut count = 0;
+            // On SM 12.0 the heuristic often splits the long FFN reduction
+            // across CTAs. A workspace-free plan avoids the extra partial
+            // products and reduction pass. Keep the original search as a
+            // fallback for shapes or library versions requiring scratch.
             let [a, b, c] = p.layout;
-            ok(
-                lt::cublasLtMatmulAlgoGetHeuristic(
+            for bytes in [0_u64, WORK as u64] {
+                ok(
+                    lt::cublasLtMatmulPreferenceSetAttribute(
+                        p.pref,
+                        lt::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        (&bytes as *const u64).cast(),
+                        size_of_val(&bytes),
+                    ),
+                    "workspace",
+                )?;
+                let mut h = std::mem::MaybeUninit::uninit();
+                let mut count = 0;
+                let status = lt::cublasLtMatmulAlgoGetHeuristic(
                     handle,
                     p.op,
                     a,
@@ -214,17 +225,27 @@ impl Plan {
                     1,
                     h.as_mut_ptr(),
                     &mut count,
-                ),
-                "algorithm",
-            )?;
-            if count != 1 {
+                );
+                if bytes == 0 && status == lt::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+                    continue;
+                }
+                ok(status, "algorithm")?;
+                if count != 1 {
+                    continue;
+                }
+                let h = h.assume_init();
+                if bytes == 0 && h.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    continue;
+                }
+                ok(h.state, "selected kernel")?;
+                p.algo = Some(h.algo);
+                break;
+            }
+            if p.algo.is_none() {
                 return Err(NetworkError::Cuda(format!(
                     "no native FP8 kernel for {m}x{n}x{k}"
                 )));
             }
-            let h = h.assume_init();
-            ok(h.state, "selected kernel")?;
-            p.algo = Some(h.algo);
         }
         Ok(p)
     }
