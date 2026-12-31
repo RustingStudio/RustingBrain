@@ -108,7 +108,7 @@ sequence per update using BF16 mixed precision and SGD. We report median
 **input tokens per second** across five trials after warmup. Higher is better.
 
 The first two tables use TensorFlow `tf.function` without XLA and eager
-PyTorch. [Compiling PyTorch](#3-compiled-pytorch) changes the ranking.
+PyTorch. [Compiling PyTorch and TensorFlow](#3-compiled-pytorch-and-tensorflow-xla) changes the ranking.
 Compare frameworks within a row. The models differ in size and work per token.
 
 ### 1. Standard dense transformer
@@ -142,21 +142,24 @@ In a separate [pretraining run](docs/spark-training.md), the 500M model
 sustained **3,105 input tokens/s** over 2,856 updates with its optimized
 training recipe. The table uses fixed settings for all three frameworks.
 
-### 3. Compiled PyTorch
+### 3. Compiled PyTorch and TensorFlow XLA
 
-For single-batch SGD, set `RB_CUDA_AUTOTUNE=1` before creating the
-CUDA context. The tuned path selects BF16 matrix kernels and combines
-eligible weight gradients with the optimizer update. The change column
-compares RustingBrain with the previous build. PyTorch used
-`torch.compile(mode="max-autotune")` for the compiled column.
+Median training tokens/s on one RTX 3060, using 512 tokens per SGD update.
+RustingBrain used `RB_CUDA_AUTOTUNE=1` and `RB_CUDA_BF16_SWIGLU=1`.
+The latter rounds additional intermediates to BF16. PyTorch used
+`torch.compile(mode="max-autotune")` and TensorFlow used XLA.
 
-| Model | Rust before | Rust tuned | Change | PyTorch eager | PyTorch compiled |
-|---|---:|---:|---:|---:|---:|
-| Dense 98M | 17,836 | 19,900 | +11.6% | 10,942 | 17,529 |
-| Spark 10M | 25,506 | 25,540 | +0.1% | 8,345 | 512 (unstable) |
-| Spark 50M | 15,009 | 15,339 | +2.2% | 8,425 | 16,047 |
-| Spark 200M | 5,481 | 5,877 | +7.2% | 3,450 | 6,110 |
-| Spark 500M | 2,869 | 3,205 | +11.7% | 1,828 | 3,019 |
+| Model | RustingBrain | PyTorch compiled | TensorFlow XLA | RustingBrain vs. XLA |
+|---|---:|---:|---:|---:|
+| Dense 98M | **20,573** | 17,529 | 19,180 | +7.3% |
+| Spark 10M | 28,177 | 512 (unstable) | **45,564** | -38.2% |
+| Spark 50M | 18,477 | 16,047 | **21,162** | -12.7% |
+| Spark 200M | 6,886 | 6,110 | **7,537** | -8.6% |
+| Spark 500M | 3,685 | 3,019 | **3,688** | -0.1% |
+
+Spark 500M was close. A repeat on the same weights measured 3,694 tokens/s
+for RustingBrain and 3,648 for XLA. These short runs do not establish a
+consistent lead or predict time to convergence.
 
 Spark 10M hit PyTorch’s recompilation limit and continued recording CUDA
 graphs during timing in a diagnostic run. Its compiled rate is unstable.

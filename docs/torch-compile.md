@@ -1,4 +1,48 @@
-# Training with PyTorch eager, torch.compile and RustingBrain
+# CUDA training with RustingBrain, PyTorch and TensorFlow
+
+## Compiled frameworks on the RTX 3060
+
+Median training tokens/s. Higher is better. The last two columns show how much faster (+) or slower (−) tuned RustingBrain was than each compiled framework.
+
+| Model | RustingBrain previous | RustingBrain tuned | PyTorch eager | PyTorch compiled | TensorFlow | TensorFlow XLA | vs. PyTorch compiled | vs. TF XLA |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Dense 98M | 19,951 | **20,573** | 10,942 | 17,529 | 7,027 | 19,180 | +17.4% | +7.3% |
+| Spark 10M | 26,242 | 28,177 | 8,345 | 512 (unstable) | 10,081 | **45,564** | — | -38.2% |
+| Spark 50M | 16,097 | 18,477 | 8,425 | 16,047 | 7,495 | **21,162** | +15.1% | -12.7% |
+| Spark 200M | 6,110 | 6,886 | 3,450 | 6,110 | 2,858 | **7,537** | +12.7% | -8.6% |
+| Spark 500M | 3,340 | 3,685 | 1,828 | 3,019 | 1,527 | **3,688** | +22.1% | -0.1% |
+
+The [trial data](../spark/cuda_training_trials.csv) include warmup losses and
+five timed trials per run. Both RustingBrain builds used `RB_CUDA_AUTOTUNE=1`.
+The previous build was a local intermediate build based on `5b2eab8`
+(binary SHA-256 prefix `691dd1fe4b6f`). The tuned build also enabled
+`RB_CUDA_BF16_SWIGLU=1`. The two builds exported identical configurations
+and weights. The largest absolute loss difference across 30 updates per
+model was 0.001012. PyTorch and TensorFlow measurements used earlier
+runs on the same seeded fixtures.
+
+In a separate Spark 500M run, RustingBrain reached 3,694 tokens/s and XLA
+reached 3,648 on the weights exported by that run. The CSV labels these
+runs `after_repeat` and `xla_repeat`. The ranking changed between runs.
+
+To repeat the tuned comparison, build the current checkout and create a fresh output directory. Run the TensorFlow commands
+in a Python environment with TensorFlow 2.22.1 and GPU support.
+
+```bash
+set -euo pipefail
+cargo build --locked --release --manifest-path spark/Cargo.toml --features cuda --bin frameworks
+out=$(mktemp -d "$PWD/spark/target/tuned.XXXXXX")
+export TF_FORCE_GPU_ALLOW_GROWTH=true OMP_NUM_THREADS=4
+export TF_NUM_INTRAOP_THREADS=4 TF_NUM_INTEROP_THREADS=2
+export XLA_FLAGS="--xla_gpu_cuda_data_dir=/opt/cuda --xla_gpu_autotune_level=4"
+for size in 500 98 200 50 10; do
+    RB_CUDA_AUTOTUNE=1 RB_CUDA_BF16_SWIGLU=1 spark/target/release/frameworks "$size" "$out/tuned$size"
+    python3 -u spark/frameworks.py tf "$out/tuned$size"
+    python3 -u spark/frameworks.py tf "$out/tuned$size" --compile
+done
+```
+
+## Earlier PyTorch comparison
 
 On 31 December 2026 we reran the [dense decoder](dense.md) and
 [Spark models](../spark/FRAMEWORKS.md) on one RTX 3060 12 GB.
@@ -48,7 +92,7 @@ and a short or variable-shape workload may see little benefit.
 
 ### Subsequent CUDA changes
 
-The table above predates these changes. On SM 8.6, Gated DeltaNet
+The earlier PyTorch comparison predates these changes. On SM 8.6, Gated DeltaNet
 specializes 64-token chunks for key/value dimensions 32/96 and 64/128.
 When each chunk has its own backward scratch slot, the reverse scan
 stores the innovation gradient there for the next kernel. Partial chunks
@@ -121,16 +165,18 @@ mkdir -p spark/target
 out=$(mktemp -d "$PWD/spark/target/compile.XXXXXX")
 git worktree add --detach "$out/before" f974dac
 cargo build --locked --release --manifest-path "$out/before/spark/Cargo.toml" --features cuda --bin frameworks
-cargo build --locked --release --manifest-path spark/Cargo.toml --features cuda --bin frameworks
+git worktree add --detach "$out/earlier" 5b2eab8
+cargo build --locked --release --manifest-path "$out/earlier/spark/Cargo.toml" --features cuda --bin frameworks
 for size in 500 98 200 50 10; do
     "$out/before/spark/target/release/frameworks" "$size" "$out/old$size" > "$out/base$size"
-    RB_CUDA_AUTOTUNE=1 spark/target/release/frameworks "$size" "$out/$size" > "$out/rust$size"
+    RB_CUDA_AUTOTUNE=1 "$out/earlier/spark/target/release/frameworks" "$size" "$out/$size" > "$out/rust$size"
     cmp "$out/old$size/config.json" "$out/$size/config.json"
     cmp "$out/old$size/weights.bin" "$out/$size/weights.bin"
     python3 -u spark/frameworks.py torch "$out/$size" > "$out/eager$size"
     python3 -u spark/frameworks.py torch "$out/$size" --max-autotune > "$out/max$size"
 done
 git worktree remove "$out/before"
+git worktree remove "$out/earlier"
 python3 spark/framework_results.py --pytorch --before "$out" > "$out/trials.csv"
 ```
 
