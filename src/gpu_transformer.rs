@@ -2192,6 +2192,20 @@ where
             config.k
         )
     });
+    if let Some(beta) = (&config.beta as &dyn std::any::Any).downcast_ref::<f32>() {
+        fp8_profile::product(
+            if context.mixed_precision {
+                "bf16_cast"
+            } else {
+                "fp32"
+            },
+            [config.m, config.n, config.k].map(|x| x as usize),
+            1,
+            4,
+            4,
+            *beta != 0.0,
+        );
+    }
     if !context.mixed_precision || TypeId::of::<T>() != TypeId::of::<f32>() {
         return unsafe { context.blas.gemm(config, a, b, c) }.map_err(cuda_err("cuBLAS GEMM"));
     }
@@ -2251,10 +2265,7 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     out_narrow: bool,
     c: &mut C,
 ) -> Result<(), NetworkError> {
-    if narrow
-        && !out_narrow
-        && !context.half_accumulate
-        && spark_fp8::run(context, &config, a, b, c)?
+    if narrow && !context.half_accumulate && spark_fp8::run(context, &config, a, b, c, out_narrow)?
     {
         return Ok(());
     }
@@ -2297,6 +2308,23 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
         )
     });
     let half = compute == cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_16F;
+    let kind = if half {
+        "fp16"
+    } else if narrow {
+        "bf16"
+    } else if context.mixed_precision {
+        "bf16_cast"
+    } else {
+        "fp32"
+    };
+    fp8_profile::product(
+        kind,
+        [config.m, config.n, config.k].map(|x| x as usize),
+        1,
+        if narrow { 2 } else { 4 },
+        if out_narrow { 2 } else { 4 },
+        config.beta != 0.0,
+    );
     let scalars = (
         half::f16::from_f32(config.alpha),
         half::f16::from_f32(config.beta),
@@ -2604,6 +2632,18 @@ unsafe fn gemm_strided_batched_dispatch<
     b: &B,
     c: &mut C,
 ) -> Result<(), NetworkError> {
+    fp8_profile::product(
+        if context.mixed_precision {
+            "bf16_cast"
+        } else {
+            "fp32"
+        },
+        [config.gemm.m, config.gemm.n, config.gemm.k].map(|x| x as usize),
+        config.batch_size as usize,
+        4,
+        4,
+        config.gemm.beta != 0.0,
+    );
     if !context.mixed_precision {
         return unsafe { context.blas.gemm_strided_batched(config, a, b, c) }
             .map_err(cuda_err("cuBLAS batched GEMM"));

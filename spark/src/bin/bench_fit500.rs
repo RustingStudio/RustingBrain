@@ -4,7 +4,7 @@ use clap::Parser;
 use rusting_brain::{NgramMemory, TokenBatch, TransformerLm, gpu_transformer as gpu, multi_gpu};
 use spark_training::{
     fit500::{self, BATCH},
-    spark500::{self, Execution},
+    spark500::{Execution, Layout},
     training,
 };
 use std::{
@@ -18,6 +18,9 @@ use std::{
 struct Args {
     #[command(flatten)]
     device: training::Device,
+    /// All alternatives require independent checkpoints.
+    #[arg(long, value_enum, default_value = "spark")]
+    layout: Layout,
     #[command(flatten)]
     tuning: fit500::Tuning,
     #[arg(long, default_value_t = 2)]
@@ -81,17 +84,24 @@ fn tokens(seed: u64, step: usize, lengths: &[usize]) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn prepare(device: &training::Device, m: &mut TransformerLm) -> Result<()> {
-    ensure!(m.config == spark500::config() && m.parameter_counts().total == spark500::CORE_PARAMS);
+fn prepare(device: &training::Device, m: &mut TransformerLm, layout: Layout) -> Result<()> {
+    ensure!(m.config == layout.config());
+    let counts = m.parameter_counts();
+    ensure!(counts.total == layout.core_params());
+    ensure!(counts.active == counts.total && (495_000_000..=510_000_000).contains(&counts.total));
+    println!(
+        "architecture={layout:?} active={} total={} layers={} width={} ff={}",
+        counts.active, counts.total, m.config.n_layers, m.config.d_model, m.config.d_ff
+    );
     m.set_8bit_optimizer_state(true)?;
-    m.set_checkpoint(0..24);
+    m.set_checkpoint(0..m.config.n_layers);
     m.set_mixed_precision(true);
     m.set_z_loss(0.0001);
     device.prepare(m, "fit500 synthetic grouped, Adam8, MTP off")
 }
 
 fn evaluate(model: &mut TransformerLm, mem: &NgramMemory, step: usize) -> Result<f64> {
-    model.set_checkpoint(0..24);
+    model.set_checkpoint(0..model.config.n_layers);
     let loss = gpu::with_spark_fp8_disabled(|| -> Result<f64> {
         let mut sum = 0.;
         for doc in tokens(0x9ca3be1234, 0, &[2048; 4]) {
@@ -107,6 +117,7 @@ fn evaluate(model: &mut TransformerLm, mem: &NgramMemory, step: usize) -> Result
 }
 
 fn roundtrip(
+    layout: Layout,
     dir: &Path,
     device: &training::Device,
     mut model: TransformerLm,
@@ -136,7 +147,7 @@ fn roundtrip(
     );
     let mem = NgramMemory::load(&table)?;
     m.check_ngram_memory(&mem)?;
-    prepare(device, &mut m)?;
+    prepare(device, &mut m, layout)?;
     Ok((m, mem))
 }
 
@@ -159,7 +170,7 @@ fn main() -> Result<()> {
         out,
         "step,warmup,positions,seconds,lm_loss,grad_norm,targets,fragments,batches,rows,threshold"
     )?;
-    let config = spark500::config();
+    let config = a.layout.config();
     let mut memory = NgramMemory::new(config.ngram_memory.clone().unwrap(), config.vocab_size)?;
     let mut model = TransformerLm::builder()
         .config(config)
@@ -168,7 +179,7 @@ fn main() -> Result<()> {
         .mixed_precision(true)
         .seed(2020)
         .build()?;
-    prepare(&a.device, &mut model)?;
+    prepare(&a.device, &mut model, a.layout)?;
     model.check_ngram_memory(&memory)?;
     evaluate(&mut model, &memory, 0)?;
     let mut wall = 0.;
@@ -189,11 +200,17 @@ fn main() -> Result<()> {
         let seconds = start.elapsed().as_secs_f64();
         drop(profile);
         let done = step + 1;
-        let tau = model.depth_thresholds()[0];
-        ensure!(targets + fragments == BATCH && tau.is_finite());
+        ensure!(targets + fragments == BATCH && loss.is_finite() && norm.is_finite());
+        let tau = if a.layout == Layout::Spark {
+            let t = model.depth_thresholds()[0];
+            ensure!(t.is_finite());
+            format!("{t:.8}")
+        } else {
+            String::new()
+        };
         writeln!(
             out,
-            "{done},{},{BATCH},{seconds:.8},{loss:.8},{norm:.8},{targets},{fragments},{batches},{rows},{tau:.8}",
+            "{done},{},{BATCH},{seconds:.8},{loss:.8},{norm:.8},{targets},{fragments},{batches},{rows},{tau}",
             step < a.warmup
         )?;
         if step >= a.warmup {
@@ -204,7 +221,7 @@ fn main() -> Result<()> {
             if done == a.warmup
                 && let Some(dir) = &a.roundtrip_dir
             {
-                (model, memory) = roundtrip(dir, &a.device, model, memory, done)?;
+                (model, memory) = roundtrip(a.layout, dir, &a.device, model, memory, done)?;
                 let after = evaluate(&mut model, &memory, done)?;
                 println!(
                     "resume_step={done} loss_delta={:.8}",
@@ -240,7 +257,7 @@ fn matches_replay_layout_totals() -> Result<()> {
         }
         assert_eq!(used, BATCH);
         counts.0 += docs.len();
-        for group in spark500::groups(&docs, Execution::Grouped) {
+        for group in spark_training::spark500::groups(&docs, Execution::Grouped) {
             let batch = TokenBatch::new(&group)?;
             counts.1 += 1;
             counts.2 += batch.predicted();

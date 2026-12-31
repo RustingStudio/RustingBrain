@@ -461,18 +461,19 @@ extern "C" __global__ void scatter_rows_neg(float*grad,const float*upstream,cons
 // blocks, so each block walks a grid-stride slice of them.
 #define ROW_THREADS 256
 __device__ __forceinline__ float row_sum(float v,float*red){
+  // Preserve the 256-lane tree order (128, 64, 32, ..., 1).
+  // Only the first warp needs the upper three levels from shared memory.
   int tid=threadIdx.x;red[tid]=v;__syncthreads();
-  // Keep the 256-lane reduction tree in the same order. The first
-  // warp can perform the last five stages without block barriers.
   if(tid<32){
-    float a=(v+red[tid+128])+(red[tid+64]+red[tid+192]);
-    float b=(red[tid+32]+red[tid+160])+(red[tid+96]+red[tid+224]);
-    float sum=a+b;
+    float lo=(v+red[tid+128])+(red[tid+64]+red[tid+192]);
+    float hi=(red[tid+32]+red[tid+160])+(red[tid+96]+red[tid+224]);
+    float sum=lo+hi;
+#pragma unroll
     for(int s=16;s;s>>=1)sum+=__shfl_down_sync(0xffffffff,sum,s);
     if(!tid)red[0]=sum;
   }
   __syncthreads();
-  float r=red[0];__syncthreads();return r;
+  float result=red[0];__syncthreads();return result;
 }
 // `do_copy` asks for a plain duplicate of `x` in `copy`. A residual branch
 // needs one: the projection below it accumulates with `beta = 1` over the
@@ -498,6 +499,36 @@ extern "C" __global__ void rmsnorm_fwd(void*out,float*inv,const float*x,const fl
 extern "C" __global__ void rmsnorm_bwd(float*gx,float*gw,const float*x,const float*gy,const float*w,const float*inv,int rows,int cols,int use_smem,const float*res,int add_res,void*copy,int copy_mode){
   extern __shared__ float acc[];
   __shared__ float red[ROW_THREADS];int tid=threadIdx.x;
+  // Five columns per thread at Spark width. Reuse the two row operands
+  // after the reduction and keep partial weight gradients in registers.
+  // The host schedules several rows per block to reduce global atomics.
+  if(cols==1280){
+    float weights[5],grad[5]={};
+#pragma unroll
+    for(int j=0;j<5;j++)weights[j]=w[tid+j*ROW_THREADS];
+    for(int r=blockIdx.x;r<rows;r+=gridDim.x){
+      size_t base=(size_t)r*1280+tid;
+      float src[5],up[5],proj=0.f,t=inv[r];
+#pragma unroll
+      for(int j=0;j<5;j++){
+        size_t i=base+j*ROW_THREADS;
+        src[j]=x[i];up[j]=gy[i];proj+=up[j]*weights[j]*src[j];
+      }
+      float shared=row_sum(proj,red)*t*t*t/1280.f;
+#pragma unroll
+      for(int j=0;j<5;j++){
+        size_t i=base+j*ROW_THREADS;
+        float g=up[j]*weights[j]*t-src[j]*shared;
+        if(add_res)g+=res[i];
+        gx[i]=g;
+        if(copy_mode)store_act(copy,i,g,copy_mode-1);
+        grad[j]+=up[j]*src[j]*t;
+      }
+    }
+#pragma unroll
+    for(int j=0;j<5;j++)atomicAdd(&gw[tid+j*ROW_THREADS],grad[j]);
+    return;
+  }
   if(use_smem)for(int c=tid;c<cols;c+=ROW_THREADS)acc[c]=0.f;
   __syncthreads();
   for(int r=blockIdx.x;r<rows;r+=gridDim.x){
@@ -975,12 +1006,51 @@ extern "C" __global__ void swiglu_bf16_backward(void*ggu,const ushort4*gu,const 
 // These two are memory bound, so an even width is read and written four floats
 // at a time. The host picks the thread count to match; the scalar tail below
 // serves an odd width, which no preset uses but a caller may configure.
-extern "C" __global__ void swiglu_fwd(void*h,const float*gu,int rows,int width,int narrow,int gelu){int i=blockIdx.x*blockDim.x+threadIdx.x;
- if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);const float4*s=(const float4*)gu;float4 g=s[b],u=s[b+q];float4 o;o.x=gate_mul(g.x,u.x,gelu);o.y=gate_mul(g.y,u.y,gelu);o.z=gate_mul(g.z,u.z,gelu);o.w=gate_mul(g.w,u.w,gelu);store_act4(h,i,o,narrow);return;}
- if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);store_act(h,i,gate_mul(gu[b],gu[b+width],gelu),narrow);}
-extern "C" __global__ void swiglu_bwd(void*ggu,const float*gu,const float*gh,int rows,int width,int narrow){int i=blockIdx.x*blockDim.x+threadIdx.x;
- if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);const float4*s=(const float4*)gu;float4 g=s[b],u=s[b+q],p=((const float4*)gh)[i];float4 dg,du;silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);store_act4(ggu,b,dg,narrow);store_act4(ggu,b+q,du,narrow);return;}
- if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);float dg,du;silu_mul_grad(gu[b],gu[b+width],gh[i],dg,du);store_act(ggu,b,dg,narrow);store_act(ggu,b+width,du,narrow);}
+__device__ __forceinline__ float4 load_gate4(const void*src,size_t i,int compact){
+ if(!compact)return ((const float4*)src)[i];
+ ushort4 x=((const ushort4*)src)[i];
+ return make_float4(bf16_to_f32(x.x),bf16_to_f32(x.y),bf16_to_f32(x.z),bf16_to_f32(x.w));
+}
+// The compact Spark FFN consumes the maximum of the *rounded* tensor.
+// Reduce it while the values are live, before the next projection. A full
+// warp always fits within a row since widths are multiples of 128.
+__device__ __forceinline__ unsigned store_peak4(ushort4* dst,int i,float4 x){
+  ushort4 y=make_ushort4(f32_to_bf16(x.x),f32_to_bf16(x.y),f32_to_bf16(x.z),f32_to_bf16(x.w));
+  dst[i]=y;
+  return max(max(y.x&32767u,y.y&32767u),max(y.z&32767u,y.w&32767u));
+}
+extern "C" __global__ void swiglu_peak(ushort4*dst,unsigned*peak,const ushort4*gu,
+    const ushort4*gh,int rows,int q){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=rows*q)return;
+  int b=i+i/q*q;
+  float4 g=load_gate4(gu,b,1),u=load_gate4(gu,b+q,1);
+  unsigned val;
+  if(gh){
+    float4 p=load_gate4(gh,i,1),dg,du;
+    silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);
+    silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);
+    silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);
+    silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);
+    val=max(store_peak4(dst,b,dg),store_peak4(dst,b+q,du));
+  }else{
+    float4 x=make_float4(silu_mul(g.x,u.x),silu_mul(g.y,u.y),
+                         silu_mul(g.z,u.z),silu_mul(g.w,u.w));
+    val=store_peak4(dst,i,x);
+  }
+#if __CUDA_ARCH__ >= 800
+  val=__reduce_max_sync(0xffffffff,val);
+#else
+  for(int s=16;s;s>>=1)val=max(val,__shfl_down_sync(0xffffffff,val,s));
+#endif
+  if(!(threadIdx.x&31))atomicMax(peak,val);
+}
+extern "C" __global__ void swiglu_fwd(void*h,const void*gu,int rows,int width,int narrow,int gelu,int compact){int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);float4 g=load_gate4(gu,b,compact),u=load_gate4(gu,b+q,compact);float4 o;o.x=gate_mul(g.x,u.x,gelu);o.y=gate_mul(g.y,u.y,gelu);o.z=gate_mul(g.z,u.z,gelu);o.w=gate_mul(g.w,u.w,gelu);store_act4(h,i,o,narrow);return;}
+ if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);store_act(h,i,gate_mul(load_act(gu,b,compact),load_act(gu,b+width,compact),gelu),narrow);}
+extern "C" __global__ void swiglu_bwd(void*ggu,const void*gu,const void*gh,int rows,int width,int narrow,int compact){int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if((width&3)==0){int q=width>>2;if(i>=rows*q)return;int r=i/q;size_t b=(size_t)r*2*q+(i-r*q);float4 g=load_gate4(gu,b,compact),u=load_gate4(gu,b+q,compact),p=load_gate4(gh,i,compact);float4 dg,du;silu_mul_grad(g.x,u.x,p.x,dg.x,du.x);silu_mul_grad(g.y,u.y,p.y,dg.y,du.y);silu_mul_grad(g.z,u.z,p.z,dg.z,du.z);silu_mul_grad(g.w,u.w,p.w,dg.w,du.w);store_act4(ggu,b,dg,narrow);store_act4(ggu,b+q,du,narrow);return;}
+ if(i>=rows*width)return;int r=i/width;size_t b=(size_t)r*2*width+(i-r*width);float dg,du;silu_mul_grad(load_act(gu,b,compact),load_act(gu,b+width,compact),load_act(gh,i,compact),dg,du);store_act(ggu,b,dg,narrow);store_act(ggu,b+width,du,narrow);}
 // AdaLN, in the shape `src/adaln.rs` describes: the conditioning is one row
 // per sequence and every token of that sequence reads it. A row of `triple` is
 // `[shift, scale, gate]`, each `cols` wide, so the gate the residual below
@@ -1085,7 +1155,7 @@ extern "C" __global__ void memory_gate(float*out,float*gates,float*slopes,const 
     // Match ngram_memory::gate and gate_slope at zero and the clamp.
     float root=sqrtf(fmaxf(fabsf(score),1e-6f));
     float z=score==0.f?0.f:copysignf(root,score);
-    float gate=1.f/(1.f+expf(-z));
+    float gate=isnan(score)?score:1.f/(1.f+expf(-z));
     if(!lane){
       gates[r]=gate;
       slopes[r]=fabsf(score)>1e-6f?gate*(1.f-gate)/(2.f*root):0.f;

@@ -1,19 +1,27 @@
 //! Per-update storage. The only owner holds the model mutably and exposes
 //! fragment accumulation only. No entry lives through an optimizer update.
 use super::*;
-use crate::{Matrix, TokenBatch, TotalLoss, TransformerLm, gpu_model::Act};
+use crate::{
+    Matrix, TokenBatch, TotalLoss, TransformerLm,
+    gated_delta::GatedDeltaNet,
+    gpu_gated_delta::DeviceGatedDelta,
+    gpu_model::{Act, Gpu},
+};
 use std::{cell::RefCell, collections::HashMap};
 
-struct Packed {
-    data: Arc<CudaSlice<u8>>,
-    scale: CudaSlice<f32>,
+#[derive(Clone)]
+pub(super) struct Packed {
+    pub(super) data: Arc<CudaSlice<u8>>,
+    pub(super) scale: Arc<CudaSlice<f32>>,
 }
 
 #[derive(Default)]
 struct Cache {
     // All keys point into the same, exclusively borrowed model. Keep the
     // immutable BF16 source alive as long as its device address is a key.
-    sources: HashMap<(usize, bool), Arc<Act>>,
+    gdn: HashMap<usize, Arc<DeviceGatedDelta>>,
+    fusions: HashMap<usize, Arc<crate::gpu_model::FusionWeights>>,
+    sources: HashMap<(usize, usize, bool), Arc<Act>>,
     layouts: HashMap<u64, [Option<Packed>; 2]>,
 }
 
@@ -105,9 +113,60 @@ pub(super) fn probe(
     Ok(())
 }
 
+// GDN does not mutate layer weights during fragment accumulation. Share
+// the assembled weights and optional BF16 projections in both directions.
+pub(crate) fn gated_delta(
+    gpu: &Gpu<'_>,
+    layer: &GatedDeltaNet,
+) -> Result<Arc<DeviceGatedDelta>, NetworkError> {
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let Some(cache) = active.as_mut() else {
+            return DeviceGatedDelta::from_params(gpu, layer).map(Arc::new);
+        };
+        let key = std::ptr::from_ref(layer) as usize;
+        if let Some(weights) = cache.gdn.get(&key) {
+            return Ok(weights.clone());
+        }
+        let mut packed = DeviceGatedDelta::from_params(gpu, layer)?;
+        packed.pack_projections(gpu)?;
+        if let Some(operands) = &packed.projected {
+            for w in operands {
+                let view = w.all();
+                let (ptr, _guard) = view.device_ptr(&gpu.context.stream);
+                cache.layouts.insert(ptr, [None, None]);
+            }
+        }
+        let weights = Arc::new(packed);
+        cache.gdn.insert(key, weights.clone());
+        Ok(weights)
+    })
+}
+
+// Only weights are immutable across fragments. Inputs, gates, row maps
+// and their gradients must always belong to the current fragment.
+pub(crate) fn fusion(
+    layer: &crate::ngram_memory::MemoryFusion,
+    make: impl FnOnce() -> Result<crate::gpu_model::FusionWeights, NetworkError>,
+) -> Result<Arc<crate::gpu_model::FusionWeights>, NetworkError> {
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        let Some(cache) = active.as_mut() else {
+            return make().map(Arc::new);
+        };
+        let key = std::ptr::from_ref(layer) as usize;
+        if let Some(weights) = cache.fusions.get(&key) {
+            return Ok(weights.clone());
+        }
+        let weights = Arc::new(make()?);
+        cache.fusions.insert(key, weights.clone());
+        Ok(weights)
+    })
+}
+
 pub(crate) fn pack(
     ctx: &GpuContext,
-    key: (usize, bool),
+    key: (usize, usize, bool),
     make: impl FnOnce() -> Result<Arc<Act>, NetworkError>,
 ) -> Result<Arc<Act>, NetworkError> {
     ACTIVE.with(|cell| {
@@ -130,26 +189,10 @@ pub(crate) fn pack(
     })
 }
 
-pub(super) fn find(
-    addr: u64,
-    kind: usize,
-    stream: &Arc<CudaStream>,
-    scales: &mut CudaSlice<f32>,
-) -> Result<Option<Arc<CudaSlice<u8>>>, NetworkError> {
+pub(super) fn find(addr: u64, kind: usize) -> Option<Packed> {
     ACTIVE.with(|c| {
         let cache = c.borrow();
-        let Some(hit) = cache
-            .as_ref()
-            .and_then(|c| c.layouts.get(&addr))
-            .and_then(|x| x[kind].as_ref())
-        else {
-            return Ok(None);
-        };
-        let _timer = fp8_profile::time(stream, "reuse_weight");
-        stream
-            .memcpy_dtod(&hit.scale, &mut scales.slice_mut(..1))
-            .map_err(cuda_err("restore FP8 weight scale"))?;
-        Ok(Some(hit.data.clone()))
+        cache.as_ref()?.layouts.get(&addr)?[kind].clone()
     })
 }
 
@@ -173,7 +216,7 @@ pub(super) fn save(
                 .map_err(cuda_err("cache E4M3 scale"))?;
             layouts[kind] = Some(Packed {
                 data: Arc::new(bytes),
-                scale,
+                scale: Arc::new(scale),
             });
         }
         Ok(())
