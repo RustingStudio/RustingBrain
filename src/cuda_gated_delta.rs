@@ -66,6 +66,51 @@ extern "C" __global__ void gdn_conv_taps4(float*grad_taps,const float*grad_act,c
   }
 }
 
+// A warp covers 32 channels and R adjacent input rows. The last
+// three derivatives overlap the next stripe. Reuse each derivative for
+// all taps, and reduce the four tap gradients in shared memory.
+extern "C" __global__ void gdn_conv_backward4(float*gp,float*gt,const float*ga,
+    const float*conv,const float*pre,const float*taps,int rows,int ch,int seq_len){
+  constexpr int R=4;
+  __shared__ float part[8][4][32];
+  int lane=threadIdx.x&31,warp=threadIdx.x>>5;
+  int c=(blockIdx.x%(ch/32))*32+lane;
+  int row=(blockIdx.x/(ch/32)*8+warp)*R;
+  float g[R+3],ds[R+3],sum[4]={};
+  float4 w=((const float4*)taps)[c];
+  float weights[4]={w.x,w.y,w.z,w.w};
+#pragma unroll
+  for(int i=0;i<R+3;i++){
+    size_t off=(size_t)(row+i)*ch+c;
+    g[i]=row+i<rows?ga[off]:0.f;
+    ds[i]=row+i<rows?gdn_dsilu(conv[off]):0.f;
+  }
+  int left=seq_len-row%seq_len;
+#pragma unroll
+  for(int i=0;i<R;i++){
+    if(row+i<rows){
+      size_t off=(size_t)(row+i)*ch+c;
+      float p=pre[off],gx=0.f;
+#pragma unroll
+      for(int j=0;j<4;j++)if(j<left){
+        gx+=weights[j]*g[i+j]*ds[i+j];
+        sum[j]+=p*g[i+j]*ds[i+j];
+      }
+      gp[off]=gx;
+    }
+    if(--left==0)left=seq_len;
+  }
+#pragma unroll
+  for(int j=0;j<4;j++)part[warp][j][lane]=sum[j];
+  __syncthreads();
+  if(warp<4){
+    float x=0.f;
+#pragma unroll
+    for(int i=0;i<8;i++)x+=part[i][warp][lane];
+    atomicAdd(&gt[4*c+warp],x);
+  }
+}
+
 // Generic tap count and short sequences.
 extern "C" __global__ void gdn_conv_taps_backward(float*grad_taps,const float*grad_act,const float*conv,
     const float*pre,int rows,int ch,int ntaps,int seq_len){
@@ -728,6 +773,7 @@ pub(crate) struct GdnKernels {
     pub(crate) conv_silu_backward: CudaFunction,
     pub(crate) conv_taps_backward: CudaFunction,
     pub(crate) conv_taps4: CudaFunction,
+    pub(crate) conv_backward4: CudaFunction,
     pub(crate) l2norm: CudaFunction,
     pub(crate) l2norm_backward: CudaFunction,
     pub(crate) gates: CudaFunction,
@@ -774,6 +820,7 @@ pub(crate) fn kernels(
         conv_silu_backward: get("gdn_conv_silu_backward")?,
         conv_taps_backward: get("gdn_conv_taps_backward")?,
         conv_taps4: get("gdn_conv_taps4")?,
+        conv_backward4: get("gdn_conv_backward4")?,
         l2norm: get("gdn_l2norm")?,
         l2norm_backward: get("gdn_l2norm_backward")?,
         gates: get("gdn_gates")?,

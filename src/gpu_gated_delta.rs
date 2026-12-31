@@ -261,6 +261,29 @@ impl<'a> Gdn<'a> {
     ) -> Result<CudaSlice<f32>, NetworkError> {
         let n = rows * channels;
         let mut grad_pre = self.gpu.uninit(n)?;
+        if ntaps == 4 && channels.is_multiple_of(32) && rows >= 256 {
+            // Eight warps cover R rows each, including the final short stripe.
+            const R: usize = 4;
+            let grid = (channels / 32) * rows.div_ceil(8 * R);
+            unsafe {
+                self.gpu
+                    .context
+                    .stream
+                    .launch_builder(&self.kernels.conv_backward4)
+                    .arg(&mut grad_pre)
+                    .arg(grad_taps)
+                    .arg(grad_act)
+                    .arg(conv)
+                    .arg(pre)
+                    .arg(taps)
+                    .arg(&(rows as i32))
+                    .arg(&(channels as i32))
+                    .arg(&(seq_len as i32))
+                    .launch(blocks(grid, 0))
+            }
+            .map_err(cuda_err("gdn_conv_backward4"))?;
+            return Ok(grad_pre);
+        }
         let dims = [rows, channels, ntaps, seq_len].map(|v| v as i32);
         unsafe {
             let mut b = self
@@ -1932,11 +1955,20 @@ mod tests {
 
     #[test]
     fn gdn_conv_silu_matches_cpu_or_skips_without_device() {
+        check_conv_silu(10, 6, 3, 5);
+    }
+
+    #[test]
+    fn gdn_conv_four_taps_crosses_stripes_and_sequence_boundaries() {
+        check_conv_silu(259, 64, 4, 37);
+        check_conv_silu(267, 32, 4, 3);
+    }
+
+    fn check_conv_silu(rows: usize, ch: usize, ntaps: usize, seq_len: usize) {
         let Some(context) = cuda_or_skip() else {
             return;
         };
         let gdn = Gdn::new(&context).unwrap();
-        let (rows, ch, ntaps, seq_len) = (10, 6, 3, 5);
         let (pre, taps) = (matrix(rows, ch, 1), matrix(ch, ntaps, 2));
         let (dpre, dtaps) = (
             gdn.gpu.upload(&pre.data).unwrap(),
