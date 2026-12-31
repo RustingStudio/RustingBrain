@@ -11,9 +11,15 @@ import numpy as np
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("backend", choices=["torch", "tf"])
 parser.add_argument("fixture", type=Path)
-parser.add_argument("--compile", action="store_true", help="torch.compile or TF XLA")
+options = parser.add_mutually_exclusive_group()
+options.add_argument(
+    "--max-autotune", action="store_true", help="PyTorch Inductor with max-autotune"
+)
+options.add_argument("--compile", action="store_true", help="torch.compile or TF XLA")
 args = parser.parse_args()
 pytorch = args.backend == "torch"
+if args.max_autotune and not pytorch:
+    parser.error("--max-autotune requires torch")
 if pytorch:
     import torch
     import torch.nn.functional as F
@@ -348,7 +354,11 @@ def loss():
 
 if pytorch:
     opt = torch.optim.SGD(weights, lr=0.0001, foreach=True)
-    objective = torch.compile(loss) if args.compile else loss
+    objective = loss
+    if args.compile or args.max_autotune:
+        objective = torch.compile(
+            loss, mode="max-autotune" if args.max_autotune else "default"
+        )
 
     def step():
         opt.zero_grad(set_to_none=True)
@@ -357,7 +367,9 @@ if pytorch:
         value = objective()
         value.backward()
         opt.step()
-        return (value.detach(), mem.grad[0, 0]) if hybrid else (value.detach(),)
+        outputs = (value.detach(), mem.grad[0, 0]) if hybrid else (value.detach(),)
+        # Keep independent samples when CUDA graph replay reuses output storage.
+        return tuple(v.clone() for v in outputs)
 else:
 
     @tf.function(jit_compile=args.compile, autograph=False)

@@ -34,10 +34,21 @@ def trials(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path)
-    parser.add_argument(
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument(
         "--dense", action="store_true", help="summarize the 98M dense fixture"
     )
+    suite.add_argument(
+        "--pytorch",
+        action="store_true",
+        help="compare eager and max-autotune on all fixtures",
+    )
     args = parser.parse_args()
+    sizes = (98,) if args.dense else (10, 50, 200, 500)
+    backends = ("rust", "tf", "torch")
+    if args.pytorch:
+        sizes = (98, *sizes)
+        backends = ("rust", "eager", "max")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
         [
@@ -48,9 +59,9 @@ def main():
             *[f"loss_{i}" for i in range(1, 6)],
         ]
     )
-    for size in (98,) if args.dense else (10, 50, 200, 500):
+    for size in sizes:
         reference = trials(args.logs / f"rust{size}")
-        for backend in ("rust", "tf", "torch"):
+        for backend in backends:
             data = trials(args.logs / f"{backend}{size}")
             delta = max(
                 abs(a - b)
