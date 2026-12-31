@@ -50,7 +50,7 @@ struct Args {
     #[arg(long, value_enum, default_value_t=Execution::Serial)]
     execution: Execution,
     /// Experimental E4M3 training on CUDA device 0 (SM 12.0). Validation stays mixed BF16.
-    /// Use all for FFN, wide to include large 1280-input projections, or wgrad
+    /// Use all for FFN, wide to include supported large projections, or wgrad
     /// to add only their backward products to FFN. Compact uses wide
     /// with BF16 gate/up activations and down input gradients.
     #[arg(long, value_parser = ["all", "gate", "down", "backward", "wide", "wgrad", "compact"])]

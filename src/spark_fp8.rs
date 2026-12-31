@@ -704,7 +704,7 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     x: &CudaView<'_, u8>,
     dy: &CudaView<'_, u8>,
     [x_peak, dy_peak]: [Option<&CudaSlice<u32>>; 2],
-    dx: &mut CudaSlice<T>,
+    dx: &mut impl DevicePtrMut<T>,
     parts: &mut [&mut DeviceParam],
     rows: usize,
     dx_beta: f32,
@@ -752,13 +752,17 @@ pub(crate) fn backward_pair<T: crate::gpu_model::GateValue>(
     };
     if !ctx.mixed_precision
         || ctx.half_accumulate
-        || (T::NARROW && (mode != "compact" || !compact_shape(units, cols) || dx_beta != 0.0))
+        || (T::NARROW
+            && (mode != "compact"
+                || !(compact_shape(units, cols)
+                    || (units == cols && matches!(cols, 1536 | 2048 | 2560)))
+                || dx_beta != 0.0))
         || !(min_rows(mode)..=8192).contains(&rows)
         || parts.iter().any(|p| p.is_frozen())
         || weights.len() != units * cols * 2
         || x.len() != rows * cols * 2
         || dy.len() != rows * units * 2
-        || dx.len() != rows * cols
+        || dx.num_bytes() != rows * cols * std::mem::size_of::<T>()
     {
         return Ok(false);
     }
@@ -1189,6 +1193,29 @@ pub fn verify_products() -> Result<(), NetworkError> {
                         "fused FP8 weight gradient"
                     );
                 }
+            }
+        }
+        if units == cols && matches!(cols, 1536 | 2048 | 2560) {
+            let mut narrow = stream
+                .alloc_zeros::<half::bf16>(r * cols)
+                .map_err(cuda_err("probe paired narrow dx"))?;
+            assert!(backward_pair(
+                &ctx,
+                &w.slice(..),
+                &x.slice(..),
+                &dy.slice(..),
+                [None, None],
+                &mut narrow,
+                &mut parts.iter_mut().collect::<Vec<_>>(),
+                r,
+                0.
+            )?);
+            let wide = stream.clone_dtoh(&dx).map_err(cuda_err("paired dx"))?;
+            let got = stream
+                .clone_dtoh(&narrow)
+                .map_err(cuda_err("paired narrow dx"))?;
+            for (a, b) in wide.into_iter().zip(got) {
+                assert_eq!(half::bf16::from_f32(a), b);
             }
         }
         println!("FP8 fused backward {units} x {cols} rows={r} passed overwrite and accumulation");

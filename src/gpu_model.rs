@@ -9190,24 +9190,49 @@ fn backward_attention(
     // The fused backward kernels are the only readers that take it narrow,
     // and they run exactly when the forward pass wrote a narrow `merged`.
     let mut grad_merged = gpu.act(rows * query_width, merged_narrow)?;
-    gpu.linear_packed_backward_input(
-        &cache.output_weight.all(),
-        d_model,
-        query_width,
-        &grad_output_act.all(),
-        merged_narrow,
-        merged_narrow,
-        grad_merged.destination(),
-        rows,
-        0.0,
-    )?;
-    gpu.accumulate_projection_grad(
-        &mut attention.output,
-        &grad_output_act.all(),
-        &cache.merged.all(),
-        merged_narrow,
-        rows,
-    )?;
+    // Compact wide GQA reads the same dY for the output projection's
+    // dX and dW. Quantize once and write the BF16 dX straight to Flash.
+    if !(merged_narrow
+        && matches!(d_model, 1536 | 2048 | 2560)
+        && query_width == d_model
+        && attention.output.lora.is_none()
+        && crate::gpu_transformer::spark_fp8::backward_pair(
+            gpu.context,
+            &cache.output_weight.all(),
+            &cache.merged.all(),
+            &grad_output_act.all(),
+            [None, None],
+            // A narrow Act owns exactly one BF16 per element.
+            &mut unsafe {
+                grad_merged
+                    .destination()
+                    .transmute_mut::<bf16>(rows * query_width)
+            }
+            .expect("narrow output gradient"),
+            &mut [device_of_mut(&mut attention.output)?],
+            rows,
+            0.0,
+        )?)
+    {
+        gpu.linear_packed_backward_input(
+            &cache.output_weight.all(),
+            d_model,
+            query_width,
+            &grad_output_act.all(),
+            merged_narrow,
+            merged_narrow,
+            grad_merged.destination(),
+            rows,
+            0.0,
+        )?;
+        gpu.accumulate_projection_grad(
+            &mut attention.output,
+            &grad_output_act.all(),
+            &cache.merged.all(),
+            merged_narrow,
+            rows,
+        )?;
+    }
 
     // A carried chunk's core ran over each sequence's history and chunk
     // rows; the history rows' outputs reached nothing, so their gradient is
