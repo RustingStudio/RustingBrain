@@ -3108,6 +3108,9 @@ impl Gpu<'_> {
             return Ok(());
         }
         let (units, cols) = (weight.rows(), weight.cols());
+        if narrow && weight.stage_sgd(grad_output, units, input, rows)? {
+            return Ok(());
+        }
         let beta = weight.grad_beta();
         act_lhs_transposed(
             self.context,
@@ -3155,6 +3158,15 @@ impl Gpu<'_> {
             let mut first = 0;
             for part in parts {
                 let count = part.rows();
+                if part.stage_sgd(
+                    &grad.slice(first * Act::element(narrow)..),
+                    units,
+                    input,
+                    rows,
+                )? {
+                    first += count;
+                    continue;
+                }
                 let beta = part.grad_beta();
                 act_lhs_transposed(
                     self.context,
