@@ -743,7 +743,7 @@ impl<'a> Gdn<'a> {
         Ok((o, states))
     }
 
-    /// `grad_weight += grad_out^T x` and `grad_in = grad_out . weight + keep * grad_in`
+    /// `grad_weight = grad_out^T x` and `grad_in = grad_out . weight + keep * grad_in`
     /// for a `[out_features, in_features]` weight.
     #[allow(clippy::too_many_arguments)]
     fn project_backward(
@@ -771,7 +771,7 @@ impl<'a> Gdn<'a> {
             out_features,
             in_features,
             1.0f32,
-            1.0f32,
+            0.0f32,
         )?;
         gemm_plain(
             ctx,
@@ -881,7 +881,7 @@ impl<'a> Gdn<'a> {
         Ok([gq, gk, gbeta, glog])
     }
 
-    /// Adds every weight gradient into `grads` (same shapes as `layer`) and
+    /// Writes one set of gradients into fresh `gradient_buffers` and
     /// returns `dL/dinput`. Mirrors [`GatedDeltaNet::backward`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn backward(
@@ -1456,22 +1456,23 @@ impl Gdn<'_> {
 }
 
 impl DeviceGatedDelta {
-    /// A zero buffer per weight: where the backward accumulates gradients.
-    pub(crate) fn zeros_like(&self, gpu: &Gpu<'_>) -> Result<Self, NetworkError> {
+    /// Projection GEMMs overwrite each gradient once. Only reductions into
+    /// the other buffers need a zero initial value.
+    pub(crate) fn gradient_buffers(&self, gpu: &Gpu<'_>) -> Result<Self, NetworkError> {
         let zero = |b: &CudaSlice<f32>| gpu.zeros(b.len());
         Ok(Self {
             config: self.config.clone(),
             d_model: self.d_model,
-            qkv: zero(&self.qkv)?,
-            decay: zero(&self.decay)?,
-            write: zero(&self.write)?,
+            qkv: gpu.uninit(self.qkv.len())?,
+            decay: gpu.uninit(self.decay.len())?,
+            write: gpu.uninit(self.write.len())?,
             decay_bias: zero(&self.decay_bias)?,
             decay_scale: zero(&self.decay_scale)?,
             conv: zero(&self.conv)?,
-            gate_down: zero(&self.gate_down)?,
-            gate_up: zero(&self.gate_up)?,
+            gate_down: gpu.uninit(self.gate_down.len())?,
+            gate_up: gpu.uninit(self.gate_up.len())?,
             norm: zero(&self.norm)?,
-            output: zero(&self.output)?,
+            output: gpu.uninit(self.output.len())?,
         })
     }
 
@@ -1549,9 +1550,11 @@ impl DeviceGatedDelta {
         let mut base = 0;
         for part in parts {
             let len = part.value.data.len();
-            let source = copy(part)?;
+            let source = part.device.as_ref().ok_or_else(|| {
+                NetworkError::Cuda("a Gated DeltaNet weight is not resident on the device".into())
+            })?;
             stream
-                .memcpy_dtod(&source, &mut qkv.slice_mut(base..base + len))
+                .memcpy_dtod(source.value(), &mut qkv.slice_mut(base..base + len))
                 .map_err(cuda_err("device copy"))?;
             base += len;
         }
@@ -1578,57 +1581,35 @@ impl DeviceGatedDelta {
         gpu: &Gpu<'_>,
         layer: &mut GatedDeltaNet,
     ) -> Result<(), NetworkError> {
-        let stream = &gpu.context.stream;
-        let (q, k) = (
-            layer.query.weight.value.data.len(),
-            layer.key.weight.value.data.len(),
-        );
-        let split = |range: std::ops::Range<usize>| {
-            stream
-                .clone_dtod(&self.qkv.slice(range))
-                .map_err(cuda_err("device copy"))
-        };
-        let pairs: [(&mut Param, CudaSlice<f32>); 11] = [
-            (&mut layer.query.weight, split(0..q)?),
-            (&mut layer.key.weight, split(q..q + k)?),
-            (&mut layer.value.weight, split(q + k..self.qkv.len())?),
-            (&mut layer.decay.weight, split_all(stream, &self.decay)?),
-            (&mut layer.write.weight, split_all(stream, &self.write)?),
-            (&mut layer.decay_bias, split_all(stream, &self.decay_bias)?),
-            (
-                &mut layer.decay_scale,
-                split_all(stream, &self.decay_scale)?,
-            ),
-            (&mut layer.conv, split_all(stream, &self.conv)?),
-            (
-                &mut layer.gate_down.weight,
-                split_all(stream, &self.gate_down)?,
-            ),
-            (&mut layer.gate_up.weight, split_all(stream, &self.gate_up)?),
-            (
-                &mut layer.output_norm.weight,
-                split_all(stream, &self.norm)?,
-            ),
+        let q = layer.query.weight.value.data.len();
+        let k = layer.key.weight.value.data.len();
+        // Borrow the packed rows directly until their accumulation is enqueued.
+        let pairs = [
+            (&mut layer.query.weight, self.qkv.slice(..q)),
+            (&mut layer.key.weight, self.qkv.slice(q..q + k)),
+            (&mut layer.value.weight, self.qkv.slice(q + k..)),
+            (&mut layer.decay.weight, self.decay.slice(..)),
+            (&mut layer.write.weight, self.write.slice(..)),
+            (&mut layer.decay_bias, self.decay_bias.slice(..)),
+            (&mut layer.decay_scale, self.decay_scale.slice(..)),
+            (&mut layer.conv, self.conv.slice(..)),
+            (&mut layer.gate_down.weight, self.gate_down.slice(..)),
+            (&mut layer.gate_up.weight, self.gate_up.slice(..)),
+            (&mut layer.output_norm.weight, self.norm.slice(..)),
+            (&mut layer.output.weight, self.output.slice(..)),
         ];
         for (param, grad) in pairs {
             add_negated(gpu, param, &grad)?;
         }
-        add_negated(gpu, &mut layer.output.weight, &self.output)
+        Ok(())
     }
-}
-
-fn split_all(
-    stream: &Arc<cudarc::driver::CudaStream>,
-    source: &CudaSlice<f32>,
-) -> Result<CudaSlice<f32>, NetworkError> {
-    stream.clone_dtod(source).map_err(cuda_err("device copy"))
 }
 
 /// `negated_grad -= grad`, overwriting a gradient left from the last step.
 fn add_negated(
     gpu: &Gpu<'_>,
     param: &mut Param,
-    grad: &CudaSlice<f32>,
+    grad: &cudarc::driver::CudaView<'_, f32>,
 ) -> Result<(), NetworkError> {
     let device = param.device.as_mut().ok_or_else(|| {
         NetworkError::Cuda("a Gated DeltaNet weight is not resident on the device".into())
@@ -1636,8 +1617,8 @@ fn add_negated(
     if device.is_frozen() {
         return Ok(());
     }
-    device.clear_grad()?;
-    gpu.axpby(device.negated_grad_mut(), grad, grad.len(), -1.0, 1.0)
+    let beta = device.grad_beta();
+    gpu.axpby_view(device.negated_grad_mut(), grad, grad.len(), -1.0, beta)
 }
 
 #[cfg(test)]
@@ -2197,7 +2178,7 @@ mod tests {
 
             let dinput = gdn.gpu.upload(&input.data).unwrap();
             let acts = gdn.forward(&device, &dinput, rows, layout).unwrap();
-            let mut grads = device.zeros_like(&gdn.gpu).unwrap();
+            let mut grads = device.gradient_buffers(&gdn.gpu).unwrap();
             let grad_input = gdn
                 .backward(
                     &device,

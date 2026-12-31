@@ -571,7 +571,7 @@ pub fn with_disabled<R>(f: impl FnOnce() -> R) -> R {
     let _restore = Restore(DISABLED.replace(true));
     f()
 }
-fn mode() -> Option<&'static str> {
+pub(crate) fn mode() -> Option<&'static str> {
     let mode = MODE.get()?;
     (!DISABLED.get()).then_some(mode.as_str())
 }

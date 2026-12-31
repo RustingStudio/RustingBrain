@@ -1957,6 +1957,17 @@ impl Gpu<'_> {
         a: f32,
         b: f32,
     ) -> Result<(), NetworkError> {
+        self.axpby_view(dst, &src.slice(..), n, a, b)
+    }
+
+    pub(crate) fn axpby_view(
+        &self,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaView<'_, f32>,
+        n: usize,
+        a: f32,
+        b: f32,
+    ) -> Result<(), NetworkError> {
         unsafe {
             self.context
                 .stream
@@ -3116,10 +3127,9 @@ impl Gpu<'_> {
         )
     }
 
-    /// One wide weight-gradient GEMM for a packed projection, split back into
-    /// the separate parameters afterwards. The split is one add per parameter
-    /// over a weight-sized buffer, which is nothing next to halving the GEMM
-    /// time.
+    /// For large narrow projections, read each column band with the packed
+    /// row stride and write directly into its parameter. Small products
+    /// share a single GEMM to amortize launch costs.
     pub(crate) fn accumulate_packed_grad(
         &self,
         parts: &mut [&mut DeviceParam],
@@ -3137,6 +3147,35 @@ impl Gpu<'_> {
         );
         let inner = parts[0].cols();
         let units: usize = parts.iter().map(|part| part.rows()).sum();
+        if narrow
+            && inner >= 512
+            && parts.iter().all(|p| p.rows() >= 256)
+            && crate::gpu_transformer::spark_fp8::mode().is_none()
+        {
+            let mut first = 0;
+            for part in parts {
+                let count = part.rows();
+                let beta = part.grad_beta();
+                act_lhs_transposed(
+                    self.context,
+                    &grad.slice(first * Act::element(narrow)..),
+                    units,
+                    input,
+                    inner,
+                    narrow,
+                    false,
+                    part.negated_grad_mut(),
+                    inner,
+                    rows,
+                    count,
+                    inner,
+                    -1.0,
+                    beta,
+                )?;
+                first += count;
+            }
+            return Ok(());
+        }
         let mut scratch = self.uninit(units * inner)?;
         act_lhs_transposed(
             self.context,
@@ -3491,16 +3530,22 @@ fn forward_hidden(
     };
     let (hidden, stack, routed) = match (&model.config.mor, model.config.looping) {
         (Some(_), Some(_)) => {
-            let (hidden, stack, routed) = forward_routed(
-                model,
-                &gpu,
-                hidden,
-                &flags,
-                shape,
-                fusing.as_ref(),
-                training,
-                carry.as_deref_mut(),
-            )?;
+            // Repeated passes share the same BF16 weights. Checkpointing
+            // deliberately releases packs so it can bound device memory.
+            let reuse = training && context.mixed_precision && !model.checkpoint.iter().any(|&v| v);
+            let (hidden, stack, routed) =
+                crate::gpu_transformer::fp8_weights::with_forward_packs(reuse, || {
+                    forward_routed(
+                        model,
+                        &gpu,
+                        hidden,
+                        &flags,
+                        shape,
+                        fusing.as_ref(),
+                        training,
+                        carry.as_deref_mut(),
+                    )
+                })?;
             (hidden, stack, Some(routed))
         }
         _ => {
@@ -8806,7 +8851,7 @@ fn backward_mixer(
         (Mixer::GatedDelta(layer), MixerCache::GatedDelta(cache)) => {
             let gdn = gated_delta_gpu(gpu)?;
             let weights = crate::gpu_gated_delta::DeviceGatedDelta::from_params(gpu, layer)?;
-            let mut grads = weights.zeros_like(gpu)?;
+            let mut grads = weights.gradient_buffers(gpu)?;
             let grad_output = gpu
                 .context
                 .stream
@@ -9608,6 +9653,41 @@ mod tests {
                 None
             }
             Err(error) => panic!("CUDA is present but the CUDA doctor failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn packed_grad_strides_and_accumulation_or_skip_without_device() {
+        let Some(_) = cuda_or_skip() else { return };
+        let context = GpuContext::with_precision(0, true).unwrap();
+        let gpu = Gpu { context: &context };
+        let (rows, cols) = (32, 512);
+        let mut a = Matrix::from_vec(512, cols, vec![0.; 512 * cols]);
+        let mut b = Matrix::from_vec(256, cols, vec![0.; 256 * cols]);
+        let mut first = DeviceParam::new(context.clone(), &a, false).unwrap();
+        let mut second = DeviceParam::new(context.clone(), &b, false).unwrap();
+        let x = gpu.upload(&vec![1.; rows * cols]).unwrap();
+        let x = gpu.narrowed(&x.slice(..), rows * cols, true).unwrap();
+        let dy: Vec<_> = (0..rows * 768)
+            .map(|i| if i % 768 < 512 { 2. } else { -3. })
+            .collect();
+        let grad = gpu.upload(&dy).unwrap();
+        let grad = gpu.narrowed(&grad.slice(..), dy.len(), true).unwrap();
+        for step in 1..=2 {
+            // Reset just one parameter. Each output must select its own beta.
+            first.zero_grad();
+            gpu.accumulate_packed_grad(
+                &mut [&mut first, &mut second],
+                &grad.all(),
+                &x.all(),
+                true,
+                rows,
+            )
+            .unwrap();
+            first.download_grad(&mut a).unwrap();
+            second.download_grad(&mut b).unwrap();
+            assert!(a.data.iter().all(|&x| x == 64.));
+            assert!(b.data.iter().all(|&x| x == -96. * step as f32));
         }
     }
 

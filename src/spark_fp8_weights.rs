@@ -51,6 +51,18 @@ impl<'a> SparkFragments<'a> {
     }
 }
 
+/// Reuse immutable SwiGLU packs across repeated passes of one forward.
+/// An outer fragment accumulator already provides a longer-lived cache.
+pub(crate) fn with_forward_packs<T>(
+    enabled: bool,
+    f: impl FnOnce() -> Result<T, NetworkError>,
+) -> Result<T, NetworkError> {
+    if !enabled || spark_fp8::mode().is_some() || ACTIVE.with(|cell| cell.borrow().is_some()) {
+        return f();
+    }
+    scoped(&mut Some(Cache::default()), f)
+}
+
 fn scoped<T>(
     slot: &mut Option<Cache>,
     f: impl FnOnce() -> Result<T, NetworkError>,
