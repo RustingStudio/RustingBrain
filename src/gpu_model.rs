@@ -1701,6 +1701,18 @@ impl Gpu<'_> {
         scale: f32,
         mask: FlashMask<'_>,
     ) -> Result<(), NetworkError> {
+        if shape.causal
+            && shape.seq_len == shape.kv_len
+            && (mask.window == 0 || mask.window >= shape.seq_len)
+        {
+            crate::gpu_transformer::fp8_profile::tiles(
+                "flash_fwd",
+                shape.sequences,
+                shape.seq_len,
+                shape.heads,
+                shape.head_dim(),
+            );
+        }
         debug_assert!(qkv.is_narrow() && kv.is_narrow() && merged.is_narrow());
         let config = cudarc::driver::LaunchConfig {
             grid_dim: (
@@ -1796,6 +1808,18 @@ impl Gpu<'_> {
         scale: f32,
         mask: FlashMask<'_>,
     ) -> Result<(), NetworkError> {
+        if shape.causal
+            && shape.seq_len == shape.kv_len
+            && (mask.window == 0 || mask.window >= shape.seq_len)
+        {
+            crate::gpu_transformer::fp8_profile::tiles(
+                "flash_bwd",
+                shape.sequences,
+                shape.seq_len,
+                shape.heads,
+                shape.head_dim(),
+            );
+        }
         let head_dim = shape.head_dim();
         let flash = flash.width(head_dim);
         let warps = shape.heads * shape.rows;

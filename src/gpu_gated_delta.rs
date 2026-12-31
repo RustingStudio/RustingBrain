@@ -678,6 +678,15 @@ impl<'a> Gdn<'a> {
     > {
         let _timer =
             crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_prepare");
+        if (shape.chunk, shape.key_dim, shape.value_dim) == (64, 64, 128) {
+            crate::gpu_transformer::fp8_profile::tiles(
+                "gdn_prepare",
+                shape.sequences,
+                shape.seq_len,
+                shape.heads,
+                shape.key_dim,
+            );
+        }
         let c = shape.chunk;
         // The 64-row kernel uses a separate shared inverse for independent columns.
         let shared = (c * c + 2 * c + if c == 64 { 64 * 64 } else { 0 }) * 4;
@@ -917,6 +926,15 @@ impl<'a> Gdn<'a> {
     ) -> Result<[CudaSlice<f32>; 4], NetworkError> {
         let _timer =
             crate::gpu_transformer::fp8_profile::section(&self.gpu.context.stream, "gdn_chunk_bwd");
+        if (shape.chunk, shape.key_dim, shape.value_dim) == (64, 64, 128) {
+            crate::gpu_transformer::fp8_profile::tiles(
+                "gdn_chunk_bwd",
+                shape.sequences,
+                shape.seq_len,
+                shape.heads,
+                shape.key_dim,
+            );
+        }
         let (heads, dk, dv, c) = (shape.heads, shape.key_dim, shape.value_dim, shape.chunk);
         let pairs = shape.sequences * heads;
         let rows = shape.sequences * shape.seq_len;

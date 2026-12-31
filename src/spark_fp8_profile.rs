@@ -8,6 +8,69 @@ type Sample = (&'static str, CudaEvent, CudaEvent);
 thread_local! {
     static STEP:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static SAMPLES:RefCell<Option<Vec<Sample>>>=const{RefCell::new(None)};
+    static TILES:RefCell<BTreeMap<(&'static str,usize,usize,usize),usize>>=const{RefCell::new(BTreeMap::new())};
+    static WORK:RefCell<BTreeMap<&'static str,Products>>=const{RefCell::new(BTreeMap::new())};
+}
+
+/// Record the layouts actually submitted (including a repeated layer).
+/// Keep specialized attention and recurrence tiles separate from GEMMs.
+#[inline]
+pub(crate) fn tiles(phase: &'static str, sequences: usize, width: usize, heads: usize, dim: usize) {
+    if STEP.get() {
+        TILES.with(|s| {
+            *s.borrow_mut()
+                .entry((phase, width, heads, dim))
+                .or_default() += sequences
+        });
+    }
+}
+
+#[derive(Default)]
+struct Products {
+    calls: u64,
+    flops: u128,
+    bytes: u128,
+}
+
+impl Products {
+    fn add(&mut self, shape: [usize; 3], batch: usize, input: usize, output: usize, add: bool) {
+        let [m, n, k] = shape.map(|x| x as u128);
+        self.calls += 1;
+        self.flops += 2 * m * n * k * batch as u128;
+        self.bytes += batch as u128
+            * ((m + n) * k * input as u128 + m * n * output as u128 * (1 + u128::from(add)));
+    }
+}
+
+/// Logical operand traffic (one read per input, one write per output,
+/// plus the old output for beta != 0). Cache behavior, internal workspace
+/// and elementwise kernels are outside this model.
+#[inline]
+pub(super) fn product(
+    kind: &'static str,
+    shape: [usize; 3],
+    batch: usize,
+    input: usize,
+    output: usize,
+    add: bool,
+) {
+    if STEP.get() {
+        WORK.with(|w| {
+            w.borrow_mut()
+                .entry(kind)
+                .or_default()
+                .add(shape, batch, input, output, add)
+        });
+    }
+}
+
+#[test]
+fn gemm_accounting_counts_batched_accumulation_and_padded_products() {
+    let mut x = Products::default();
+    x.add([3, 5, 7], 2, 2, 4, true);
+    assert_eq!((x.calls, x.flops, x.bytes), (1, 420, 464));
+    x.add([4, 8, 32], 1, 1, 2, false);
+    assert_eq!((x.calls, x.flops, x.bytes), (2, 2468, 912));
 }
 
 /// Profile the one-based update selected by SPARK_FP8_PROFILE on this thread.
@@ -35,6 +98,20 @@ pub struct Trace(usize, std::marker::PhantomData<*const ()>);
 impl Drop for Trace {
     fn drop(&mut self) {
         STEP.set(false);
+        for ((phase, width, heads, dim), sequences) in
+            TILES.with(|s| std::mem::take(&mut *s.borrow_mut()))
+        {
+            eprintln!(
+                "tile_work step={} phase={phase} width={width} heads={heads} dim={dim} sequences={sequences}",
+                self.0
+            );
+        }
+        for (kind, w) in WORK.with(|work| std::mem::take(&mut *work.borrow_mut())) {
+            eprintln!(
+                "gemm_work step={} type={kind} calls={} flops={} logical_bytes={}",
+                self.0, w.calls, w.flops, w.bytes
+            );
+        }
         let Some(samples) = SAMPLES.with(|s| s.borrow_mut().take()) else {
             return;
         };

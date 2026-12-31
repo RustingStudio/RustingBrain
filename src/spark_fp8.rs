@@ -583,6 +583,14 @@ impl Engine {
                 "E4M3 tensor product",
             )?;
         }
+        fp8_profile::product(
+            if narrow { "fp8_bf16_out" } else { "fp8" },
+            [m, n, k],
+            1,
+            1,
+            if narrow { 2 } else { 4 },
+            beta != 0.0,
+        );
         self.counts[kind] += 1;
         Ok(())
     }
