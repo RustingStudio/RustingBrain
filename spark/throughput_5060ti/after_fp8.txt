@@ -1,0 +1,19 @@
+native FP8 train mode=compact
+fit500 synthetic grouped, Adam8, MTP off on GPU 0 (budget 12500 MiB), mixed precision
+heldout_step=0 synthetic_bf16_lm=9.79113579
+heldout_step=2 synthetic_bf16_lm=9.78830075
+fp8_profile step=3 phase=amax calls=2996 ms=40.25526
+fp8_profile step=3 phase=bf16_short calls=24 ms=1.63821
+fp8_profile step=3 phase=dw calls=1768 ms=182.21958
+fp8_profile step=3 phase=dx calls=892 ms=133.93238
+fp8_profile step=3 phase=fwd calls=1052 ms=139.31360
+fp8_profile step=3 phase=pack_dy calls=892 ms=45.00224
+fp8_profile step=3 phase=pack_linear calls=1052 ms=14.44061
+fp8_profile step=3 phase=pack_transpose calls=1212 ms=23.39466
+fp8_profile step=3 phase=pack_weights calls=90 ms=1.23587
+fp8_profile step=3 phase=pack_weights_t calls=76 ms=2.02573
+fp8_profile step=3 phase=save_weight calls=166 ms=4.67120
+heldout_step=3 synthetic_bf16_lm=9.78594184
+fp8_native_e4m3 fwd=2846 dx=2414 dw=4782 peak_A=12.4375 peak_B=12.4375 layouts=437 fused_pairs=2414
+gpu=0 pool_peak_MiB=13120
+measured_updates=1 wall_s=1.708810 positions_s=9588.0

@@ -1,5 +1,7 @@
 # Spark 500M training throughput on the RTX 5060 Ti
 
+The [follow-up GDN and FFN kernel comparison](KERNELS_5060TI.md) reached **10,254.7 inputs/s** on the same recipe. This report preserves the original 10k experiments and arithmetic model.
+
 **10,065.8 input tokens/s** across two independent 50-update trials (10,067.3 and 10,064.3). Counting only valid next-token predictions gives **10,042.2 targets/s**. This clears 10,000/s for synthetic grouped 2K training with the unchanged SparkV1.2 500M architecture, Adam8 and MTP off. It says nothing about the speed of 4K, 8K, MTP or production data.
 
 For this fixture on an idle 16 GB RTX 5060 Ti use `SPARK_FP8=compact` with `--reuse-weights --group-rows 3072 --group-overhead 450 --group-checkpoints 0`. The real trainer uses the explicit `--fp8 compact` flag. Keep BF16 as the default. Start private evaluations with the [paused-checkpoint procedure](FIT500.md#experimental-fp8-on-a-single-rtx-5060-ti) and a smaller group cap. Peak whole-card usage in the compact trials was 14,153 MiB with the desktop idle. Oversize fragments, larger caches or another application can exceed that envelope.
