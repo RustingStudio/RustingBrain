@@ -1476,8 +1476,14 @@ impl Gpu<'_> {
         // A one-byte stand-in keeps the launch arguments uniform when no copy
         // is asked for; `copy_mode` is what decides whether it is written.
         let mut copy = self.act(copy.map_or(1, |_| rows * cols), copy.unwrap_or(false))?;
-        let smem = rmsnorm_smem(cols);
-        let mut config = row_grid(rows);
+        // The 1280-wide path holds its five partial gradients per thread
+        // in registers. Keep enough blocks for the short fragment case.
+        let (blocks, smem) = if cols == 1280 {
+            (rows.div_ceil(4).max(128).min(rows), None)
+        } else {
+            (rows, rmsnorm_smem(cols))
+        };
+        let mut config = row_grid(blocks);
         config.shared_mem_bytes = smem.unwrap_or(0);
         unsafe {
             self.context
@@ -2371,7 +2377,15 @@ impl Gpu<'_> {
     /// optimizer moves the weights between two of them. A decoder lends a
     /// [`PackMemo`] instead, because its model is borrowed and cannot change.
     pub(crate) fn pack(&self, parts: &[&Linear], narrow: bool) -> Result<Arc<Act>, NetworkError> {
-        self.memo_pack(parts, narrow, false)
+        // Attention and MLA repack the same immutable projections for
+        // each grouped fragment. A fragment cache uses the same identity
+        // as the decoder, but lives for only one optimizer update.
+        let first = parts.first().map_or(0, |p| std::ptr::from_ref(*p) as usize);
+        crate::gpu_transformer::fp8_weights::pack(
+            self.context,
+            (first, parts.len(), narrow),
+            || self.memo_pack(parts, narrow, false),
+        )
     }
 
     fn memo_pack(
@@ -4243,9 +4257,15 @@ fn backward_stack(
 fn accumulate_block_norms(blocks: &mut [TransformerBlock], values: &[f32], d_model: usize) {
     let at = |slot: usize| &values[slot * d_model..(slot + 1) * d_model];
     for (index, block) in blocks.iter_mut().enumerate() {
-        let (attention, feed_forward) = norm_slot(index);
+        let (attention, feed_forward, latent) = norm_slot(index);
         Gpu::accumulate_host_grad(&mut block.attention_norm.weight, at(attention));
         Gpu::accumulate_host_grad(&mut block.feed_forward_norm.weight, at(feed_forward));
+        if let Mixer::Mla(mla) = &mut block.mixer {
+            let rank = mla.config().kv_rank;
+            if rank <= d_model {
+                Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &at(latent)[..rank]);
+            }
+        }
     }
 }
 
@@ -5094,10 +5114,11 @@ pub(crate) fn forward_swiglu(
     let inner = ffn.d_model();
     let narrow = input.is_narrow();
     // `decode_pack` is `pack_gate_up` and `pack_down` outside an int8 decode.
-    let key = std::ptr::from_ref(ffn) as usize;
-    let weights = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, false), || {
-        gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow)
-    })?;
+    let weights = crate::gpu_transformer::fp8_weights::pack(
+        gpu.context,
+        (std::ptr::from_ref(&ffn.gate) as usize, 2, narrow),
+        || gpu.decode_pack(&[&ffn.gate, &ffn.up], narrow),
+    )?;
     let mut gate_up = gpu.uninit(rows * 2 * width)?;
     gpu.project(
         &weights,
@@ -5110,9 +5131,11 @@ pub(crate) fn forward_swiglu(
         0.0,
     )?;
     let hidden = gpu.swiglu(&gate_up, rows, width, narrow)?;
-    let down = crate::gpu_transformer::fp8_weights::pack(gpu.context, (key, true), || {
-        gpu.decode_pack(&[&ffn.down], narrow)
-    })?;
+    let down = crate::gpu_transformer::fp8_weights::pack(
+        gpu.context,
+        (std::ptr::from_ref(&ffn.down) as usize, 1, narrow),
+        || gpu.decode_pack(&[&ffn.down], narrow),
+    )?;
     gpu.project(
         &down,
         inner,
@@ -6045,9 +6068,10 @@ fn mtp_backward(
     let rows = trunk.stack.rows;
     let d_model = model.config.d_model;
     let head = model.mtp.as_mut().expect("a pass implies a head");
-    // Slot 0 is the shared final norm, 1 and 2 the block's, then the hidden
-    // and embedding norms; every depth adds into the same five.
-    let mut grad_norms = gpu.zeros(5 * d_model)?;
+    // Share block layout with the trunk and append the two head norms.
+    let hidden_slot = norm_slots(1);
+    let embedding_slot = hidden_slot + 1;
+    let mut grad_norms = gpu.zeros((embedding_slot + 1) * d_model)?;
     let slot = |index: usize| index * d_model..(index + 1) * d_model;
     let mut carry: Option<CudaSlice<f32>> = None;
     for (index, depth) in pass.depths.iter().enumerate().rev() {
@@ -6124,7 +6148,7 @@ fn mtp_backward(
             &grad_halves[0],
             &pass.hidden_weight,
             &depth.hidden_inverse_rms,
-            &mut grad_norms.slice_mut(slot(3)),
+            &mut grad_norms.slice_mut(slot(hidden_slot)),
             &grad_halves[0],
             false,
             None,
@@ -6136,7 +6160,7 @@ fn mtp_backward(
             &grad_halves[1],
             &pass.embedding_weight,
             &depth.embedded_inverse_rms,
-            &mut grad_norms.slice_mut(slot(4)),
+            &mut grad_norms.slice_mut(slot(embedding_slot)),
             &grad_halves[1],
             false,
             None,
@@ -6164,8 +6188,11 @@ fn mtp_backward(
     let values = gpu.download(&grad_norms)?;
     Gpu::accumulate_host_grad(&mut model.final_norm.weight, &values[slot(0)]);
     accumulate_block_norms(std::slice::from_mut(&mut head.block), &values, d_model);
-    Gpu::accumulate_host_grad(&mut head.hidden_norm.weight, &values[slot(3)]);
-    Gpu::accumulate_host_grad(&mut head.embedding_norm.weight, &values[slot(4)]);
+    Gpu::accumulate_host_grad(&mut head.hidden_norm.weight, &values[slot(hidden_slot)]);
+    Gpu::accumulate_host_grad(
+        &mut head.embedding_norm.weight,
+        &values[slot(embedding_slot)],
+    );
     Ok(carry)
 }
 
@@ -7758,9 +7785,9 @@ fn backward_routed(
     )
 }
 
-/// Slots in the scale-gradient block: the final norm, then two per block.
+/// Final norm, then attention, FFN and a latent scale slot per block.
 fn norm_slots(blocks: usize) -> usize {
-    1 + 2 * blocks
+    1 + 3 * blocks
 }
 
 /// The mixer half of [`decode_block`]: from the normed new rows to the branch
@@ -8651,9 +8678,9 @@ fn copy_rows<T: cudarc::driver::DeviceRepr>(
     Ok(())
 }
 
-/// The `(attention_norm, feed_forward_norm)` slots of block `index`.
-fn norm_slot(index: usize) -> (usize, usize) {
-    (1 + 2 * index, 2 + 2 * index)
+fn norm_slot(index: usize) -> (usize, usize, usize) {
+    let first = norm_slots(index);
+    (first, first + 1, first + 2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8670,7 +8697,7 @@ fn backward_block(
 ) -> Result<(CudaSlice<f32>, Option<Act>), NetworkError> {
     let rows = batch.rows;
     let d_model = block.d_model();
-    let (attention_slot, feed_forward_slot) = norm_slot(index);
+    let (attention_slot, feed_forward_slot, latent_slot) = norm_slot(index);
 
     // A branch reads the upstream gradient times its residual scale.
     // Everything behind it is linear in that gradient, so its weights and its
@@ -8785,7 +8812,14 @@ fn backward_block(
         None => grad_residual_act,
     };
 
-    let grad_attention_normed = backward_mixer(gpu, block, cache, &grad_residual_act, batch)?;
+    let grad_attention_normed = backward_mixer(
+        gpu,
+        block,
+        cache,
+        &grad_residual_act,
+        batch,
+        grad_norms.slice_mut(latent_slot * d_model..(latent_slot + 1) * d_model),
+    )?;
 
     let (grad_input, grad_input_act) = gpu.rmsnorm_backward(
         &cache.input,
@@ -8814,6 +8848,7 @@ fn backward_mixer(
     cache: &BlockCache,
     grad_output: &Act,
     batch: &GpuStack,
+    mut latent: CudaViewMut<'_, f32>,
 ) -> Result<CudaSlice<f32>, NetworkError> {
     let _timer = crate::gpu_transformer::fp8_profile::section(
         &gpu.context.stream,
@@ -8861,22 +8896,33 @@ fn backward_mixer(
             Ok(grad_input)
         }
         (Mixer::Mla(mla), MixerCache::Mla(mixer)) => {
-            // One small download per MLA layer for the latent norm's
-            // scale gradient; give it a slot in `grad_norms` if it shows up.
-            let mut grad_norm = gpu.zeros(mla.config().kv_rank)?;
+            // The common latent rank fits in a trunk norm slot. Download
+            // once at the end of backward, including all loop passes.
+            let rank = mla.config().kv_rank;
+            let mut large = if rank > latent.len() {
+                Some(gpu.zeros(rank)?)
+            } else {
+                None
+            };
+            let mut scale = match &mut large {
+                Some(buffer) => buffer.slice_mut(..),
+                None => latent.slice_mut(..rank),
+            };
             let grad_input = crate::gpu_mla::backward(
                 gpu,
                 mla,
                 mixer,
                 &cache.attention_normed,
                 grad_output,
-                &mut grad_norm.slice_mut(..),
+                &mut scale,
                 padding(&batch.valid, batch.valid_tokens, batch.rows),
                 batch.rows,
                 batch.seq_len,
                 batch.sequences,
             )?;
-            Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &gpu.download(&grad_norm)?);
+            if let Some(buffer) = large {
+                Gpu::accumulate_host_grad(&mut mla.latent_norm.weight, &gpu.download(&buffer)?);
+            }
             Ok(grad_input)
         }
         _ => Err(NetworkError::Cuda(
@@ -9687,69 +9733,109 @@ mod tests {
     }
 
     #[test]
+    fn wide_rmsnorm_accumulates_ragged_rows_and_copies_the_residual() {
+        let Some(context) = cuda_or_skip() else {
+            return;
+        };
+        let gpu = Gpu { context: &context };
+        let (rows, cols) = (1025, 1280);
+        let x = gpu.upload(&vec![1.0; rows * cols]).unwrap();
+        let inv = gpu.upload(&vec![1.0; rows]).unwrap();
+        let weight = gpu.upload(&vec![1.0; cols]).unwrap();
+        let mut dw = gpu.upload(&vec![2.0; cols]).unwrap();
+        let (dx, operand) = gpu
+            .rmsnorm_backward(
+                &x,
+                &x,
+                &weight,
+                &inv,
+                &mut dw.slice_mut(..),
+                &x,
+                true,
+                Some(false),
+                rows,
+                cols,
+            )
+            .unwrap();
+        assert!(
+            gpu.download(&dw)
+                .unwrap()
+                .iter()
+                .all(|&x| x == rows as f32 + 2.0)
+        );
+        assert!(gpu.download(&dx).unwrap().iter().all(|&x| x == 1.0));
+        assert!(
+            gpu.download_act(&operand.unwrap())
+                .unwrap()
+                .iter()
+                .all(|&x| x == 1.0)
+        );
+    }
+
+    #[test]
     fn the_rmsnorm_kernels_match_the_host_or_skip_without_device() {
         let Some(context) = cuda_or_skip() else {
             return;
         };
         let gpu = Gpu { context: &context };
-        let (rows, cols) = (5, 8);
+        for (rows, cols) in [(5, 8), (5, 1280)] {
+            let mut norm = RmsNorm::new(cols, 1e-6);
+            norm.weight.value.data = ramp(cols).iter().map(|v| 1.0 + v * 0.25).collect();
+            let input = Matrix::from_vec(rows, cols, ramp(rows * cols));
+            let grad_output = Matrix::from_vec(rows, cols, ramp_from(rows * cols, 3));
 
-        let mut norm = RmsNorm::new(cols, 1e-6);
-        norm.weight.value.data = ramp(cols).iter().map(|v| 1.0 + v * 0.25).collect();
-        let input = Matrix::from_vec(rows, cols, ramp(rows * cols));
-        let grad_output = Matrix::from_vec(rows, cols, ramp_from(rows * cols, 3));
+            let weight = gpu.upload(&norm.weight.value.data).unwrap();
+            let device_input = gpu.upload(&input.data).unwrap();
+            let (output, inverse, _) = gpu
+                .rmsnorm(
+                    &device_input,
+                    &weight.as_view(),
+                    rows,
+                    cols,
+                    norm.eps,
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert_close(
+                "rmsnorm forward",
+                &gpu.download_act(&output).unwrap(),
+                &norm.forward(&input).data,
+                1e-5,
+            );
 
-        let weight = gpu.upload(&norm.weight.value.data).unwrap();
-        let device_input = gpu.upload(&input.data).unwrap();
-        let (output, inverse, _) = gpu
-            .rmsnorm(
-                &device_input,
-                &weight.as_view(),
-                rows,
-                cols,
-                norm.eps,
-                false,
-                false,
-            )
-            .unwrap();
-        assert_close(
-            "rmsnorm forward",
-            &gpu.download_act(&output).unwrap(),
-            &norm.forward(&input).data,
-            1e-5,
-        );
+            let device_grad = gpu.upload(&grad_output.data).unwrap();
+            let mut grad_weight = gpu.zeros(cols).unwrap();
+            let grad_input = gpu
+                .rmsnorm_backward(
+                    &device_input,
+                    &device_grad,
+                    &weight,
+                    &inverse,
+                    &mut grad_weight.slice_mut(..),
+                    &device_grad,
+                    false,
+                    None,
+                    rows,
+                    cols,
+                )
+                .unwrap()
+                .0;
 
-        let device_grad = gpu.upload(&grad_output.data).unwrap();
-        let mut grad_weight = gpu.zeros(cols).unwrap();
-        let grad_input = gpu
-            .rmsnorm_backward(
-                &device_input,
-                &device_grad,
-                &weight,
-                &inverse,
-                &mut grad_weight.slice_mut(..),
-                &device_grad,
-                false,
-                None,
-                rows,
-                cols,
-            )
-            .unwrap()
-            .0;
-
-        let host_grad_input = norm.backward(&input, &grad_output);
-        assert_close(
-            "rmsnorm grad_input",
-            &gpu.download(&grad_input).unwrap(),
-            &host_grad_input.data,
-            1e-5,
-        );
-        assert_close(
-            "rmsnorm grad_weight",
-            &gpu.download(&grad_weight).unwrap(),
-            &norm.weight.grad.data,
-            1e-5,
-        );
+            let host_grad_input = norm.backward(&input, &grad_output);
+            assert_close(
+                "rmsnorm grad_input",
+                &gpu.download(&grad_input).unwrap(),
+                &host_grad_input.data,
+                1e-5,
+            );
+            assert_close(
+                "rmsnorm grad_weight",
+                &gpu.download(&grad_weight).unwrap(),
+                &norm.weight.grad.data,
+                1e-5,
+            );
+        }
     }
 
     #[test]

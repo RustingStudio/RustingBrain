@@ -474,6 +474,36 @@ extern "C" __global__ void rmsnorm_fwd(void*out,float*inv,const float*x,const fl
 extern "C" __global__ void rmsnorm_bwd(float*gx,float*gw,const float*x,const float*gy,const float*w,const float*inv,int rows,int cols,int use_smem,const float*res,int add_res,void*copy,int copy_mode){
   extern __shared__ float acc[];
   __shared__ float red[ROW_THREADS];int tid=threadIdx.x;
+  // Five columns per thread at Spark width. Reuse the two row operands
+  // after the reduction and keep partial weight gradients in registers.
+  // The host schedules several rows per block to reduce global atomics.
+  if(cols==1280){
+    float weights[5],grad[5]={};
+#pragma unroll
+    for(int j=0;j<5;j++)weights[j]=w[tid+j*ROW_THREADS];
+    for(int r=blockIdx.x;r<rows;r+=gridDim.x){
+      size_t base=(size_t)r*1280+tid;
+      float src[5],up[5],proj=0.f,t=inv[r];
+#pragma unroll
+      for(int j=0;j<5;j++){
+        size_t i=base+j*ROW_THREADS;
+        src[j]=x[i];up[j]=gy[i];proj+=up[j]*weights[j]*src[j];
+      }
+      float shared=row_sum(proj,red)*t*t*t/1280.f;
+#pragma unroll
+      for(int j=0;j<5;j++){
+        size_t i=base+j*ROW_THREADS;
+        float g=up[j]*weights[j]*t-src[j]*shared;
+        if(add_res)g+=res[i];
+        gx[i]=g;
+        if(copy_mode)store_act(copy,i,g,copy_mode-1);
+        grad[j]+=up[j]*src[j]*t;
+      }
+    }
+#pragma unroll
+    for(int j=0;j<5;j++)atomicAdd(&gw[tid+j*ROW_THREADS],grad[j]);
+    return;
+  }
   if(use_smem)for(int c=tid;c<cols;c+=ROW_THREADS)acc[c]=0.f;
   __syncthreads();
   for(int r=blockIdx.x;r<rows;r+=gridDim.x){

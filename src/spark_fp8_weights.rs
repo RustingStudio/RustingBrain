@@ -20,7 +20,7 @@ struct Cache {
     // immutable BF16 source alive as long as its device address is a key.
     gdn: HashMap<usize, Arc<DeviceGatedDelta>>,
     fusions: HashMap<usize, Arc<crate::gpu_model::FusionWeights>>,
-    sources: HashMap<(usize, bool), Arc<Act>>,
+    sources: HashMap<(usize, usize, bool), Arc<Act>>,
     layouts: HashMap<u64, [Option<Packed>; 2]>,
 }
 
@@ -153,7 +153,7 @@ pub(crate) fn fusion(
 
 pub(crate) fn pack(
     ctx: &GpuContext,
-    key: (usize, bool),
+    key: (usize, usize, bool),
     make: impl FnOnce() -> Result<Arc<Act>, NetworkError>,
 ) -> Result<Arc<Act>, NetworkError> {
     ACTIVE.with(|cell| {

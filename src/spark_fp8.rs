@@ -1,4 +1,4 @@
-//! Experimental FFN-only FP8 training on the 5060 Ti. Scratch, plans and
+//! Experimental projection FP8 training on the 5060 Ti. Scratch, plans and
 //! dynamic scales belong to one worker and never alias another context.
 use super::*;
 use cudarc::cublaslt::sys as lt;
@@ -671,6 +671,9 @@ pub(super) fn run<T, C: DevicePtrMut<T>>(
     };
     let gate = (units, cols) == (7936, 1280);
     let down = (units, cols) == (1280, 3968);
+    // Opt-in extensions to the FFN products. Restrict them to dense
+    // projections with a 1280-wide input. A narrow result still uses
+    // the original cuBLAS path. No recurrence or softmax is converted.
     let wide = matches!((units, cols), (2560 | 1280, 1280))
         && (mode == "wide" || (mode == "wgrad" && kind != 0));
     if !(gate || down || wide)
