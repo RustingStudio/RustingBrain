@@ -2,30 +2,49 @@
 
 On 31 December 2026 we reran the [dense decoder](dense.md) and
 [Spark models](../spark/FRAMEWORKS.md) on one RTX 3060 12 GB.
-We measured the same workload before and after optimizing RustingBrain’s CUDA training path. We checked
-that the exported weights and model configurations matched byte for
-byte, then ran both PyTorch modes on those weights. Rates measure
-input tokens per second. Each token counts once, even when a model
-reuses a layer.
+We compared the previous RustingBrain build (`f974dac`) with the new
+opt-in CUDA path. We checked that the two builds exported identical
+weights and model configurations byte for byte, then ran both PyTorch
+modes on those weights. Rates count input tokens per second. Each token
+counts once, even when a model reuses a layer.
 
-| Model | Rust before | Rust after | Change | PyTorch eager | PyTorch compiled |
+| Model | Rust before | Rust tuned | Change | PyTorch eager | PyTorch compiled |
 |---|---:|---:|---:|---:|---:|
-| Dense 98M | 17,242 | 18,102 | +5.0% | 11,137 | 17,700 |
-| Spark 10M | 24,914 | 25,587 | +2.7% | 7,550 | 967 (unstable) |
-| Spark 50M | 14,575 | 15,212 | +4.4% | 8,451 | 16,189 |
-| Spark 200M | 5,272 | 5,581 | +5.8% | 3,505 | 6,120 |
-| Spark 500M | 2,662 | 2,864 | +7.6% | 1,832 | 3,024 |
+| Dense 98M | 17,836 | 19,900 | +11.6% | 10,942 | 17,529 |
+| Spark 10M | 25,506 | 25,540 | +0.1% | 8,345 | 512 (unstable) |
+| Spark 50M | 15,009 | 15,339 | +2.2% | 8,425 | 16,047 |
+| Spark 200M | 5,481 | 5,877 | +7.2% | 3,450 | 6,110 |
+| Spark 500M | 2,869 | 3,205 | +11.7% | 1,828 | 3,019 |
 
-The change column compares the two RustingBrain medians. Large
-projections now write gradients directly into the parameter buffers.
-Repeated passes can share packed SwiGLU weights within one forward
-pass, and Gated DeltaNet avoids redundant copies and zero fills.
-The optimizer, BF16 settings and sequence length stayed the same.
+The change column compares the two RustingBrain medians. These short
+SGD runs measure throughput on a fixed workload. The
+[pretraining measurements](spark-training.md) use a different recipe.
 
 [Trial data and losses](../spark/torch_compile_trials.csv) include all
 30 updates per run. Trial zero contains the five warmup losses. The table
 uses the median of the next five trials, each with five updates and a GPU
 synchronization at the end. Startup and initial compilation are excluded.
+
+## What RustingBrain optimized
+
+Set `RB_CUDA_AUTOTUNE=1` before creating the CUDA context. For large
+BF16 products with FP32 outputs, the library times cuBLASLt candidates
+on scratch storage and caches a plan for each shape, transpose and
+stride combination. The cache holds up to 64 plans per context.
+It uses a 32 MiB workspace and up to 64 MiB more during tuning. A shape
+with no usable plan takes the existing cuBLAS path.
+
+For single-batch SGD, `train_step_batch` and `train_step_batch_memory`
+can combine a projection’s weight gradient and optimizer update.
+The matrix product writes the updated FP32 weight into gradient storage.
+Repeated passes add their contributions there, so all input gradients
+still use the original weights. The optimizer swaps buffers only at the
+end of the step. The different order of FP32 additions can change rounding.
+
+Gradient accumulation, clipping, multi-GPU reduction and other optimizers
+keep separate updates. Only single-batch SGD was benchmarked here.
+Tuning is off by default because it adds startup time and memory use,
+and a short or variable-shape workload may see little benefit.
 
 ## What PyTorch compiled
 
@@ -54,7 +73,7 @@ to each expert can change between updates. Dynamo hit its default
 recompilation limit of eight for `block`, so only parts of the model
 compiled. In a diagnostic run, PyTorch logged 1,505 additional graph
 recordings during the 25 timed updates. All table measurements ran with
-verbose logging off. The five trials ranged from 255 to 1,328 tokens/s.
+verbose logging off. The five trials ranged from 347 to 1,386 tokens/s.
 These rates include overhead from changing shapes and give no reliable
 estimate of steady throughput.
 
@@ -68,7 +87,7 @@ features. Memory table lookups and sparse table updates are excluded.
 The model links above give the architecture and loss details.
 
 Across all five models, the largest absolute loss difference at the same
-step was 0.000767 between the Rust builds and less than 0.0013 between
+step was 0.000784 between the Rust builds and less than 0.0012 between
 the optimized Rust build and either PyTorch mode. This checks
 for obvious discrepancies on a short sequence. It cannot establish
 long-run convergence or time to reach a target quality.
@@ -84,12 +103,12 @@ set -euo pipefail
 export TORCHINDUCTOR_COMPILE_THREADS=5 OMP_NUM_THREADS=4
 mkdir -p spark/target
 out=$(mktemp -d "$PWD/spark/target/compile.XXXXXX")
-git worktree add --detach "$out/before" 6a90f11
+git worktree add --detach "$out/before" f974dac
 cargo build --locked --release --manifest-path "$out/before/spark/Cargo.toml" --features cuda --bin frameworks
 cargo build --locked --release --manifest-path spark/Cargo.toml --features cuda --bin frameworks
 for size in 500 98 200 50 10; do
     "$out/before/spark/target/release/frameworks" "$size" "$out/old$size" > "$out/base$size"
-    spark/target/release/frameworks "$size" "$out/$size" > "$out/rust$size"
+    RB_CUDA_AUTOTUNE=1 spark/target/release/frameworks "$size" "$out/$size" > "$out/rust$size"
     cmp "$out/old$size/config.json" "$out/$size/config.json"
     cmp "$out/old$size/weights.bin" "$out/$size/weights.bin"
     python3 -u spark/frameworks.py torch "$out/$size" > "$out/eager$size"

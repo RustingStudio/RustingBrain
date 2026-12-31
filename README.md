@@ -144,17 +144,19 @@ training recipe. The table uses fixed settings for all three frameworks.
 
 ### 3. Compiled PyTorch
 
-We reran all five models after optimizing the CUDA training path.
-The change column compares RustingBrain before and after the update.
-PyTorch compiled the model and loss with `mode="max-autotune"`.
+For single-batch SGD, set `RB_CUDA_AUTOTUNE=1` before creating the
+CUDA context. The tuned path selects BF16 matrix kernels and combines
+eligible weight gradients with the optimizer update. The change column
+compares RustingBrain with the previous build. PyTorch used
+`torch.compile(mode="max-autotune")` for the compiled column.
 
-| Model | Rust before | Rust after | Change | PyTorch eager | PyTorch compiled |
+| Model | Rust before | Rust tuned | Change | PyTorch eager | PyTorch compiled |
 |---|---:|---:|---:|---:|---:|
-| Dense 98M | 17,242 | 18,102 | +5.0% | 11,137 | 17,700 |
-| Spark 10M | 24,914 | 25,587 | +2.7% | 7,550 | 967 (unstable) |
-| Spark 50M | 14,575 | 15,212 | +4.4% | 8,451 | 16,189 |
-| Spark 200M | 5,272 | 5,581 | +5.8% | 3,505 | 6,120 |
-| Spark 500M | 2,662 | 2,864 | +7.6% | 1,832 | 3,024 |
+| Dense 98M | 17,836 | 19,900 | +11.6% | 10,942 | 17,529 |
+| Spark 10M | 25,506 | 25,540 | +0.1% | 8,345 | 512 (unstable) |
+| Spark 50M | 15,009 | 15,339 | +2.2% | 8,425 | 16,047 |
+| Spark 200M | 5,481 | 5,877 | +7.2% | 3,450 | 6,110 |
+| Spark 500M | 2,869 | 3,205 | +11.7% | 1,828 | 3,019 |
 
 Spark 10M hit PyTorch’s recompilation limit and continued recording CUDA
 graphs during timing in a diagnostic run. Its compiled rate is unstable.
