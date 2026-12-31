@@ -54,4 +54,4 @@ The three `packs/train-*.u16` files store little-endian IDs. Reserve `dev/` for 
 
 ## Source
 
-The trainer adapts [SparkTraining at 67e680d](https://github.com/RustingStudio/SparkTraining/tree/67e680d94dfde5364a7b4da06e60f956ea9ef50a) for SparkV1.2. The tokenizer is shared with SparkV1.1. The direct-first and CUDA loss changes are applied in the library itself. Ordinary pretraining leaves pair tags empty. The trainer source uses [Apache 2.0](LICENSE). RustingBrain and its modifications retain the [RustingBrain license](../LICENSE.md).
+The trainer adapts [SparkTraining at 67e680d](https://github.com/RustingStudio/SparkTraining/tree/67e680d94dfde5364a7b4da06e60f956ea9ef50a) for SparkV1.2. The tokenizer is shared with SparkV1.1. The direct-first and CUDA loss changes are applied in the library itself. Ordinary pretraining leaves pair tags empty. The trainer source uses [Apache 2.0 terms with an additional restriction on training by Anthropic](LICENSE). RustingBrain and its modifications retain the [RustingBrain license](../LICENSE.md).

@@ -4379,11 +4379,57 @@ impl TransformerLm {
     /// [`TransformerLm::train_step`] over an already-packed batch, which a
     /// training loop that reuses one batch shape can build once.
     pub fn train_step_batch(&mut self, batch: &TokenBatch) -> Result<TotalLoss, NetworkError> {
+        self.run_batch_update(batch, None).map(|pair| pair.0)
+    }
+
+    /// One optimizer update with fixed memory features. Returns the loss
+    /// and the gradient with respect to the memory input.
+    pub fn train_step_batch_memory(
+        &mut self,
+        batch: &TokenBatch,
+        memory: &Matrix,
+    ) -> Result<(TotalLoss, Matrix), NetworkError> {
+        self.run_batch_update(batch, Some(memory))
+    }
+
+    fn run_batch_update(
+        &mut self,
+        batch: &TokenBatch,
+        memory: Option<&Matrix>,
+    ) -> Result<(TotalLoss, Matrix), NetworkError> {
         self.zero_grad();
-        let loss = self.accumulate_step(batch)?;
+        // A standalone update knows the final scale. Accumulation, clipping
+        // and multi-GPU reduction must still produce ordinary gradients.
+        #[cfg(feature = "cuda")]
+        if let Optimizer::Sgd { learning_rate } = self.optimizer
+            && self.device.as_ref().is_some_and(|ctx| ctx.can_fuse_sgd())
+        {
+            for block in &mut self.blocks {
+                let mut params = block.mixer.params_mut();
+                if let crate::transformer_block::FeedForward::SwiGlu(ffn) = &mut block.feed_forward
+                {
+                    params.extend(ffn.params_mut());
+                }
+                for param in params {
+                    if let Some(device) = param.device.as_mut() {
+                        device.fused_sgd = Some(learning_rate);
+                    }
+                }
+            }
+        }
+        let result = match memory {
+            Some(mem) => self.accumulate_step_memory(batch, mem),
+            None => self
+                .accumulate_step(batch)
+                .map(|loss| (loss, Matrix::new(0, 0))),
+        };
+        if result.is_err() {
+            self.zero_grad();
+            return result;
+        }
         self.step(1.0);
         self.check_device()?;
-        Ok(loss)
+        result
     }
 
     /// Forward, masked-language-model loss, backward and one optimizer update.

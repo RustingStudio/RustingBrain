@@ -5,6 +5,9 @@ This benchmark measures one standard decoder-only transformer on an RTX 3060
 protocol with different architectures. Both measure the speed of training
 updates. They do not measure time to reach a target validation loss.
 
+This comparison uses eager PyTorch. See the [compiled PyTorch follow-up](torch-compile.md)
+for fresh runs with both eager execution and `max-autotune`.
+
 ## Results
 
 Median input tokens per second on 30 December 2026. The loss gap is the

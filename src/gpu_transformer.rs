@@ -27,6 +27,8 @@
 //!   `backward`, `train_step`, `sync_from_device`) returns the recorded
 //!   [`NetworkError::Cuda`]. Nothing falls back to the CPU silently.
 
+#[path = "cuda_autotune.rs"]
+mod autotune;
 #[path = "spark_fp8_weights.rs"]
 pub(crate) mod fp8_weights;
 pub use fp8_weights::SparkFragments;
@@ -92,6 +94,8 @@ pub struct GpuContext {
     pub device: usize,
     pub(crate) stream: Arc<CudaStream>,
     pub(crate) blas: CudaBlas,
+    pub(crate) bf16_swiglu: bool,
+    autotune: Option<std::sync::Mutex<autotune::Plans>>,
     /// Set by [`GpuContext::with_precision`]. Read by the training step, which
     /// runs the LM head in bf16 when it is on.
     pub(crate) mixed_precision: bool,
@@ -148,6 +152,13 @@ impl std::fmt::Debug for GpuContext {
 }
 
 impl GpuContext {
+    pub(crate) fn can_fuse_sgd(&self) -> bool {
+        self.autotune.is_some()
+            && self.mixed_precision
+            && !self.half_accumulate
+            && spark_fp8::mode().is_none()
+    }
+
     /// Fails closed: no device, no cuBLAS or no kernels means an error, never a
     /// quiet CPU fallback.
     pub fn new(device: usize) -> Result<Arc<Self>, NetworkError> {
@@ -207,6 +218,8 @@ impl GpuContext {
             device,
             stream,
             blas,
+            bf16_swiglu: std::env::var("RB_CUDA_BF16_SWIGLU").as_deref() == Ok("1"),
+            autotune: autotune::enabled(),
             mixed_precision,
             half_accumulate: false,
             adam: get("adam")?,
@@ -677,6 +690,11 @@ pub struct DeviceParam {
     /// zeroing it, because the first writer of the next step can overwrite it;
     /// that spares the run a pass over every parameter once per step.
     grad_dirty: bool,
+    /// Only armed during an indivisible, single-batch SGD update. The first
+    /// eligible gradient product writes W - lr * dW to negated_grad. Keep W
+    /// intact for shared layers and checkpoint recomputation until step().
+    pub(crate) fused_sgd: Option<f32>,
+    staged: bool,
     moment1: CudaSlice<f32>,
     moment2: CudaSlice<f32>,
     /// The Adam moments at one byte each, in place of `moment1` and
@@ -872,6 +890,8 @@ impl Clone for DeviceParam {
             cols: self.cols,
             value: take(0),
             negated_grad: take(1),
+            fused_sgd: None,
+            staged: false,
             grad_dirty: self.grad_dirty,
             moment1: take(2),
             moment2: take(3),
@@ -909,6 +929,8 @@ impl DeviceParam {
             cols: value.cols,
             value: context.upload(value)?,
             negated_grad: context.zeros(len)?,
+            fused_sgd: None,
+            staged: false,
             grad_dirty: false,
             moment1: context.zeros(len)?,
             moment2: context.zeros(len)?,
@@ -959,6 +981,8 @@ impl DeviceParam {
             cols,
             value: context.zeros(1)?,
             negated_grad: context.zeros(1)?,
+            fused_sgd: None,
+            staged: false,
             grad_dirty: false,
             moment1: context.zeros(1)?,
             moment2: context.zeros(1)?,
@@ -1493,7 +1517,76 @@ impl DeviceParam {
         Ok(())
     }
 
+    pub(crate) fn stage_sgd(
+        &mut self,
+        grad: &CudaView<'_, u8>,
+        stride: usize,
+        input: &CudaView<'_, u8>,
+        rows: usize,
+    ) -> Result<bool, NetworkError> {
+        let Some(lr) = self.fused_sgd else {
+            return Ok(false);
+        };
+        if self.grad_dirty || self.frozen {
+            return Ok(false);
+        }
+        if stride < self.rows
+            || rows == 0
+            || grad.len() / 2 < (rows - 1) * stride + self.rows
+            || input.len() / 2 < rows * self.cols
+        {
+            return Err(NetworkError::Cuda(
+                "invalid SGD projection dimensions".into(),
+            ));
+        }
+        if self.staged {
+            act_lhs_transposed(
+                &self.context,
+                grad,
+                stride,
+                input,
+                self.cols,
+                true,
+                false,
+                &mut self.negated_grad,
+                self.cols,
+                rows,
+                self.rows,
+                self.cols,
+                -lr,
+                1.0,
+            )?;
+            return Ok(true);
+        }
+        let g = GemmConfig {
+            transa: cublasOperation_t::CUBLAS_OP_N,
+            transb: cublasOperation_t::CUBLAS_OP_T,
+            m: self.cols as i32,
+            n: self.rows as i32,
+            k: rows as i32,
+            alpha: -lr,
+            lda: self.cols as i32,
+            ldb: stride as i32,
+            beta: 1.,
+            ldc: self.cols as i32,
+        };
+        let stream = &self.context.stream;
+        let (a, _a) = input.device_ptr(stream);
+        let (b, _b) = grad.device_ptr(stream);
+        let (c, _c) = self.value.device_ptr(stream);
+        let (d, _d) = self.negated_grad.device_ptr_mut(stream);
+        // The narrow input spans were checked above. C and D are independent
+        // FP32 allocations owned by this trainable parameter on this stream.
+        self.staged = unsafe { autotune::run(&self.context, &g, a, b, c, d, false)? };
+        if !self.staged {
+            self.fused_sgd = None;
+        }
+        Ok(self.staged)
+    }
+
     pub(crate) fn zero_grad(&mut self) {
+        self.fused_sgd = None;
+        self.staged = false;
         self.grad_dirty = false;
     }
 
@@ -1808,6 +1901,12 @@ impl DeviceParam {
     /// One optimizer step on the device, reusing `cuda_training`'s kernels.
     pub(crate) fn step(&mut self, optimizer: &Optimizer, step: usize, scale: f32) {
         if self.frozen {
+            return;
+        }
+        self.fused_sgd = None;
+        if std::mem::take(&mut self.staged) {
+            std::mem::swap(&mut self.value, &mut self.negated_grad);
+            self.grad_dirty = false;
             return;
         }
         let elements = self.rows * self.cols;
@@ -2244,6 +2343,14 @@ unsafe fn act_dispatch<T, C: DevicePtrMut<T>>(
     let (b_pointer, _b_guard) = b.device_ptr(&context.stream);
     let (c_pointer, _c_guard) = c.device_ptr_mut(&context.stream);
     unsafe {
+        if narrow
+            && !half
+            && autotune::run(
+                context, &config, a_pointer, b_pointer, c_pointer, c_pointer, out_narrow,
+            )?
+        {
+            return Ok(());
+        }
         cublas::gemm_ex(
             *context.blas.handle(),
             config.transa,
@@ -2804,6 +2911,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bf16_swiglu_tracks_wide_outputs_and_gradients_or_skips_without_device() {
+        use super::{DeviceParam, GpuContext};
+        use crate::{
+            ffn::SwiGlu,
+            gpu_model::{Gpu, backward_swiglu, forward_swiglu},
+        };
+        use rand::{SeedableRng, rngs::StdRng};
+        use std::sync::Arc;
+        if !cuda_or_skip() {
+            return;
+        }
+        let run = |bf16| {
+            let mut ctx = GpuContext::with_precision(0, true).unwrap();
+            let config = Arc::get_mut(&mut ctx).unwrap();
+            config.autotune = Some(Default::default());
+            config.bf16_swiglu = bf16;
+            let gpu = Gpu { context: &ctx };
+            let (rows, d, width) = (256, 512, 768);
+            let mut ffn = SwiGlu::new(d, width, &mut StdRng::seed_from_u64(509));
+            for p in ffn.params_mut() {
+                p.device = Some(Box::new(
+                    DeviceParam::new(ctx.clone(), &p.value, false).unwrap(),
+                ));
+            }
+            let input = |offset| {
+                let values: Vec<_> = (0..rows * d)
+                    .map(|i| (((i + offset) * 31) % 139) as f32 / 69. - 1.)
+                    .collect();
+                let wide = gpu.upload(&values).unwrap();
+                gpu.narrowed(&wide.slice(..), values.len(), true).unwrap()
+            };
+            let x = input(0usize);
+            let mut output = gpu.zeros(rows * d).unwrap();
+            let cache = forward_swiglu(&gpu, &ffn, &x, &mut output, rows).unwrap();
+            let mut dx = gpu.uninit(rows * d).unwrap();
+            backward_swiglu(&gpu, &mut ffn, &cache, &x, &input(42), &mut dx, rows).unwrap();
+            let mut results = vec![gpu.download(&output).unwrap(), gpu.download(&dx).unwrap()];
+            for p in ffn.params_mut() {
+                p.device
+                    .as_ref()
+                    .unwrap()
+                    .download_grad(&mut p.grad)
+                    .unwrap();
+                results.push(p.grad.data.clone());
+            }
+            results
+        };
+        for (index, (actual, reference)) in run(true).iter().zip(run(false)).enumerate() {
+            let energy = reference.iter().map(|x| x * x).sum::<f32>();
+            let error = actual
+                .iter()
+                .zip(reference)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f32>();
+            let relative = (error / energy).sqrt();
+            assert!(
+                relative < 0.015,
+                "BF16 SwiGLU tensor {index}: relative error {relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_sgd_keeps_shared_weights_until_step_or_skips_without_device() {
+        use super::{DeviceParam, GpuContext};
+        use crate::{Matrix, gpu_model::Gpu};
+        use std::sync::Arc;
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut ctx = GpuContext::with_precision(0, true).unwrap();
+        Arc::get_mut(&mut ctx).unwrap().autotune = Some(Default::default());
+        let gpu = Gpu { context: &ctx };
+        let (rows, cols) = (256, 512);
+        let mut matrix = Matrix::from_vec(cols, cols, vec![2.; cols * cols]);
+        let mut weight = DeviceParam::new(ctx.clone(), &matrix, false).unwrap();
+        let x = gpu.upload(&vec![1.; rows * cols]).unwrap();
+        let x = gpu.narrowed(&x.slice(..), rows * cols, true).unwrap();
+        let grad: Vec<_> = (0..rows * cols * 2)
+            .map(|i| if i % (cols * 2) < cols { 9. } else { 1. })
+            .collect();
+        let dy = gpu.upload(&grad).unwrap();
+        let dy = gpu.narrowed(&dy.slice(..), grad.len(), true).unwrap();
+        let rate = 1. / 1024.;
+        for cancel in [true, false] {
+            weight.fused_sgd = Some(rate);
+            for _ in 0..2 {
+                assert!(
+                    weight
+                        .stage_sgd(&dy.at(cols), cols * 2, &x.all(), rows)
+                        .unwrap()
+                );
+            }
+            weight.download_value(&mut matrix).unwrap();
+            assert!(matrix.data.iter().all(|&x| x == 2.));
+            if cancel {
+                weight.zero_grad();
+            } else {
+                weight.step(&Optimizer::sgd(rate), 1, 1.);
+            }
+        }
+        weight.download_value(&mut matrix).unwrap();
+        assert!(matrix.data.iter().all(|&x| x == 1.5));
+        assert!(!weight.staged && weight.fused_sgd.is_none());
+    }
+
     /// One dense block and one MoE block, so a parity run covers both feed
     /// forward shapes as well as grouped-query attention and tied embeddings.
     ///
@@ -2835,6 +3049,54 @@ mod tests {
             assert!(
                 (a - b).abs() <= tolerance,
                 "{label}[{index}]: {a} on the device vs {b} on the host"
+            );
+        }
+    }
+
+    #[test]
+    fn single_batch_sgd_matches_explicit_accumulation_or_skips_without_device() {
+        if !cuda_or_skip() {
+            return;
+        }
+        let mut single = TransformerLm::builder()
+            .vocab_size(256)
+            .d_model(512)
+            .n_layers(1)
+            .heads(8, 4, 64)
+            .d_ff(768)
+            .moe_layers([])
+            .max_seq_len(256)
+            .optimizer(Optimizer::sgd(0.001))
+            .seed(42)
+            .mixed_precision(true)
+            .build()
+            .unwrap();
+        let mut separate = single.clone();
+        let tokens: Vec<u32> = (0..256).map(|i| (i * 37) % 256).collect();
+        let batch = crate::TokenBatch::new(&[&tokens]).unwrap();
+        single.to_cuda(0, 8192).unwrap();
+        separate.to_cuda(0, 8192).unwrap();
+        for _ in 0..2 {
+            let a = single.train_step_batch(&batch).unwrap();
+            separate.zero_grad();
+            let b = separate.accumulate_step(&batch).unwrap();
+            separate.step(1.);
+            assert!((a.total() - b.total()).abs() < 1e-4);
+        }
+        single.sync_from_device().unwrap();
+        separate.sync_from_device().unwrap();
+        assert_eq!(single.optimizer_step(), 2);
+        for (i, (a, b)) in single
+            .params_mut()
+            .iter()
+            .zip(separate.params_mut())
+            .enumerate()
+        {
+            assert_close(
+                &format!("SGD parameter {i}"),
+                &a.value.data,
+                &b.value.data,
+                1e-5,
             );
         }
     }

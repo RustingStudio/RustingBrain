@@ -146,17 +146,15 @@ fn main() -> Result<()> {
         let start = Instant::now();
         let mut losses = vec![];
         for _ in 0..5 {
-            model.zero_grad();
             let loss = if depth.is_some() {
-                let (loss, grad) = model.accumulate_step_memory(&batch, &mem)?;
+                let (loss, grad) = model.train_step_batch_memory(&batch, &mem)?;
                 ensure!(grad.data[0].is_finite());
                 loss
             } else {
-                model.accumulate_step(&batch)?
+                model.train_step_batch(&batch)?
             };
             ensure!(loss.total().is_finite());
             losses.push(loss.total());
-            model.step(1.);
         }
         model.synchronize()?;
         println!(

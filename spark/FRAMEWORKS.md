@@ -5,6 +5,9 @@ on one 512-token sequence at a time. Each step computes the loss, runs
 backpropagation and updates the transformer weights. Rates count input
 positions once, regardless of how often the model visits a shared block.
 
+This comparison uses eager PyTorch. See the [compiled PyTorch follow-up](../docs/torch-compile.md)
+for fresh runs with both eager execution and `max-autotune`.
+
 ## Training throughput
 
 Median input positions per second on 30 December 2026. Each process ran

@@ -102,12 +102,13 @@ two GPUs slower than one, especially when the cards have different speeds.
 
 ## Training benchmarks
 
-Both comparisons measure training on one RTX 3060 12 GB. Each framework
+These benchmarks measure training on one RTX 3060 12 GB. Each framework
 starts from the same weights for a given model and processes one 512-token
 sequence per update using BF16 mixed precision and SGD. We report median
 **input tokens per second** across five trials after warmup. Higher is better.
 
-TensorFlow uses `tf.function` without XLA. PyTorch runs in eager mode.
+The first two tables use TensorFlow `tf.function` without XLA and eager
+PyTorch. [Compiling PyTorch and TensorFlow](#3-compiled-pytorch-and-tensorflow-xla) changes the ranking.
 Compare frameworks within a row. The models differ in size and work per token.
 
 ### 1. Standard dense transformer
@@ -115,7 +116,7 @@ Compare frameworks within a row. The models differ in size and work per token.
 Each of the 12 layers runs full causal self-attention and a dense SwiGLU
 feed-forward network. Every token passes through each layer once.
 
-| Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
+| Model | RustingBrain | TensorFlow | PyTorch eager | vs TensorFlow | vs eager |
 |---|---:|---:|---:|---:|---:|
 | Dense 98M | **17,026** | 7,178 | 11,279 | 2.37× | 1.51× |
 
@@ -128,7 +129,7 @@ attention. It reuses selected blocks at a fixed depth in this benchmark.
 The 10M model also uses sparse experts in two blocks. The larger models
 use dense feed-forward layers.
 
-| Model | RustingBrain | TensorFlow | PyTorch | vs TensorFlow | vs PyTorch |
+| Model | RustingBrain | TensorFlow | PyTorch eager | vs TensorFlow | vs eager |
 |---|---:|---:|---:|---:|---:|
 | SparkV1 10M | **25,003** | 9,921 | 7,273 | 2.52× | 3.44× |
 | SparkV1.1 50M | **14,249** | 7,468 | 8,518 | 1.91× | 1.67× |
@@ -140,6 +141,30 @@ use dense feed-forward layers.
 In a separate [pretraining run](docs/spark-training.md), the 500M model
 sustained **3,105 input tokens/s** over 2,856 updates with its optimized
 training recipe. The table uses fixed settings for all three frameworks.
+
+### 3. Compiled PyTorch and TensorFlow XLA
+
+Median training tokens/s on one RTX 3060, using 512 tokens per SGD update.
+RustingBrain used `RB_CUDA_AUTOTUNE=1` and `RB_CUDA_BF16_SWIGLU=1`.
+The latter rounds additional intermediates to BF16. PyTorch used
+`torch.compile(mode="max-autotune")` and TensorFlow used XLA.
+
+| Model | RustingBrain | PyTorch compiled | TensorFlow XLA | RustingBrain vs. XLA |
+|---|---:|---:|---:|---:|
+| Dense 98M | **20,573** | 17,529 | 19,180 | +7.3% |
+| Spark 10M | 28,177 | 512 (unstable) | **45,564** | -38.2% |
+| Spark 50M | 18,477 | 16,047 | **21,162** | -12.7% |
+| Spark 200M | 6,886 | 6,110 | **7,537** | -8.6% |
+| Spark 500M | 3,685 | 3,019 | **3,688** | -0.1% |
+
+Spark 500M was close. A repeat on the same weights measured 3,694 tokens/s
+for RustingBrain and 3,648 for XLA. These short runs do not establish a
+consistent lead or predict time to convergence.
+
+Spark 10M hit PyTorch’s recompilation limit and continued recording CUDA
+graphs during timing in a diagnostic run. Its compiled rate is unstable.
+The RTX 3060 has too few streaming multiprocessors for Inductor’s GEMM
+autotuner. See [compiler settings, loss checks and reproduction steps](docs/torch-compile.md).
 
 ## Train a language model on CUDA
 
@@ -223,6 +248,7 @@ with a small reproducer, your RustingBrain version and hardware details.
 
 ## License
 
-RustingBrain License 1.1: use, modify and distribute it, and sell projects
+The RustingBrain License 1.1 includes a restriction on training by Anthropic.
+You may use, modify and distribute RustingBrain and sell projects
 built with it, but do not sell RustingBrain itself. See
 [LICENSE.md](LICENSE.md).
